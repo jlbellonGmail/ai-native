@@ -525,3 +525,14 @@ test("R-1 rule: changed or deleted BASE case files and additions under a case di
   // deleted at the head: still a finding (it existed at BASE)
   assert.equal(caseImplementationFindings({ baseSurface: ["t.mjs"], headSurface: [], same: () => false, atBase: () => true }).length, 1);
 });
+
+test("R-1 rule (GI pilot on 95b9cd1): a case directory created by the change is a new feature, not an addition to existing cases", () => {
+  const none = { files: [], dirs: [], unresolved: [] };
+  // BASE has no tests/pilot/ at all; the change adds it with its cases (the GI pilot's overlay)
+  const head = { files: ["tests/pilot/conftest.py", "tests/pilot/test_a.py"], dirs: ["tests/pilot"], unresolved: [] };
+  assert.deepEqual(caseFindings({ baseReport: none, headReport: head, same: () => false, atBase: () => false }), []);
+  // the same directory already at BASE: a new conftest.py there IS a finding (it changes how the existing cases run)
+  const base = { files: ["tests/pilot/test_a.py"], dirs: ["tests/pilot"], unresolved: [] };
+  const added = caseFindings({ baseReport: base, headReport: head, same: (p) => p === "tests/pilot/test_a.py", atBase: (p) => p === "tests/pilot/test_a.py" });
+  assert.deepEqual(added.map((f) => f.detail.split(" ")[0]), ["tests/pilot/conftest.py"]);
+});

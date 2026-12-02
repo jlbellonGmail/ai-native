@@ -13,7 +13,8 @@
 //     system under test, which the unchanged cases judge.
 // The governance finding CASE_IMPLEMENTATION_CHANGED (never a silent PASS, only the human decision clears it) is
 // raised for a surface file that existed at BASE and was changed or deleted, and for a file ADDED under a directory
-// entry (a new conftest.py or setup file there changes how the existing cases run). A file added elsewhere is reachable
+// entry that exists at BASE (a new conftest.py or setup file there changes how the existing cases run; a directory the
+// change creates holds a new feature's cases). A file added elsewhere is reachable
 // only through a changed (so flagged) surface file or a changed runner argv/executable (a DOWNGRADE finding).
 // Where the surface cannot be resolved completely (a runner with no resolvable case entry, such as bare
 // `node --test` discovery or an executable outside the repository with no file argument; a computed import; the file
@@ -219,7 +220,10 @@ export function caseImplementationFindings({ baseSurface, headSurface, same, atB
 
 /** R-1 for one change: findings for changed case code, and for any part of either surface that could not be resolved. */
 export function caseFindings({ baseReport, headReport, same, atBase }) {
-  const out = caseImplementationFindings({ baseSurface: baseReport.files, headSurface: headReport.files, same, atBase, dirs: [...baseReport.dirs, ...headReport.dirs] });
+  // additions count only under a case directory that already exists at BASE (a new conftest.py there changes how the
+  // existing cases run); a directory the change itself creates holds a new feature's cases, not a weakened existing one
+  // (found by the GI pilot on 95b9cd1)
+  const out = caseImplementationFindings({ baseSurface: baseReport.files, headSurface: headReport.files, same, atBase, dirs: baseReport.dirs });
   for (const [label, r] of [["BASE", baseReport], ["head", headReport]]) for (const u of r.unresolved) out.push({ kind: "CASE_SURFACE_UNRESOLVED", detail: `${label}: ${u}` });
   return out;
 }

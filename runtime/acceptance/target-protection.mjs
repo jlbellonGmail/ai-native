@@ -41,7 +41,7 @@ export function codeownersPattern(raw) {
       if (p[i + 2] === "/") { body += "(?:.*/)?"; i += 2; } else { body += ".*"; i += 1; }
     } else if (c === "*") body += "[^/]*";
     else if (c === "?") body += "[^/]";
-    else body += c.replace(/[.+^${}()|[\]]/g, "\\$&");
+    else body += c.replace(/[.+^${}()|[\]\\]/g, "\\$&"); // backslash included (patterns with one are refused above anyway)
   }
   // GitHub: a single-level wildcard in the last segment (`/docs/*`) matches the files directly there, not deeper
   // ones; a literal last segment also matches everything below a directory of that name

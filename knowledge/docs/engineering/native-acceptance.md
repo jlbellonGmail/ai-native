@@ -119,7 +119,8 @@ A consumer without a validation contract gets `BLOCKED` with an actionable diagn
 
   `CASE_IMPLEMENTATION_CHANGED` (NEEDS_HUMAN) is raised for:
   * a surface file that existed at BASE and was changed or deleted;
-  * a file added under a case directory.
+  * a file added under a case directory that already exists at BASE (a directory the change creates holds a new
+    feature's cases).
 
   A new feature's new case files are not a finding: they are reachable only through a changed surface file or a
   changed runner, which are findings themselves. Paths are resolved as the runner does: an executable from the
