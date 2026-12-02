@@ -57,8 +57,9 @@ const objectKind = (repo, sha, path) => {
     return t === "blob" ? "file" : t === "tree" ? "dir" : null;
   } catch { return null; }
 };
+// null (not []) when the listing fails: the surface reports it as unresolved
 const filesUnder = (repo, sha, dir) => {
-  try { return execFileSync("git", ["ls-tree", "-r", "-z", "--name-only", sha, "--", dir], { cwd: repo, encoding: "utf8", maxBuffer: 16 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] }).split("\0").filter(Boolean); } catch { return []; }
+  try { return execFileSync("git", ["ls-tree", "-r", "-z", "--name-only", sha, "--", dir], { cwd: repo, encoding: "utf8", maxBuffer: 16 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] }).split("\0").filter(Boolean); } catch { return null; }
 };
 /** R-1: the case implementation surface report of the validation contract at one revision, read as Git objects. */
 export function caseSurfaceAt(repo, sha, contract) {
@@ -209,12 +210,15 @@ export function analyze({ repo, base, head, closureDir = null, run = null, closu
   else if (protection) {
     // R-2: the policy is the live target tip's, and the candidate must already contain it: a verdict against an older
     // merge base, or a tip that moved since the event, would judge an older policy than the one the merge produces
-    if ("expectedBaseTip" in protection && protection.expectedBaseTip !== base) reasons.push(`the target branch tip is ${String(protection.expectedBaseTip ?? "unreadable").slice(0, 40)}, not the evaluated base ${base}: re-run on the current tip (R-2)`);
+    if (!("expectedBaseTip" in protection)) reasons.push("the live target branch tip was not given: the evaluated base cannot be checked against it (R-2)");
+    else if (protection.expectedBaseTip !== base) reasons.push(`the target branch tip is ${String(protection.expectedBaseTip ?? "unreadable").slice(0, 40)}, not the evaluated base ${base}: re-run on the current tip (R-2)`);
     let contains = false;
     try { execFileSync("git", ["merge-base", "--is-ancestor", base, head], { cwd: repo, stdio: "ignore" }); contains = true; } catch { contains = false; }
     if (!contains) reasons.push("the candidate does not contain the current tip of the target branch: update the branch so the verdict judges the policy the merge will produce (R-2)");
-    // the CODEOWNERS GitHub uses is the first found in its lookup order
-    const owners = CODEOWNERS_PATHS.map((p) => ({ path: p, text: gitBlob(repo, base, p).text })).find((x) => typeof x.text === "string") ?? null;
+    // the CODEOWNERS GitHub uses is the first that EXISTS in its lookup order; if that one cannot be read (over the
+    // size bound), coverage cannot be checked: its text is null, which is BLOCKED (never a fall-through to another)
+    const usedPath = CODEOWNERS_PATHS.find((p) => objectKind(repo, base, p) === "file");
+    const owners = usedPath ? { path: usedPath, text: gitBlob(repo, base, usedPath).text ?? null } : null;
     const t = targetProtection({ rules: protection.rules ?? null, requiredContext: protection.requiredContext, mode: protection.mode, callerPath: closureWorkflow, codeowners: owners, codeownersErrors: protection.codeownersErrors ?? null, appId: protection.appId ?? null });
     reasons.push(...t.reasons);
   }

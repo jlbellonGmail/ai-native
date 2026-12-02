@@ -147,9 +147,9 @@ export function acceptanceFindingsAgainstBase(project, base, changedPaths) {
   // as in the trusted verdict: a weakened or deleted assertion forces the human gate here too
   const changedSet = new Set(changedPaths);
   const baseKind = (p) => { const t = git(project, ["cat-file", "-t", `${base}:${p}`]); return t?.trim() === "blob" ? "file" : t?.trim() === "tree" ? "dir" : null; };
-  const baseList = (d) => (git(project, ["ls-tree", "-r", "-z", "--name-only", base, "--", d]) ?? "").split("\0").filter(Boolean);
+  const baseList = (d) => { const out = git(project, ["ls-tree", "-r", "-z", "--name-only", base, "--", d]); return out === null ? null : out.split("\0").filter(Boolean); };
   const headKind = (p) => { try { const st = statSync(join(project, p)); return st.isFile() ? "file" : st.isDirectory() ? "dir" : null; } catch { return null; } };
-  const headList = (d) => { try { return readdirSync(join(project, d), { recursive: true, withFileTypes: true }).filter((e) => e.isFile()).map((e) => relative(project, join(e.parentPath ?? e.path, e.name)).replaceAll("\\", "/")); } catch { return []; } };
+  const headList = (d) => { try { return readdirSync(join(project, d), { recursive: true, withFileTypes: true }).filter((e) => e.isFile()).map((e) => relative(project, join(e.parentPath ?? e.path, e.name)).replaceAll("\\", "/")); } catch { return null; } };
   const baseContract = readJsonText(atBase(CONTRACT));
   const headContract = readJsonText(atHead(CONTRACT));
   const caseFindings = caseSurfaceFindings({

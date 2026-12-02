@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { analyze } from "./verdict.mjs";
 import { closureRun } from "./ci-closure.mjs";
-import { caseSurface, caseSurfaceReport, caseFindings, caseImplementationFindings, repoPath, MAX_FILES } from "./case-surface.mjs";
+import { caseSurface, caseSurfaceReport, caseFindings, caseImplementationFindings, repoPath, MAX_FILES, hasComputedImport } from "./case-surface.mjs";
 import { codeownersFor, codeownersPattern, targetProtection } from "./target-protection.mjs";
 import { makeConsumer, git, put, BUGGY_SRC, GOOD_SRC, CONTRACT } from "./acceptance.fixture.mjs";
 
@@ -40,7 +40,8 @@ async function verdictOf(dir, { protection = null, base = git(dir, "rev-parse", 
     cache?.set(key, c);
   }
   try {
-    return analyze({ repo: dir, base, head, closureDir: c.out, closureLog: c.log, run: { path: ".github/workflows/ci.yml", event: "pull_request", headSha: head, id: 1, attempt: 1 }, protection });
+    const p = protection && !protection.missing && !("expectedBaseTip" in protection) ? { ...protection, expectedBaseTip: git(dir, "rev-parse", "main") } : protection;
+    return analyze({ repo: dir, base, head, closureDir: c.out, closureLog: c.log, run: { path: ".github/workflows/ci.yml", event: "pull_request", headSha: head, id: 1, attempt: 1 }, protection: p });
   } finally { if (!cache) rmSync(c.out, { recursive: true, force: true }); }
 }
 const dropCache = (cache) => { for (const c of cache.values()) rmSync(c.out, { recursive: true, force: true }); };
@@ -188,13 +189,41 @@ test("R-1 surface (Codex review of 8248c5b): executables, directory imports, hid
   assert.match(r.unresolved.join("\n"), /computed argument/);
   r = caseSurfaceReport({ contract: { runners: [{ id: "u", executable: "node", argv: ["t/x.cases.mjs"] }] }, ...make({ "t/x.cases.mjs": "" }), read: () => null });
   assert.match(r.unresolved.join("\n"), /t\/x\.cases\.mjs: the source could not be read/);
-  // the runner resolves a repository executable from the root, not from cwd: both are taken
+  // the runner resolves a repository executable from the root, not from cwd
   r = caseSurfaceReport({ contract: { runners: [{ id: "e", executable: "tools/run.mjs", argv: ["cases/a.cases.mjs"], cwd: "pkg" }] }, ...make({ "tools/run.mjs": "", "pkg/cases/a.cases.mjs": "" }) });
   assert.deepEqual(r.files, ["pkg/cases/a.cases.mjs", "tools/run.mjs"]);
   // Python: a helper OUTSIDE the entry directory, reached by module name from the runner cwd, and `from . import x`
   const py2 = { "py/tests/test_b.py": "from fixtures.data import rows\nfrom . import helper\n", "py/tests/helper.py": "", "py/fixtures/data.py": "" };
   r = caseSurfaceReport({ contract: { runners: [{ id: "p2", executable: "python", argv: ["-m", "pytest", "tests/test_b.py"], cwd: "py" }] }, ...make(py2) });
   assert.deepEqual(r.files, ["py/fixtures/data.py", "py/tests/helper.py", "py/tests/test_b.py"]);
+  // Codex review of 83d9f62: Python `from .fixtures import *` and a parenthesised list on the next line still name
+  // the package; importlib / __import__ is computed
+  const py3 = {
+    "py/tests/test_c.py": "from .fixtures import *\nfrom .support import (\n    make,\n    other as o,\n)\nimport importlib\nmod = importlib.import_module(name)\n",
+    "py/tests/fixtures/__init__.py": "", "py/tests/support.py": "",
+  };
+  r = caseSurfaceReport({ contract: { runners: [{ id: "p3", executable: "python", argv: ["-m", "pytest", "tests/test_c.py"], cwd: "py" }] }, ...make(py3) });
+  assert.deepEqual(r.files, ["py/tests/fixtures/__init__.py", "py/tests/support.py", "py/tests/test_c.py"]);
+  assert.match(r.unresolved.join("\n"), /importlib or __import__ call/);
+  // JavaScript calls: one plain literal is followable; an expression, a comment-separated computed call is not
+  for (const src of ['await import("./a" + x)', "require /* c */ (name)", "import(\n  // why\n  name)", 'require("./a".concat(x))', "import(`./${x}`)"]) {
+    assert.equal(hasComputedImport(src), true, src);
+  }
+  for (const src of ['await import("./a.mjs")', "await import(/* lazy */ './b.mjs', { with: { type: 'json' } })", 'require.resolve("./x")', "import.meta.url", 'import x from "./y.mjs"', "obj.require(name)", "import(`./plain.mjs`)"]) {
+    assert.equal(hasComputedImport(src), false, src);
+  }
+  // exact runner resolution: host argv from the cwd only (an unrelated top-level tests/ is not case code), container
+  // argv from the repository root
+  const tiers = { "pkg/tests/a.test.mjs": "", "tests/unrelated.test.mjs": "" };
+  r = caseSurfaceReport({ contract: { runners: [{ id: "h", executable: "node", argv: ["--test", "tests"], cwd: "pkg", isolation: "restricted" }] }, ...make(tiers) });
+  assert.deepEqual(r.files, ["pkg/tests/a.test.mjs"]);
+  r = caseSurfaceReport({ contract: { runners: [{ id: "k", executable: "node", argv: ["--test", "tests"], cwd: "pkg", isolation: "container" }] }, ...make(tiers) });
+  assert.deepEqual(r.files, ["tests/unrelated.test.mjs"]);
+  // a directory listing that fails, or that is over the bound, is unresolved (never an empty directory)
+  r = caseSurfaceReport({ contract: { runners: [{ id: "l", executable: "node", argv: ["--test", "tests"] }] }, ...make({ "tests/a.test.mjs": "" }), list: () => null });
+  assert.match(r.unresolved.join("\n"), /tests: the case directory could not be listed/);
+  r = caseSurfaceReport({ contract: { runners: [{ id: "b", executable: "node", argv: ["--test", "tests"] }] }, ...make({ "tests/a.test.mjs": "" }), list: () => Array.from({ length: MAX_FILES + 1 }, (_, i) => `tests/t${i}.mjs`) });
+  assert.match(r.unresolved.join("\n"), /exceeds 2000 files/);
   // the finding form: an unresolved surface on either side is CASE_SURFACE_UNRESOLVED
   const f = caseFindings({ baseReport: { files: [], dirs: [], unresolved: [] }, headReport: { files: [], dirs: [], unresolved: ["runner x: no case file"] }, same: () => true, atBase: () => true });
   assert.deepEqual(f.map((x) => x.kind), ["CASE_SURFACE_UNRESOLVED"]);
@@ -260,6 +289,7 @@ test("R-3 rules: code-owner review dismissed on push, CODEOWNERS owning the call
     [{ rules: strictRules(CTX, { pr: { dismiss_stale_reviews_on_push: false } }) }, /not dismissed on a new push/],
     [{ codeowners: null }, /no CODEOWNERS file/],
     [{ codeowners: { path: "elsewhere/CODEOWNERS", text: "* @a\n" } }, /no CODEOWNERS file/],
+    [{ codeowners: { path: ".github/CODEOWNERS", text: null } }, /\(\.github\/CODEOWNERS\) could not be read/],
     // the last matching line wins: an owner-less line for the workflows directory unsets the owners
     [{ codeowners: { path: ".github/CODEOWNERS", text: "* @acme/devs\n/.github/workflows/\n" } }, /assigns no owner to \.github\/workflows\/l3\.yml/],
     [{ codeowners: { path: ".github/CODEOWNERS", text: "/.github/ @acme/devs\n" } }, /assigns no owner to CODEOWNERS/],
@@ -347,11 +377,24 @@ test("R-2/R-3 in the analyzer: a stale candidate, a moved tip, a non-strict targ
       assert.equal(v.status, "BLOCKED", JSON.stringify(protection));
     }
     // R-3: a consumer whose rules do not require code-owner review is BLOCKED, whatever its closure says
-    const v3 = (rules, extra = {}) => analyze({ repo: dir, base: git(dir, "rev-parse", "main"), head: git(dir, "rev-parse", "HEAD"), closureWorkflow: CALLER, protection: { rules, requiredContext: CTX, mode: "consumer", codeownersErrors: NO_ERRORS, ...extra } });
+    const v3 = (rules, extra = {}) => analyze({ repo: dir, base: git(dir, "rev-parse", "main"), head: git(dir, "rev-parse", "HEAD"), closureWorkflow: CALLER, protection: { rules, requiredContext: CTX, mode: "consumer", codeownersErrors: NO_ERRORS, expectedBaseTip: git(dir, "rev-parse", "main"), ...extra } });
     assert.deepEqual(v3(strictRules(CTX)).reasons.filter((r) => /R-[23]/.test(r)), []);
     assert.match(v3([strictRules(CTX)[1]]).reasons.join("\n"), /does not require a code-owner review/);
     assert.equal(v3([strictRules(CTX)[1]]).status, "BLOCKED");
     assert.match(v3(strictRules(CTX), { codeownersErrors: null }).reasons.join("\n"), /validation could not be read/);
+    // Codex review of 83d9f62: a protected analysis without the live tip is BLOCKED (not only through the CLI)
+    const noTip = analyze({ repo: dir, base: git(dir, "rev-parse", "main"), head: git(dir, "rev-parse", "HEAD"), closureWorkflow: CALLER, protection: { rules: strictRules(CTX), requiredContext: CTX, mode: "consumer", codeownersErrors: NO_ERRORS } });
+    assert.match(noTip.reasons.join("\n"), /live target branch tip was not given/);
+    // a higher-priority CODEOWNERS that exists but cannot be read is BLOCKED, never a fall-through to another file
+    const { writeFileSync } = await import("node:fs");
+    writeFileSync(join(dir, ".github/CODEOWNERS"), `* @acme/maintainers\n${"# padding\n".repeat(120000)}`);
+    put(dir, "CODEOWNERS", "* @acme/maintainers\n");
+    git(dir, "add", "-A");
+    git(dir, "commit", "-qm", "big codeowners");
+    git(dir, "checkout", "-q", "main");
+    git(dir, "merge", "-q", "--no-edit", "candidate");
+    git(dir, "checkout", "-q", "candidate");
+    assert.match(v3(strictRules(CTX)).reasons.join("\n"), /CODEOWNERS file GitHub uses at the target tip \(\.github\/CODEOWNERS\) could not be read/);
     // a caller-only edit (its Environment or reviewer inputs) is CLOSURE_PRODUCER_CHANGED even when no feature closes
     put(dir, CALLER, "on: pull_request\n# acceptance-reviewers: accomplice\n");
     commit(dir, "caller only");
@@ -413,6 +456,8 @@ test("workflows: merge-gate and l3-consumer pass the target tip, the target rule
   // finalize runs for every terminal review result (Codex re-review of f990a27: each branch is checked)
   const fin = mg.slice(mg.indexOf("\n  finalize:\n"));
   for (const result of ["success", "failure", "cancelled"]) assert.ok(fin.includes(`needs.human-review.result == '${result}'`), result);
+  // the three results are alternatives (Codex review of 83d9f62: joined with && the test above would still pass)
+  assert.ok(fin.includes("(needs.human-review.result == 'success' || needs.human-review.result == 'failure' || needs.human-review.result == 'cancelled')"));
   assert.match(fin, /if: \$\{\{ !cancelled\(\) && /);
   assert.match(l3Analyze, /BASE: \$\{\{ needs\.l3\.outputs\.base \}\}/);
   assert.match(l3Analyze, /gh api "repos\/\$REPO\/rules\/branches\/\$branch" > target-rules\.json 2>\/dev\/null \|\| echo null > target-rules\.json/);

@@ -97,7 +97,8 @@ export function targetProtection({ rules, requiredContext, mode, callerPath = nu
     const good = pr.filter((r) => r.parameters.require_code_owner_review === true && Number.isInteger(r.parameters.required_approving_review_count) && r.parameters.required_approving_review_count >= 1);
     if (!good.length) reasons.push("the target branch does not require a code-owner review (ruleset pull_request: require_code_owner_review=true, required_approving_review_count>=1): the PR can edit its own caller workflow, Environment and reviewers (R-3)");
     else if (!good.some((r) => r.parameters.dismiss_stale_reviews_on_push === true)) reasons.push("the code-owner review is not dismissed on a new push (dismiss_stale_reviews_on_push=false): an owner's approval of one caller edit would still count after the caller is rewritten (R-3)");
-    if (!codeowners || typeof codeowners.text !== "string" || !CODEOWNERS_PATHS.includes(codeowners.path)) reasons.push(`no CODEOWNERS file at the target branch tip (${CODEOWNERS_PATHS.join(", ")}) (R-3)`);
+    if (codeowners && CODEOWNERS_PATHS.includes(codeowners.path) && typeof codeowners.text !== "string") reasons.push(`the CODEOWNERS file GitHub uses at the target tip (${codeowners.path}) could not be read: its coverage cannot be verified (R-3)`);
+    else if (!codeowners || typeof codeowners.text !== "string" || !CODEOWNERS_PATHS.includes(codeowners.path)) reasons.push(`no CODEOWNERS file at the target branch tip (${CODEOWNERS_PATHS.join(", ")}) (R-3)`);
     else {
       if (callerPath && !codeownersFor(codeowners.text, callerPath).length) reasons.push(`CODEOWNERS (${codeowners.path}) at the target tip assigns no owner to ${callerPath} (R-3)`);
       // every location, not only the file in use: an unowned higher-priority location could be added unreviewed

@@ -29,10 +29,49 @@ const SUPPORT_NAME = /(?:^|\/)(?:[^/]+\.(?:test|spec|fixture|cases)\.[cm]?[jt]s|
 const SUPPORT_DIR = /(?:^|\/)(?:tests?|__tests__|fixtures?)\//;
 // every relative path literal: '...', "..." or a template literal without substitutions
 const REL_LITERAL = /(["'`])(\.{1,2}\/[^"'`\r\n$]*)\1/g;
-// an import or require whose argument is not a plain literal is computed: the surface cannot follow it (a variable,
-// an expression, or a template literal with a substitution)
-const COMPUTED = /\b(?:import|require)\s*\(\s*(?:(?!["'`)])|`[^`]*\$\{)/;
-const PY_IMPORT = /^[ \t]*(?:from[ \t]+(\.*[\w.]*)[ \t]+import[ \t]+\(?[ \t]*([\w.]+(?:[ \t]*,[ \t]*[\w.]+)*)|import[ \t]+([\w.]+(?:[ \t]*,[ \t]*[\w.]+)*))/gm;
+// Python: `from pkg import ...` always names pkg (whatever follows: names, `*`, a parenthesised list on later lines);
+// the names may be submodules. `import a.b, c as d` names modules. importlib / __import__ calls are computed.
+const PY_FROM_PAREN = /^[ \t]*from[ \t]+(\.*[\w.]*)[ \t]+import[ \t]*\(([^)]*)\)/gm;
+const PY_FROM = /^[ \t]*from[ \t]+(\.*[\w.]*)[ \t]+import\b([^\r\n]*)/gm;
+const PY_IMPORT = /^[ \t]*import[ \t]+([^\r\n#;]+)/gm;
+const PY_DYNAMIC = /\b(?:importlib\s*\.\s*import_module|__import__)\s*\(/;
+
+// JavaScript: every `import(` / `require(` call (comments allowed between tokens) must take ONE plain string literal
+// as its first argument (a template literal without substitution included); anything else is computed
+function skipTrivia(t, i) {
+  for (;;) {
+    while (i < t.length && /\s/.test(t[i])) i++;
+    if (t.startsWith("//", i)) { const n = t.indexOf("\n", i); i = n < 0 ? t.length : n; continue; }
+    if (t.startsWith("/*", i)) { const n = t.indexOf("*/", i + 2); i = n < 0 ? t.length : n + 2; continue; }
+    return i;
+  }
+}
+function literalEnd(t, i) {
+  const q = t[i];
+  for (let j = i + 1; j < t.length; j++) {
+    const c = t[j];
+    if (c === "\\") { j++; continue; }
+    if (q === "`" && c === "$" && t[j + 1] === "{") return -1;
+    if (c === q) return j + 1;
+    if (q !== "`" && (c === "\n" || c === "\r")) return -1;
+  }
+  return -1;
+}
+/** Does a JavaScript source call import() or require() with anything but one plain string literal? */
+export function hasComputedImport(text) {
+  for (const m of String(text).matchAll(/\b(?:import|require)\b/g)) {
+    if (m.index > 0 && text[m.index - 1] === ".") continue; // a property (`x.require`), not the call
+    let i = skipTrivia(text, m.index + m[0].length);
+    if (text[i] !== "(") continue; // a static import, import.meta, require.resolve(...): literals are scanned anyway
+    i = skipTrivia(text, i + 1);
+    if (i >= text.length || !"\"'`".includes(text[i])) return true;
+    const end = literalEnd(text, i);
+    if (end < 0) return true;
+    const k = skipTrivia(text, end);
+    if (text[k] !== ")" && text[k] !== ",") return true; // "./a" + x, "./a".concat(x)
+  }
+  return false;
+}
 export const MAX_FILES = 2000;
 
 /** posix-normalise `rel` against `dir` inside the repository; null when it escapes the root or is absolute. */
@@ -50,30 +89,30 @@ const dirOf = (p) => p.split("/").slice(0, -1).join("/");
 // an entry at the repository root does not make the whole repository test support (only the naming rules apply)
 const isSupport = (p, entryDirs) => SUPPORT_NAME.test(p) || SUPPORT_DIR.test(p) || entryDirs.some((d) => d !== "" && p.startsWith(`${d}/`));
 const runnerCwd = (r) => (r.cwd === undefined || r.cwd === "." ? "" : repoPath("", String(r.cwd)) ?? "");
-// the runner resolves a repository executable from the repository root, host argv from the cwd, container argv from
-// /work (the repository root): both resolutions are taken (a superset never hides case code)
-const bases = (cwd) => [...new Set([cwd, ""])];
+// exactly as the runner resolves them (runtime/acceptance/runner.mjs): a repository executable from the repository
+// root; host argv from the cwd; container argv from /work, the repository root (docker -w /work)
 
 /** Python module names of one file -> candidate repository paths (relative to the file, then to the runner cwd). */
+const pyNames = (list) => String(list).split(",").map((x) => x.trim().split(/\s+/)[0].replace(/[()]/g, "")).filter((n) => /^[\w.]+$/.test(n));
+const subName = (pkg, n) => `${pkg}${/\.$/.test(pkg) || !pkg ? "" : "."}${n}`;
 function pyTargets(file, text, cwds) {
   const out = [];
-  for (const m of text.matchAll(PY_IMPORT)) {
-    // `from pkg import a, b`: pkg itself, and pkg.a / pkg.b (a submodule is imported that way, e.g. `from . import x`)
-    const names = m[1] !== undefined
-      ? [m[1], ...m[2].split(",").map((s) => s.trim().split(/\s/)[0]).filter(Boolean).map((n) => `${m[1]}${/\.$/.test(m[1]) ? "" : "."}${n}`)]
-      : m[3].split(",").map((s) => s.trim());
-    for (const name of names) {
-      const dots = /^\.*/.exec(name)[0].length;
-      const mod = name.slice(dots).split(".").filter(Boolean).join("/");
-      // `from .x` is the file's package, each further dot one level up; absolute names resolve from the file's
-      // directory or a runner cwd (a name that resolves nowhere is a package, not repository code)
-      let up = dirOf(file);
-      for (let i = 1; i < dots; i++) up = dirOf(up);
-      const roots = dots ? [up] : [dirOf(file), ...cwds];
-      for (const root of roots) {
-        const base = mod ? (root ? `${root}/${mod}` : mod) : root;
-        if (base) out.push(`${base}.py`, `${base}/__init__.py`);
-      }
+  const names = [];
+  // `from pkg import a, b`: pkg itself, and pkg.a / pkg.b (a submodule is imported that way, e.g. `from . import x`)
+  for (const m of text.matchAll(PY_FROM)) names.push(m[1], ...pyNames(m[2]).map((n) => subName(m[1], n)));
+  for (const m of text.matchAll(PY_FROM_PAREN)) names.push(m[1], ...pyNames(m[2]).map((n) => subName(m[1], n)));
+  for (const m of text.matchAll(PY_IMPORT)) names.push(...pyNames(m[1]));
+  for (const name of [...new Set(names)].filter(Boolean)) {
+    const dots = /^\.*/.exec(name)[0].length;
+    const mod = name.slice(dots).split(".").filter(Boolean).join("/");
+    // `from .x` is the file's package, each further dot one level up; absolute names resolve from the file's
+    // directory or a runner cwd (a name that resolves nowhere is a package, not repository code)
+    let up = dirOf(file);
+    for (let i = 1; i < dots; i++) up = dirOf(up);
+    const roots = dots ? [up] : [dirOf(file), ...cwds];
+    for (const root of roots) {
+      const base = mod ? (root ? `${root}/${mod}` : mod) : root;
+      if (base) out.push(`${base}.py`, `${base}/__init__.py`);
     }
   }
   return out;
@@ -99,18 +138,23 @@ export function caseSurfaceReport({ contract, kind, read, list }) {
     cwds.push(cwd);
     let resolved = 0;
     if (typeof r.executable === "string" && r.executable.includes("/")) {
-      for (const b of bases(cwd)) {
-        const e = repoPath(b, r.executable);
-        if (e && kind(e) === "file") { files.add(e); entries.push(e); resolved++; }
-      }
+      const e = repoPath("", r.executable);
+      if (e && kind(e) === "file") { files.add(e); entries.push(e); resolved++; }
     }
+    const argBase = r.isolation === "container" ? "" : cwd;
     for (const arg of r.argv) {
       if (typeof arg !== "string" || arg.startsWith("-")) continue;
-      for (const b of bases(cwd)) {
-        const p = repoPath(b, arg);
-        if (!p) continue;
-        const k = kind(p);
-        if (k === "file") { files.add(p); entries.push(p); resolved++; } else if (k === "dir") { dirs.add(p); resolved++; for (const f of list(p)) { files.add(f); entries.push(f); } }
+      const p = repoPath(argBase, arg);
+      if (!p) continue;
+      const k = kind(p);
+      if (k === "file") { files.add(p); entries.push(p); resolved++; } else if (k === "dir") {
+        dirs.add(p);
+        resolved++;
+        // a listing that fails, or that is over the bound, is unresolved: never an empty directory
+        const listed = list(p);
+        if (!Array.isArray(listed)) { unresolved.push(`${p}: the case directory could not be listed`); continue; }
+        if (listed.length + files.size > MAX_FILES) { unresolved.push(`the case surface exceeds ${MAX_FILES} files: discovery stopped`); continue; }
+        for (const f of listed) { files.add(f); entries.push(f); }
       }
     }
     if (!resolved) unresolved.push(`runner ${typeof r.id === "string" ? r.id : "?"}: no case file or directory resolves from its executable and argv (for example bare test discovery): its case code cannot be compared with BASE`);
@@ -126,9 +170,12 @@ export function caseSurfaceReport({ contract, kind, read, list }) {
     if (typeof text !== "string") { unresolved.push(`${f}: the source could not be read (missing, unreadable or over the size bound)`); continue; }
     let targets;
     if (JS.test(f)) {
-      if (COMPUTED.test(text)) unresolved.push(`${f}: an import or require with a computed argument cannot be followed`);
+      if (hasComputedImport(text)) unresolved.push(`${f}: an import or require with a computed argument cannot be followed`);
       targets = [...text.matchAll(REL_LITERAL)].map((m) => repoPath(dirOf(f), m[2]));
-    } else targets = pyTargets(f, text, cwds);
+    } else {
+      if (PY_DYNAMIC.test(text)) unresolved.push(`${f}: an importlib or __import__ call with a computed argument cannot be followed`);
+      targets = pyTargets(f, text, cwds);
+    }
     for (const p of targets) {
       if (!p || seen.has(p)) continue;
       seen.add(p);
