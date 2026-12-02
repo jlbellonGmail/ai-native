@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { assess } from "../circuit/assess.mjs";
 import { classifyPaths, loadGateConfig } from "../gates/control-plane.mjs";
 import { detectDowngrades } from "../acceptance/downgrade.mjs";
-import { caseSurface, caseSurfaceDirs, caseImplementationFindings } from "../acceptance/case-surface.mjs";
+import { caseSurfaceReport, caseFindings as caseSurfaceFindings } from "../acceptance/case-surface.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const PLATFORM_ROOT = join(here, "..", "..");
@@ -152,12 +152,11 @@ export function acceptanceFindingsAgainstBase(project, base, changedPaths) {
   const headList = (d) => { try { return readdirSync(join(project, d), { recursive: true, withFileTypes: true }).filter((e) => e.isFile()).map((e) => relative(project, join(e.parentPath ?? e.path, e.name)).replaceAll("\\", "/")); } catch { return []; } };
   const baseContract = readJsonText(atBase(CONTRACT));
   const headContract = readJsonText(atHead(CONTRACT));
-  const caseFindings = caseImplementationFindings({
-    baseSurface: caseSurface({ contract: baseContract, kind: baseKind, read: atBase, list: baseList }),
-    headSurface: caseSurface({ contract: headContract, kind: headKind, read: atHead, list: headList }),
+  const caseFindings = caseSurfaceFindings({
+    baseReport: caseSurfaceReport({ contract: baseContract, kind: baseKind, read: atBase, list: baseList }),
+    headReport: caseSurfaceReport({ contract: headContract, kind: headKind, read: atHead, list: headList }),
     same: (p) => !changedSet.has(p),
     atBase: (p) => baseKind(p) === "file",
-    dirs: [...caseSurfaceDirs({ contract: baseContract, kind: baseKind }), ...caseSurfaceDirs({ contract: headContract, kind: headKind })],
   });
   const relevant = changedPaths.filter((p) => p === CONTRACT || p === CUTOFF || p === MANIFEST || /^specs\/[^/]+\/(spec\.md|acceptance\/plan\.json)$/.test(p));
   if (!relevant.length) return caseFindings;

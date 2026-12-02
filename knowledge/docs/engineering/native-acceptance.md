@@ -73,23 +73,54 @@ A consumer without a validation contract gets `BLOCKED` with an actionable diagn
   the approval must therefore contain the exact token
   `AI-NATIVE-APPROVE repo=<owner/repo> run=<id> attempt=<n> head=<sha> verdict=sha256:<hex>` that the run prints
   (factory: the pending `ai-native/acceptance-governance` check summary; consumers: the `acceptance-analyze` step
-  summary). A missing token, a token of another repository, run, attempt, head or verdict, a discrepant record in
-  the same run, or a verdict from an earlier attempt (partial re-run) is BLOCKED: re-run all jobs and approve the
-  new token (`runtime/acceptance/approval-binding.mjs`). This binds what was approved, not who could approve: while
-  the agent session holds the human's GitHub credentials (U0 pending), it could post a matching approval.
+  summary). Exactly one record of that Environment in the run may carry it, and it must be `approved`. BLOCKED: a
+  missing token; a token of another repository, run, head or verdict, or of a later attempt; a malformed binding;
+  two records carrying the token; a verdict from another attempt (partial re-run). A token of an earlier attempt of
+  the same run is ignored, so after a full re-run the new token can be approved
+  (`runtime/acceptance/approval-binding.mjs`). The evidence names the approver of that record. A rejected, failed
+  or timed-out review is published as BLOCKED, never left pending. This binds what was approved, not who could
+  approve: while the agent session holds the human's GitHub credentials (U0 pending), it could post a matching
+  approval.
 - **Target branch preconditions (R-2, R-3).** The analyze job reads the target branch rules from the API (never
-  from the PR) and judges the candidate against the target TIP, not the merge base. BLOCKED unless the head
-  contains the tip and the gate's check (`ai-native/merge-gate`; consumers `<job> / acceptance-governance`) is
-  required by a rule with "Require branches to be up to date before merging" (`strict`). An unreadable answer is
-  BLOCKED. Consumers also need a `pull_request` rule with `require_code_owner_review` and at least one approval, and
-  a CODEOWNERS file at the target tip that gives owners to the caller workflow and to CODEOWNERS itself. The
-  approver must also be a required User reviewer of the Environment as the repository settings report it, not only
-  a login of the caller's `acceptance-reviewers` input.
-- **Case implementation (R-1).** The runner entry files of the BASE and the candidate contract, every file under an
-  entry directory, and their test-support imports (same directory, `*.test.*`, `*.spec.*`, `*.fixture.*`,
-  `*.cases.*`, `harness.*`, `tests/`, `test/`, `__tests__/`, `fixtures/`) form the case implementation surface
-  (`runtime/acceptance/case-surface.mjs`). Any change to it is the finding `CASE_IMPLEMENTATION_CHANGED`: a
-  weakened or deleted assertion never closes silently. The early `ci.yml` HITL derivation reports it too.
+  from the PR). It judges the candidate against the live target tip, not the merge base or an older event `base.sha`.
+  It is BLOCKED unless:
+  * the head contains the tip;
+  * the gate's exact check name is required, from its expected source, by a rule with "Require branches to be up
+    to date before merging" (`strict`). For the factory that is `ai-native/merge-gate` from a pinned App, never
+    "any source" or GitHub Actions. For a consumer it is this run's own `<caller job> / acceptance-governance` from
+    GitHub Actions; another caller job's check does not count.
+
+  An unreadable answer, missing analyzer inputs or an unknown mode is BLOCKED. A consumer `base-ref` that differs
+  from the pull request's target fails the gate.
+
+  Consumers also need:
+  * a `pull_request` rule with `require_code_owner_review`, at least one approval and
+    `dismiss_stale_reviews_on_push`, so an owner's approval of one caller edit does not survive a rewrite;
+  * a CODEOWNERS file at the target tip that gives owners to the caller workflow and to every CODEOWNERS location
+    (`.github/`, root, `docs/`), so an unowned higher-priority file cannot be added unreviewed;
+  * no error in GitHub's own CODEOWNERS validation (an owner without write access is one);
+  * an approver who is a required User reviewer of the Environment as the repository settings report it, not only
+    a login of the caller's `acceptance-reviewers` input.
+
+  A caller-only edit is `CLOSURE_PRODUCER_CHANGED` even when no feature closes.
+- **Case implementation (R-1).** The case implementation surface (`runtime/acceptance/case-surface.mjs`) has four
+  parts, for the BASE and the candidate contract:
+  * a runner executable that is a repository path;
+  * the runner argv files and directories, and every file under such a directory;
+  * the test-support files those reach. In JavaScript that is every relative string literal (a superset of
+    imports, so a comment between tokens hides nothing); in Python it is the modules that resolve to a repository
+    file;
+  * which reached files count as test support: same directory as an entry, `*.test.*`, `*.spec.*`, `*.fixture.*`,
+    `*.cases.*`, `harness.*`, `conftest.py`, `test_*.py`, `tests/`, `test/`, `__tests__/`, `fixtures/`.
+
+  `CASE_IMPLEMENTATION_CHANGED` (NEEDS_HUMAN) is raised for:
+  * a surface file that existed at BASE and was changed or deleted;
+  * a file added under a case directory.
+
+  A new feature's new case files are not a finding: they are reachable only through a changed surface file or a
+  changed runner, which are findings themselves. Discovery that cannot be completed is `CASE_SURFACE_UNRESOLVED`,
+  never "no change". Examples are bare test discovery, an executable outside the repository with no file argument,
+  a computed import, and the 2,000-file bound. The early `ci.yml` HITL derivation reports both findings too.
 - **Consumers.** The reusable `l3-consumer.yml`, from the platform commit pinned by the consumer's BASE lock, runs
   `acceptance-closure` (its own job, fresh head checkout), `acceptance-analyze` (no product test, candidate as Git
   objects), `acceptance-human` (consumer-owned Environment, input `acceptance-environment`) and

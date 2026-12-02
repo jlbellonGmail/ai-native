@@ -127,6 +127,8 @@ jobs:
           branch=$(jq -rn --arg b "$BASE_REF" '$b|@uri')
           gh api "repos/$REPO/rules/branches/$branch" > target-rules.json 2>/dev/null || echo null > target-rules.json
           jq -c '[.[]? | {type, strict: .parameters.strict_required_status_checks_policy}]' target-rules.json || true
+          # the LIVE tip (an event or re-run can carry an older base.sha); empty when unreadable -> BLOCKED
+          gh api "repos/$REPO/git/ref/heads/$branch" --jq .object.sha > base-tip.txt 2>/dev/null || : > base-tip.txt
 
       - name: Analyze (trusted BASE code, candidate as data)
         shell: bash
@@ -138,7 +140,7 @@ jobs:
           set -euo pipefail
           log_arg=(); [ -f closure.log ] && log_arg=(--closure-log closure.log)
           context=$(jq -r .mergeGate.checkName governance/gates/gates.json)
-          node runtime/acceptance/verdict.mjs --repo . --base "$BASE_SHA" --head "$HEAD_SHA" --closure closure --run "$RUN_JSON" "${log_arg[@]}" --target-rules target-rules.json --required-context "$context" --protection-mode platform --out verdict.json || rc=$?; echo "analyzer exit ${rc:-0}: a non-PASS verdict is carried in verdict.json and decided by merge-gate"
+          node runtime/acceptance/verdict.mjs --repo . --base "$BASE_SHA" --head "$HEAD_SHA" --closure closure --run "$RUN_JSON" "${log_arg[@]}" --target-rules target-rules.json --required-context "$context" --protection-mode platform --expected-base-tip "$(head -c 40 base-tip.txt)" --out verdict.json || rc=$?; echo "analyzer exit ${rc:-0}: a non-PASS verdict is carried in verdict.json and decided by merge-gate"
           jq -e '.schemaVersion == 1 and .headSha == env.HEAD_SHA' verdict.json >/dev/null || { echo '{"schemaVersion":1,"headSha":null,"status":"BLOCKED","reasons":["analyzer produced no verdict"],"findings":[]}' > verdict.json; }
           jq -r '"acceptance verdict: \(.status)", (.reasons[]? | "- \(.)")' verdict.json
 
@@ -218,7 +220,9 @@ jobs:
     timeout-minutes: 40
     environment: ai-native-trust
     needs: [merge-gate, human-review]
-    if: github.event.pull_request.base.ref == 'main' && needs.human-review.result == 'success'
+    # also after a rejected, failed or timed-out review: the pending check is then published as BLOCKED, never left
+    # in_progress (Codex review of 8248c5b); a cancelled workflow (a newer push) publishes nothing
+    if: ${{ !cancelled() && github.event.pull_request.base.ref == 'main' && needs.merge-gate.result == 'success' && needs.merge-gate.outputs.needs_human == 'true' && (needs.human-review.result == 'success' || needs.human-review.result == 'failure' || needs.human-review.result == 'cancelled') }}
     steps:
       - name: Checkout BASE (trusted code and config)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -247,7 +251,8 @@ jobs:
       - name: Re-evaluate after the human review and emit the final check as ai-native-trust
         shell: bash
         env:
-          HUMAN_REVIEWED: "true"
+          HUMAN_REVIEWED: ${{ needs.human-review.result == 'success' }}
+          HUMAN_REVIEW_RESULT: ${{ needs.human-review.result }}
           CHECK_RUN_ID: ${{ needs.merge-gate.outputs.check_run_id }}
           ACCEPTANCE_CHECK_RUN_ID: ${{ needs.merge-gate.outputs.acceptance_check_run_id }}
           EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha }}

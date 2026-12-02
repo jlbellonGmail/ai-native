@@ -13,13 +13,19 @@
 //   * the approver passes the caller's authorisation (pinned human, not the author, Environment reviewer...).
 // Single use: the token names one run attempt, and the decision job runs once per attempt; a re-run is another
 // attempt, so the old approval no longer matches. The verdict must come from the same attempt (no partial re-run).
+// Unambiguous: exactly one record of that Environment carries the token, and it is `approved`; any other
+// AI-NATIVE-APPROVE text in those records (malformed, another repository, run, head or verdict, or a LATER attempt) is
+// a discrepancy. A token of an EARLIER attempt of this same run and repository is history and is ignored, so a full
+// re-run can be approved again.
 //
 // Limit (stated, not simulated): this binds WHAT was approved, not WHO can approve. While the agent session holds
 // the human's GitHub credentials (U0 pending), it could post a matching approval; only U0 removes that.
 
 export const TOKEN_PREFIX = "AI-NATIVE-APPROVE";
 const REPO = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/[A-Za-z0-9._-]{1,100}$/;
-const TOKEN_RE = /AI-NATIVE-APPROVE repo=(\S+) run=(\S+) attempt=(\S+) head=(\S+) verdict=sha256:(\S+)/g;
+const TOKEN_RE = /^AI-NATIVE-APPROVE repo=(\S+) run=(\S+) attempt=(\S+) head=(\S+) verdict=sha256:(\S+)$/;
+// every occurrence of the prefix with the five fields that follow it (whatever they are), for the discrepancy check
+const OCCURRENCE = /AI-NATIVE-APPROVE(?:\s+\S+){0,5}/g;
 
 /** @returns {{ token: string|null, error: string|null }} */
 export function approvalToken({ repo, runId, attempt, headSha, verdictSha256 }) {
@@ -46,24 +52,30 @@ export function bindApproval({ approvals, environment, expected, verdictRun, aut
   if (String(verdictRun?.id ?? "") !== String(expected.runId)) return { ok: false, reason: `the verdict was not produced by this run (${verdictRun?.id ?? "unknown"} != ${expected.runId})`, token: t.token };
   if (String(verdictRun?.attempt ?? "") !== String(expected.attempt)) return { ok: false, reason: `the verdict comes from run attempt ${verdictRun?.attempt ?? "unknown"}, this decision runs in attempt ${expected.attempt}: re-run all jobs (an approval never carries over to another attempt)`, token: t.token };
   const list = (Array.isArray(approvals) ? approvals : []).filter((a) => a && typeof a === "object" && Array.isArray(a.environments) && a.environments.some((e) => e?.name === environment));
-  // every token in any record of this Environment in this run must be THE token: a different one is a discrepancy
+  // every binding text in any record of this Environment in this run must be THE token, or a token of an earlier
+  // attempt of this same run (history); anything else is a discrepancy
+  const carrying = [];
   for (const a of list) {
     const comment = typeof a.comment === "string" ? a.comment : "";
-    for (const m of comment.matchAll(TOKEN_RE)) {
-      if (m[0] !== t.token) return { ok: false, reason: `an approval record of ${environment} in this run is bound to a different repository, run, attempt, head or verdict: ${m[0].slice(0, 220)}`, token: t.token };
+    let mine = false;
+    for (const m of comment.matchAll(OCCURRENCE)) {
+      const text = m[0].trim();
+      if (text === t.token) { mine = true; continue; }
+      const f = TOKEN_RE.exec(text);
+      const earlier = f && f[1] === String(expected.repo) && f[2] === String(expected.runId) && /^[1-9][0-9]{0,5}$/.test(f[3]) && Number(f[3]) < Number(expected.attempt);
+      if (!earlier) return { ok: false, reason: `an approval record of ${environment} in this run is bound to a different repository, run, attempt, head or verdict, or is malformed: ${text.slice(0, 220)}`, token: t.token };
     }
+    if (mine) carrying.push(a);
   }
   const approved = list.filter((a) => a.state === "approved");
   if (!approved.length) return { ok: false, reason: `no approval record of Environment ${environment} in this run`, token: t.token };
-  const bound = approved.filter((a) => typeof a.comment === "string" && a.comment.includes(t.token));
-  if (!bound.length) return { ok: false, reason: `the approval of ${environment} is not bound to this verdict: its comment must contain "${t.token}"`, token: t.token };
-  const refusals = [];
-  for (const a of bound) {
-    const r = typeof authorize === "function" ? authorize(a) : { ok: false, reason: "no approver rule" };
-    if (r?.ok) return { ok: true, token: t.token, record: { ...(r.record ?? {}), environment, token: t.token, reviewer: a.user?.login ?? null, id: a.user?.id ?? null } };
-    refusals.push(r?.reason ?? "approver refused");
-  }
-  return { ok: false, reason: refusals[0], token: t.token };
+  if (!carrying.length) return { ok: false, reason: `the approval of ${environment} is not bound to this verdict: its comment must contain "${t.token}"`, token: t.token };
+  if (carrying.length !== 1) return { ok: false, reason: `${carrying.length} records of ${environment} in this run carry this verdict's token: the approval is ambiguous`, token: t.token };
+  const a = carrying[0];
+  if (a.state !== "approved") return { ok: false, reason: `the record of ${environment} that carries this verdict's token is '${String(a.state).slice(0, 20)}', not approved`, token: t.token };
+  const r = typeof authorize === "function" ? authorize(a) : { ok: false, reason: "no approver rule" };
+  if (!r?.ok) return { ok: false, reason: r?.reason ?? "approver refused", token: t.token };
+  return { ok: true, token: t.token, approval: a, record: { ...(r.record ?? {}), environment, token: t.token, reviewer: a.user?.login ?? null, id: a.user?.id ?? null } };
 }
 
 // CLI (the analyze job prints the token the human must paste; the format comes from this module only):

@@ -100,6 +100,7 @@ export function consumerAcceptanceDecision({ verdict, verdictError = null, headS
   if (verdict.status === "BLOCKED") return no("BLOCKED", "ACCEPTANCE_BLOCKED", lines);
   // NEEDS_HUMAN: only a recorded approval of the consumer-owned Environment by a pinned human clears it
   if (!environment) return no("BLOCKED", "ACCEPTANCE_BLOCKED: governance findings need a human, and no consumer-owned human Environment is configured (input acceptance-environment)", lines);
+  if (humanResult === "failure" || humanResult === "cancelled") return no("BLOCKED", `ACCEPTANCE_BLOCKED: the review of Environment ${environment} ended '${humanResult}' (rejected, failed or timed out): no approval`, lines);
   if (humanResult !== "success") return no("NEEDS_HUMAN", `ACCEPTANCE_NEEDS_HUMAN: pending the approval of Environment ${environment}`, lines);
   const a = humanApproval({ approvals, environment, reviewers, author, environmentConfig, expected: { repo, runId, attempt, headSha, verdictSha256 }, verdictRun: verdict.analysisRun ?? null });
   if (!a.ok) return no("BLOCKED", `ACCEPTANCE_BLOCKED: ${a.reason}`, [...lines, ...(a.token ? [`- the approval comment must contain: ${a.token}`] : [])]);

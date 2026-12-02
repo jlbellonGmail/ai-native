@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { requiredApprovals, evaluateApprovals } from "./governance-modes.mjs";
-import { evaluateMergeGate as evaluateMergeGateRaw, evaluateRequiredChecks, evaluateAcceptance, approvalEvidence, readVerdict } from "./merge-gate.mjs";
+import { evaluateMergeGate as evaluateMergeGateRaw, evaluateRequiredChecks, evaluateAcceptance, approvalEvidence, readVerdict, terminalReview } from "./merge-gate.mjs";
 // v4.1.0: the trusted config requires an acceptance verdict; tests about the required-check logic pass an explicit
 // PASS verdict for the PR head (tests below cover the acceptance decision itself, including a missing verdict)
 const passVerdict = (sha) => ({ schemaVersion: 1, headSha: sha, status: "PASS", reasons: [], findings: [], digest: "d" });
@@ -375,7 +375,9 @@ test("D7: the merge-gate workflow only finalizes after the human-review Environm
   const y = read(".github/workflows/merge-gate.yml");
   assert.match(y, /human-review:[\s\S]*?environment: ai-native-human-review/);
   assert.match(y, /finalize:[\s\S]*?needs: \[merge-gate, human-review\][\s\S]*?needs\.human-review\.result == 'success'/);
-  assert.match(y.slice(y.indexOf("finalize:")), /HUMAN_REVIEWED: "true"[\s\S]*?EXPECTED_HEAD_SHA: \$\{\{ github\.event\.pull_request\.head\.sha \}\}/);
+  // the human review counts only when the job succeeded; any other ending is passed on as terminal (BLOCKED)
+  assert.match(y.slice(y.indexOf("finalize:")), /HUMAN_REVIEWED: \$\{\{ needs\.human-review\.result == 'success' \}\}\n {10}HUMAN_REVIEW_RESULT: \$\{\{ needs\.human-review\.result \}\}[\s\S]*?EXPECTED_HEAD_SHA: \$\{\{ github\.event\.pull_request\.head\.sha \}\}/);
+  assert.match(y, /finalize:[\s\S]*?if: \$\{\{ !cancelled\(\) && github\.event\.pull_request\.base\.ref == 'main' && needs\.merge-gate\.result == 'success' && needs\.merge-gate\.outputs\.needs_human == 'true' && /);
   assert.equal((y.match(/environment: ai-native-trust/g) ?? []).length, 2);
 });
 
@@ -499,4 +501,51 @@ test("acceptance workflow boundary: acceptance-analyze holds no secret and no En
     assert.match(j, /ACCEPTANCE_VERDICT: acceptance-verdict\/verdict\.json/);
     assert.doesNotMatch(j, /refs\/pull|refs\/candidate|gh run download|verdict\.mjs/, `${holder} must not read candidate data`);
   }
+});
+
+test("R-4 (Codex review of 8248c5b): one unambiguous bound record; malformed bindings refused; earlier attempts are history; evidence is the authorised record", () => {
+  const merger = config.governance.humanMergers[0];
+  const env = (name) => [{ name }];
+  const rec = (comment, over = {}) => ({ state: "approved", environments: env("ai-native-human-review"), user: { login: merger, id: 7 }, comment, ...over });
+  const ev = (approvals, over = {}) => approvalEvidence({ approvals, humanMergers: config.governance.humanMergers, runId: 42, headSha: HEAD, findingsDigest: "abc", ...MG_BIND, ...over });
+  for (const [approvals, re] of [
+    // a valid token next to a malformed binding in the same Environment's records
+    [[rec(MG_TOKEN), rec("AI-NATIVE-APPROVE repo=jlbellonGmail/ai-native run=42", { state: "rejected" })], /malformed/],
+    [[rec(`${MG_TOKEN} AI-NATIVE-APPROVE garbage`)], /malformed/],
+    // two records carry the token (two approvals, or an approval and a rejection): ambiguous
+    [[rec(MG_TOKEN), rec(MG_TOKEN)], /2 records .* carry this verdict's token: the approval is ambiguous/],
+    [[rec(MG_TOKEN), rec(MG_TOKEN, { state: "rejected" })], /ambiguous/],
+    // the only record with the token was a rejection
+    [[rec(MG_TOKEN, { state: "rejected" }), rec("ok")], /is 'rejected', not approved/],
+  ]) {
+    const e = ev(approvals);
+    assert.equal(e.ok, false, JSON.stringify(approvals));
+    assert.match(e.reason, re, JSON.stringify(approvals));
+  }
+  // a full re-run (attempt 2): the attempt-1 approval is history, the attempt-2 token approves
+  const t2 = MG_TOKEN.replace("attempt=1", "attempt=2");
+  const second = ev([rec(MG_TOKEN), rec(t2)], { attempt: "2", verdictRun: { id: "42", attempt: "2" } });
+  assert.equal(second.ok, true, second.reason);
+  assert.equal(second.record.token, t2);
+  // the evidence names the authorised approver, even when a record of ANOTHER Environment carries the same token first
+  const other = { state: "approved", environments: env("ai-native-trust"), user: { login: "someone-else", id: 99 }, comment: MG_TOKEN };
+  const named = ev([other, rec(MG_TOKEN)]);
+  assert.equal(named.ok, true, named.reason);
+  assert.deepEqual(named.record.reviewer, { login: merger, id: 7 });
+});
+
+test("R-4: a rejected, failed or timed-out human review publishes BLOCKED, never a pending check", () => {
+  const pending = { needsHuman: true, conclusion: "failure", title: "pending", findings: [{ code: "ACCEPTANCE_HUMAN_REVIEW", detail: "x" }] };
+  for (const ended of ["failure", "cancelled"]) {
+    const t = terminalReview(pending, ended);
+    assert.equal(t.needsHuman, false);
+    assert.equal(t.conclusion, "failure");
+    assert.ok(t.findings.some((f) => f.code === "HUMAN_REVIEW_NOT_APPROVED"));
+    const a = evaluateAcceptance(v("NEEDS_HUMAN"), { headSha: HEAD, reviewEnded: ended, token: MG_TOKEN });
+    assert.equal(a.check.pending, false);
+    assert.equal(a.check.conclusion, "failure");
+  }
+  assert.equal(terminalReview(pending, null), pending);
+  const done = { needsHuman: false, conclusion: "success", title: "ok", findings: [] };
+  assert.equal(terminalReview(done, "failure"), done, "only a pending verdict becomes terminal");
 });

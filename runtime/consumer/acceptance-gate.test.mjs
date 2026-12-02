@@ -266,3 +266,13 @@ test("R-3/R-4: the consumer approval needs a required reviewer of the Environmen
   assert.match(consumerAcceptanceDecision({ verdict: { ...n, analysisRun: { id: "7", attempt: "0" } }, headSha: HEAD, ...human }).title, /re-run all jobs/);
   assert.match(consumerAcceptanceDecision({ verdict: { ...n, analysisRun: undefined }, headSha: HEAD, ...human }).title, /not produced by this run/);
 });
+
+test("R-4 (Codex review of 8248c5b): a rejected, failed or timed-out consumer review is BLOCKED, not pending", () => {
+  const n = v("NEEDS_HUMAN", { findings: [{ kind: "CONTRACT_CREATED", detail: "validation contract created" }] });
+  for (const humanResult of ["failure", "cancelled"]) {
+    const d = consumerAcceptanceDecision({ verdict: n, headSha: HEAD, ...human, humanResult });
+    assert.equal(d.status, "BLOCKED", humanResult);
+    assert.match(d.title, /ended '(failure|cancelled)'/);
+  }
+  assert.equal(consumerAcceptanceDecision({ verdict: n, headSha: HEAD, ...human, humanResult: "skipped" }).status, "NEEDS_HUMAN");
+});

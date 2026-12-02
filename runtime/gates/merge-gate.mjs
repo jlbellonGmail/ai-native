@@ -57,7 +57,8 @@ export function approvalEvidence({ approvals = [], humanMergers = [], runId, hea
   };
   const b = bindApproval({ approvals, environment: HUMAN_ENVIRONMENT, expected: { repo, runId, attempt, headSha, verdictSha256 }, verdictRun, authorize });
   if (!b.ok) return { ok: false, reason: b.reason, token: b.token ?? null };
-  const a = (Array.isArray(approvals) ? approvals : []).find((x) => x?.state === "approved" && typeof x.comment === "string" && x.comment.includes(b.token));
+  // the evidence is the record that was authorised, never a second search (Codex review of 8248c5b)
+  const a = b.approval;
   return { ok: true, record: { runId: String(runId), attempt: String(attempt), environment: HUMAN_ENVIRONMENT, headSha, verdictSha256, reviewer: { login: a.user?.login, id: a.user?.id ?? null }, approvedAt, findingsDigest, token: b.token, comment: String(a.comment ?? "").slice(0, 300) } };
 }
 
@@ -65,7 +66,7 @@ export function approvalEvidence({ approvals = [], humanMergers = [], runId, hea
  * @param verdict  parsed verdict JSON or null; @param approval result of approvalEvidence (finalize only)
  * @returns {{ findings, check: { pending, conclusion, title, summary } }}
  */
-export function evaluateAcceptance(verdict, { headSha, humanReviewed = false, approval = null, token = null } = {}) {
+export function evaluateAcceptance(verdict, { headSha, humanReviewed = false, approval = null, token = null, reviewEnded = null } = {}) {
   const blocked = (detail) => ({ findings: [{ code: "ACCEPTANCE_BLOCKED", detail }], check: { pending: false, conclusion: "failure", title: `ACCEPTANCE_BLOCKED: ${detail}`.slice(0, 250), summary: detail } });
   if (!verdict || typeof verdict !== "object" || Array.isArray(verdict) || verdict.schemaVersion !== 1) return blocked("no trusted acceptance verdict for this head SHA");
   if (verdict.headSha !== headSha) return blocked(`acceptance verdict is bound to ${String(verdict.headSha).slice(0, 12)}, not to the head ${String(headSha).slice(0, 12)}`);
@@ -79,6 +80,8 @@ export function evaluateAcceptance(verdict, { headSha, humanReviewed = false, ap
   // NEEDS_HUMAN: governance findings (contract created/changed, N/A, DOWNGRADE) wait for the human Environment
   // R-4: the approval must name this verdict; without a token (unreadable verdict bytes, no run) nothing can be bound
   const bindLine = token ? `\n\nTo approve, the comment of the ${HUMAN_ENVIRONMENT} approval must contain exactly:\n\n    ${token}` : `\n\nNo approval token could be computed for this run: the approval cannot be bound, so it will be BLOCKED.`;
+  // a rejected, failed or timed-out human review is terminal: BLOCKED, never left pending
+  if (reviewEnded) return blocked(`the ${HUMAN_ENVIRONMENT} review ended '${String(reviewEnded).slice(0, 20)}': no approval`);
   if (!humanReviewed) return { findings: [{ code: "ACCEPTANCE_HUMAN_REVIEW", detail: `${kinds.length} acceptance governance finding(s) need the human Environment approval` }], check: { pending: true, conclusion: null, title: "ACCEPTANCE_NEEDS_HUMAN", summary: `${summary("Pending the human Environment approval for this head SHA.")}${bindLine}` } };
   if (!approval?.ok) return blocked(`human review reported but not verifiable: ${approval?.reason ?? "no approval evidence"}`);
   return { findings: [], check: { pending: false, conclusion: "success", title: `ACCEPTANCE_APPROVED by ${approval.record.reviewer.login}`, summary: `${summary("Approved by the human Environment gate for this exact head SHA.")}\n\napproval: ${JSON.stringify(approval.record)}` } };
@@ -158,6 +161,9 @@ function main() {
   // The merge-gate check itself is excluded from its own inputs by construction
   // (it is not in requiredChecks), so there is no circular dependency.
   const humanReviewed = process.env.HUMAN_REVIEWED === "true";
+  // finalize also runs when the human-review job ended without success (rejected, failed, timed out): terminal
+  const reviewResult = process.env.HUMAN_REVIEW_RESULT ?? "";
+  const reviewEnded = reviewResult && reviewResult !== "success" ? reviewResult : null;
   const expectedHeadSha = process.env.EXPECTED_HEAD_SHA || null;
   // A stale run (re-run of an old approval, or a push after it) must not publish anything on the newer head.
   if (expectedHeadSha && expectedHeadSha !== data.pr.headSha) {
@@ -180,10 +186,10 @@ function main() {
         approval = approvalEvidence({ approvals, humanMergers: config.governance.humanMergers ?? [], runId, headSha: data.pr.headSha, findingsDigest: raw.digest ?? null, approvedAt, repo, attempt, verdictSha256, verdictRun: raw.analysisRun ?? null });
       } catch (e) { approval = { ok: false, reason: `approval could not be read: ${String(e.message).slice(0, 120)}` }; }
     }
-    acceptance = evaluateAcceptance(raw, { headSha: data.pr.headSha, humanReviewed, approval, token });
+    acceptance = evaluateAcceptance(raw, { headSha: data.pr.headSha, humanReviewed, approval, token, reviewEnded });
     if (token && raw?.status === "NEEDS_HUMAN" && !humanReviewed) console.log(`approval token for this run attempt: ${token}`);
   }
-  const verdict = evaluateMergeGate({ config, ...data, humanReviewed, expectedHeadSha, acceptance });
+  const verdict = terminalReview(evaluateMergeGate({ config, ...data, humanReviewed, expectedHeadSha, acceptance }), reviewEnded);
   console.log(verdict.title);
   for (const f of verdict.findings) console.log(`- [${f.code}] ${f.detail}`);
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `needs_human=${verdict.needsHuman}
@@ -217,6 +223,15 @@ function main() {
 `);
     console.log(`acceptance check run ${ar.id}: ${a.title}`);
   }
+}
+
+/**
+ * A human review that ended without approval (rejected, failed, timed out) makes a pending verdict final: the check
+ * is published as a failure, never left in_progress (Codex review of 8248c5b).
+ */
+export function terminalReview(verdict, reviewEnded) {
+  if (!reviewEnded || !verdict.needsHuman) return verdict;
+  return { ...verdict, needsHuman: false, conclusion: "failure", title: `BLOCKED: the ${HUMAN_ENVIRONMENT} review ended '${String(reviewEnded).slice(0, 20)}'`, findings: [...verdict.findings, { code: "HUMAN_REVIEW_NOT_APPROVED", detail: `the ${HUMAN_ENVIRONMENT} review ended '${String(reviewEnded).slice(0, 20)}'` }] };
 }
 
 /** SHA-256 (hex) of the verdict file bytes, under the same bounds as readVerdict; null when unreadable. */

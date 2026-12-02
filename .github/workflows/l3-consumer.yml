@@ -6,7 +6,7 @@ name: l3-consumer
 #   on: { pull_request: { branches: [main] } }
 #   jobs:
 #     l3:
-#       permissions: { contents: read }
+#       permissions: { contents: read, actions: read }
 #       uses: jlbellonGmail/ai-native/.github/workflows/l3-consumer.yml@<40-hex sha>
 #
 # TRUST ROOT (P44). The code that judges a PR must not be chosen by that PR:
@@ -40,10 +40,12 @@ name: l3-consumer
 #                         artifact named acceptance-verdict first.
 # Consumer preconditions verified by the analyzer and the decision (v4.1.0 residuals R-2..R-4); without them the
 # gate is BLOCKED, never PASS:
-#   * the target branch requires "<job> / acceptance-governance" with "Require branches to be up to date" (strict),
-#     and the PR head contains the target tip (the verdict judges the target tip's policy, not the merge base);
-#   * the target branch requires a code-owner review (ruleset pull_request: require_code_owner_review, >= 1 approval)
-#     and CODEOWNERS at the target tip owns the caller workflow and CODEOWNERS itself;
+#   * the target branch requires this run's exact "<caller job> / acceptance-governance" check, from GitHub Actions,
+#     with "Require branches to be up to date" (strict), and the PR head contains the target tip (the verdict judges
+#     the target tip's policy, not the merge base); a base-ref input other than the PR's target fails the gate;
+#   * the target branch requires a code-owner review (ruleset pull_request: require_code_owner_review, >= 1 approval,
+#     dismiss_stale_reviews_on_push), CODEOWNERS at the target tip owns the caller workflow and every CODEOWNERS
+#     location, and GitHub's CODEOWNERS validation reports no error;
 #   * the approver is a required User reviewer of the Environment in the repository settings, and the approval
 #     comment contains the AI-NATIVE-APPROVE token printed by acceptance-analyze for this run attempt and verdict.
 # `platform-ref` (optional) overrides the platform commit, ONLY for evidence runs of a platform not yet
@@ -106,6 +108,9 @@ jobs:
           set -euo pipefail
           base="${BASE_REF:-${EVENT_BASE:-}}"
           [ -n "$base" ] || { echo "::error::no base branch: call this workflow from a pull_request event or pass base-ref (a gate must not run without its base)"; exit 1; }
+          # R-2: on a pull_request the base is the PR's real target; an override naming another branch would judge the
+          # PR against that branch's tip, rules and lock (Codex review of 8248c5b)
+          if [ -n "$EVENT_BASE" ] && [ -n "$BASE_REF" ] && [ "$BASE_REF" != "$EVENT_BASE" ]; then echo "::error::base-ref '$BASE_REF' differs from the pull request target '$EVENT_BASE'"; exit 1; fi
           [[ "$base" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "::error::invalid base-ref"; exit 1; }
           git -C consumer fetch --no-tags origin "$base"
           git -C consumer rev-parse --verify "origin/$base" >/dev/null
@@ -330,11 +335,17 @@ jobs:
           # succeeded; otherwise no log, so the analyzer BLOCKS
           attempt=$(jq -r '.attempt // empty' <<<"$run"); [[ "$attempt" =~ ^[0-9]+$ ]] || attempt=0
           job_id=$(gh api --paginate --slurp "repos/$REPO/actions/runs/$RUN_ID/attempts/$attempt/jobs?per_page=100" | jq -r '[.[].jobs[] | select(.name == "acceptance-closure" or (.name | endswith(" / acceptance-closure")))] | if length == 1 and .[0].conclusion == "success" then .[0].id else empty end') || job_id=""
+          # R-2: the exact name GitHub gives THIS run's decision job ("<caller job> / acceptance-governance"), derived from
+          # this analyze job's own name; the target rules must require exactly that name (no suffix match)
+          context=$(gh api --paginate --slurp "repos/$REPO/actions/runs/$RUN_ID/attempts/$attempt/jobs?per_page=100" | jq -r '[.[].jobs[] | select(.name == "acceptance-analyze" or (.name | endswith(" / acceptance-analyze")))] | if length == 1 then (.[0].name | sub("acceptance-analyze$"; "acceptance-governance")) else empty end') || context=""
+          echo "context=$context" >> "$GITHUB_OUTPUT"
           if [ -n "$job_id" ]; then gh api --allow-escape-sequences "repos/$REPO/actions/jobs/$job_id/logs" > closure.log || rm -f closure.log; fi
           [ -f closure.log ] && [ "$(wc -c < closure.log)" -le 16777216 ] || { echo "no bounded closure job log"; rm -f closure.log; }
           # R-2/R-3 (v4.1.0): the target branch rules, read here (never from the PR); unreadable -> null -> BLOCKED
           branch=$(jq -rn --arg b "$BASE" '$b|@uri')
           gh api "repos/$REPO/rules/branches/$branch" > target-rules.json 2>/dev/null || echo null > target-rules.json
+          # R-3: GitHub's own validation of the CODEOWNERS at the target (an owner without write access is an error)
+          gh api "repos/$REPO/codeowners/errors?ref=$branch" > codeowners-errors.json 2>/dev/null || echo null > codeowners-errors.json
 
       - name: Analyze (trusted platform code, candidate as data)
         id: verdict
@@ -343,6 +354,7 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           RUN_JSON: ${{ steps.run.outputs.run }}
           CALLER: ${{ steps.run.outputs.path }}
+          CONTEXT: ${{ steps.run.outputs.context }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
@@ -350,7 +362,7 @@ jobs:
           # consumer's target must require code-owner review with BASE CODEOWNERS owning the caller workflow
           base=$(git -C objects rev-parse refs/candidate/base)
           log_arg=(); [ -f closure.log ] && log_arg=(--closure-log closure.log)
-          node platform/runtime/acceptance/verdict.mjs --repo objects --base "$base" --head "$HEAD_SHA" --closure closure --run "$RUN_JSON" --closure-workflow "$CALLER" "${log_arg[@]}" --target-rules target-rules.json --required-context acceptance-governance --protection-mode consumer --out verdict.json || rc=$?; echo "analyzer exit ${rc:-0}: a non-PASS verdict is carried in verdict.json and fails acceptance-governance"
+          node platform/runtime/acceptance/verdict.mjs --repo objects --base "$base" --head "$HEAD_SHA" --closure closure --run "$RUN_JSON" --closure-workflow "$CALLER" "${log_arg[@]}" --target-rules target-rules.json --required-context "$CONTEXT" --protection-mode consumer --codeowners-errors codeowners-errors.json --out verdict.json || rc=$?; echo "analyzer exit ${rc:-0}: a non-PASS verdict is carried in verdict.json and fails acceptance-governance"
           jq -e '.schemaVersion == 1 and .headSha == env.HEAD_SHA' verdict.json >/dev/null || echo '{"schemaVersion":1,"headSha":null,"status":"BLOCKED","reasons":["analyzer produced no verdict"],"findings":[]}' > verdict.json
           echo "status=$(jq -r .status verdict.json)" >> "$GITHUB_OUTPUT"
           sha=$(sha256sum verdict.json | cut -d' ' -f1)

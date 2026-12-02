@@ -1,21 +1,26 @@
 // Residuals R-2 and R-3 of v4.1.0: preconditions on the TARGET branch that the trusted verdict verifies from data the
-// candidate cannot write (the branch rules read from the GitHub API by the analyze job, and CODEOWNERS read as a Git
-// object of the target branch tip). Pure functions: no network, no candidate code.
+// candidate cannot write (the branch rules and CODEOWNERS errors read from the GitHub API by the analyze job, and
+// CODEOWNERS read as a Git object of the target branch tip). Pure functions: no network, no candidate code.
 //
 // R-2. A verdict is computed against one BASE. When the target branch moves and its required checks are not
 //      "strict" (up to date before merging), GitHub keeps the old green check on the same head SHA, so the merge
-//      lands a combination no verdict judged. Required: the gate's check is required by a rule with
-//      strict_required_status_checks_policy=true (and, in analyze, the head must contain the target tip).
+//      lands a combination no verdict judged. Required: THIS gate's exact check name is required, from its expected
+//      source, by a rule with strict_required_status_checks_policy=true (and, in analyze, the head must contain the
+//      live target tip).
 // R-3. In a consumer, the caller workflow runs from the PR head (pull_request): the candidate can edit the call, its
 //      Environment and reviewer inputs, or drop the call. The platform cannot stop that edit from inside the run, so
-//      it requires a verifiable precondition: code-owner review is required on the target branch and the BASE
-//      CODEOWNERS assigns an owner to the caller workflow and to the CODEOWNERS file itself. Without it the consumer
-//      is BLOCKED (never PASS), and the reason names the missing configuration.
+//      it requires a verifiable precondition: a code-owner review is required on the target branch and dismissed on
+//      a new push, the CODEOWNERS file GitHub uses at the target tip assigns owners to the caller workflow and to every
+//      CODEOWNERS location (so a higher-priority CODEOWNERS cannot be added unreviewed), and GitHub reports no error
+//      in it (an owner without write access is an error there). Without it the consumer is BLOCKED, never PASS.
 //
 // Not verifiable with a read-only token, so stated as limits: ruleset bypass actors (the branch-rules endpoint does not
 // list them) and whether the code owners are humans independent of the author.
 
+// GitHub's lookup order: the first file found is the only one used
 export const CODEOWNERS_PATHS = [".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS"];
+// the GitHub Actions app: the source of every workflow job's check
+export const GITHUB_ACTIONS_APP_ID = 15368;
 
 const OWNER = /^(?:@[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\/[A-Za-z0-9._-]+)?|[^@\s]+@[^@\s]+\.[^@\s]+)$/;
 
@@ -54,38 +59,46 @@ export function codeownersFor(text, path) {
   return owners ?? [];
 }
 
-const ruleList = (rules) => (Array.isArray(rules) ? rules.filter((r) => r && typeof r === "object") : null);
-const contextMatches = (context, required) => typeof context === "string" && (context === required || context.endsWith(` / ${required}`));
+const isObj = (x) => x !== null && typeof x === "object" && !Array.isArray(x);
+const ruleList = (rules) => (Array.isArray(rules) && rules.every(isObj) ? rules : null);
 
 /**
- * @param rules          GET /repos/{o}/{r}/rules/branches/{branch} (array) or null when it could not be read
- * @param requiredContext the gate's check (platform: "ai-native/merge-gate"; consumer: "acceptance-governance",
- *                        which GitHub reports as "<caller job> / acceptance-governance")
- * @param mode           "platform" (the gate runs from BASE, pull_request_target) | "consumer" (caller runs from head)
- * @param callerPath     consumer only: the caller workflow path of this run
- * @param codeowners     consumer only: { path, text } of the CODEOWNERS file at the target tip, or null
+ * @param rules            GET /repos/{o}/{r}/rules/branches/{branch} (array), or null when it could not be read
+ * @param requiredContext  the gate's exact check name (platform "ai-native/merge-gate"; consumer the run's own
+ *                         "<caller job> / acceptance-governance")
+ * @param mode             "platform" (the gate runs from BASE, pull_request_target) | "consumer" (caller runs from head)
+ * @param callerPath       consumer only: the caller workflow path of this run
+ * @param codeowners       consumer only: { path, text } of the CODEOWNERS file GitHub uses at the target tip, or null
+ * @param codeownersErrors consumer only: GET /repos/{o}/{r}/codeowners/errors?ref=<target> (object), or null
  * @returns {{ ok: boolean, reasons: string[] }}
  */
-export function targetProtection({ rules, requiredContext, mode = "platform", callerPath = null, codeowners = null }) {
+export function targetProtection({ rules, requiredContext, mode, callerPath = null, codeowners = null, codeownersErrors = null }) {
   const reasons = [];
+  if (mode !== "platform" && mode !== "consumer") return { ok: false, reasons: [`unknown protection mode '${String(mode).slice(0, 40)}': the target preconditions cannot be verified`] };
   const list = ruleList(rules);
-  if (!list) return { ok: false, reasons: ["the target branch rules could not be read: the strict-check precondition cannot be verified (R-2)"] };
-  if (typeof requiredContext !== "string" || !requiredContext) return { ok: false, reasons: ["no required gate context to verify"] };
-  const checks = list.filter((r) => r.type === "required_status_checks");
-  const holding = checks.filter((r) => (r.parameters?.required_status_checks ?? []).some((c) => contextMatches(c?.context, requiredContext)));
-  if (!holding.length) reasons.push(`the target branch does not require the check '${requiredContext}': configure a ruleset required_status_checks rule with it (R-2)`);
-  else if (!holding.some((r) => r.parameters?.strict_required_status_checks_policy === true)) reasons.push(`the target branch requires '${requiredContext}' without "Require branches to be up to date before merging" (strict): a verdict computed on an older base could be merged after the base moves (R-2)`);
+  if (!list) return { ok: false, reasons: ["the target branch rules could not be read (or are not a rule list): the strict-check precondition cannot be verified (R-2)"] };
+  if (typeof requiredContext !== "string" || !requiredContext || requiredContext.length > 200) return { ok: false, reasons: ["the gate's exact check name is unknown: the strict-check precondition cannot be verified (R-2)"] };
+  // the exact check name, from the expected source: the platform check from a pinned App (never "any source" and
+  // never GitHub Actions, which every workflow of the repository can post as); a consumer's job from GitHub Actions
+  const sourceOk = (id) => (mode === "platform" ? Number.isInteger(id) && id > 0 && id !== GITHUB_ACTIONS_APP_ID : id === GITHUB_ACTIONS_APP_ID);
+  const holding = list.filter((r) => r.type === "required_status_checks" && isObj(r.parameters) && Array.isArray(r.parameters.required_status_checks)
+    && r.parameters.required_status_checks.some((c) => isObj(c) && c.context === requiredContext && sourceOk(c.integration_id)));
+  if (!holding.length) reasons.push(`the target branch does not require the check '${requiredContext}' from ${mode === "platform" ? "a pinned App" : "GitHub Actions"} (ruleset required_status_checks with that exact name and source) (R-2)`);
+  else if (!holding.some((r) => r.parameters.strict_required_status_checks_policy === true)) reasons.push(`the target branch requires '${requiredContext}' without "Require branches to be up to date before merging" (strict): a verdict computed on an older base could be merged after the base moves (R-2)`);
   if (mode === "consumer") {
     if (typeof callerPath !== "string" || !/^\.github\/workflows\/[^/]+\.ya?ml$/.test(callerPath)) reasons.push("the caller workflow path of this run is unknown: its protection cannot be verified (R-3)");
-    const pr = list.filter((r) => r.type === "pull_request");
-    if (!pr.some((r) => r.parameters?.require_code_owner_review === true && Number(r.parameters?.required_approving_review_count) >= 1)) {
-      reasons.push("the target branch does not require a code-owner review (ruleset pull_request: require_code_owner_review=true, required_approving_review_count>=1): the PR can edit its own caller workflow, Environment and reviewers (R-3)");
-    }
-    if (!codeowners || typeof codeowners.text !== "string") reasons.push(`no CODEOWNERS file at the target branch tip (${CODEOWNERS_PATHS.join(", ")}) (R-3)`);
+    const pr = list.filter((r) => r.type === "pull_request" && isObj(r.parameters));
+    const good = pr.filter((r) => r.parameters.require_code_owner_review === true && Number.isInteger(r.parameters.required_approving_review_count) && r.parameters.required_approving_review_count >= 1);
+    if (!good.length) reasons.push("the target branch does not require a code-owner review (ruleset pull_request: require_code_owner_review=true, required_approving_review_count>=1): the PR can edit its own caller workflow, Environment and reviewers (R-3)");
+    else if (!good.some((r) => r.parameters.dismiss_stale_reviews_on_push === true)) reasons.push("the code-owner review is not dismissed on a new push (dismiss_stale_reviews_on_push=false): an owner's approval of one caller edit would still count after the caller is rewritten (R-3)");
+    if (!codeowners || typeof codeowners.text !== "string" || !CODEOWNERS_PATHS.includes(codeowners.path)) reasons.push(`no CODEOWNERS file at the target branch tip (${CODEOWNERS_PATHS.join(", ")}) (R-3)`);
     else {
-      if (callerPath && !codeownersFor(codeowners.text, callerPath).length) reasons.push(`CODEOWNERS at the target tip assigns no owner to ${callerPath} (R-3)`);
-      if (!codeownersFor(codeowners.text, codeowners.path).length) reasons.push(`CODEOWNERS at the target tip assigns no owner to ${codeowners.path} itself (R-3)`);
+      if (callerPath && !codeownersFor(codeowners.text, callerPath).length) reasons.push(`CODEOWNERS (${codeowners.path}) at the target tip assigns no owner to ${callerPath} (R-3)`);
+      // every location, not only the file in use: an unowned higher-priority location could be added unreviewed
+      for (const p of CODEOWNERS_PATHS) if (!codeownersFor(codeowners.text, p).length) reasons.push(`CODEOWNERS (${codeowners.path}) at the target tip assigns no owner to ${p} (R-3)`);
     }
+    if (!isObj(codeownersErrors) || !Array.isArray(codeownersErrors.errors)) reasons.push("GitHub's CODEOWNERS validation could not be read: owners without write access or invalid lines cannot be ruled out (R-3)");
+    else if (codeownersErrors.errors.length) reasons.push(`GitHub reports ${codeownersErrors.errors.length} CODEOWNERS error(s) at the target tip (for example an owner without write access): ${String(codeownersErrors.errors[0]?.message ?? codeownersErrors.errors[0]?.kind ?? "").slice(0, 160)} (R-3)`);
   }
   return { ok: reasons.length === 0, reasons };
 }

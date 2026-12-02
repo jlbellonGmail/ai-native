@@ -17,7 +17,7 @@ import { parseStructured, evaluateObserved, caseStatus } from "./results-parser.
 import { consolidate } from "./result.mjs";
 import { buildGraph } from "./graph.mjs";
 import { analyzeImpact, gitRefResolver } from "./impact.mjs";
-import { caseSurface, caseSurfaceDirs, caseImplementationFindings } from "./case-surface.mjs";
+import { caseSurfaceReport, caseFindings } from "./case-surface.mjs";
 import { CODEOWNERS_PATHS, targetProtection } from "./target-protection.mjs";
 
 const MAX_BYTES = 1024 * 1024;
@@ -60,9 +60,9 @@ const objectKind = (repo, sha, path) => {
 const filesUnder = (repo, sha, dir) => {
   try { return execFileSync("git", ["ls-tree", "-r", "-z", "--name-only", sha, "--", dir], { cwd: repo, encoding: "utf8", maxBuffer: 16 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] }).split("\0").filter(Boolean); } catch { return []; }
 };
-/** R-1: the case implementation surface of the validation contract at one revision, read as Git objects. */
+/** R-1: the case implementation surface report of the validation contract at one revision, read as Git objects. */
 export function caseSurfaceAt(repo, sha, contract) {
-  return caseSurface({ contract, kind: (p) => objectKind(repo, sha, p), read: (p) => gitBlob(repo, sha, p).text ?? null, list: (d) => filesUnder(repo, sha, d) });
+  return caseSurfaceReport({ contract, kind: (p) => objectKind(repo, sha, p), read: (p) => gitBlob(repo, sha, p).text ?? null, list: (d) => filesUnder(repo, sha, d) });
 }
 
 // the code that PRODUCES the closure artifact: the CI workflow plus the transitive relative imports of the closure
@@ -197,21 +197,25 @@ export function deriveClosure({ repo, head, slugs, closureDir, run, closureLog =
 
 /** @returns verdict { schemaVersion, headSha, baseSha, status: PASS|NEEDS_HUMAN|BLOCKED|FAIL, findings, reasons, closure } */
 /**
- * `protection` (the trusted workflows always pass it): { rules, requiredContext, mode } with `rules` the target branch
- * rules read from the API (null when unreadable). With it, `base` must be the target branch TIP and the head must
- * contain it (R-2), and the target branch must hold the strict / code-owner preconditions (R-2, R-3).
+ * `protection` (the trusted CLI always passes it): { rules, requiredContext, mode, expectedBaseTip, codeownersErrors }
+ * read from the API by the analyze job (null when unreadable), or { missing: true }. With it, `base` must be the live
+ * target branch TIP and the head must contain it (R-2), and the target branch must hold the strict / code-owner
+ * preconditions (R-2, R-3). Anything missing or unreadable is BLOCKED.
  */
 export function analyze({ repo, base, head, closureDir = null, run = null, closureLog = null, closureWorkflow = CLOSURE_WORKFLOW, protection = null }) {
   const reasons = [];
   if (!SHA.test(String(base)) || !SHA.test(String(head))) return { schemaVersion: 1, headSha: head ?? null, baseSha: base ?? null, status: "BLOCKED", findings: [], reasons: ["base and head must be full commit SHAs"] };
-  if (protection) {
-    // R-2: the policy is the target tip's, and the candidate must already contain it: a verdict against an older
-    // merge base would judge an older contract, plan or case set than the one the merge produces
+  if (protection?.missing) reasons.push("no target branch rules were given to the analyzer: R-2/R-3 cannot be verified (pass --target-rules, --required-context and --protection-mode)");
+  else if (protection) {
+    // R-2: the policy is the live target tip's, and the candidate must already contain it: a verdict against an older
+    // merge base, or a tip that moved since the event, would judge an older policy than the one the merge produces
+    if ("expectedBaseTip" in protection && protection.expectedBaseTip !== base) reasons.push(`the target branch tip is ${String(protection.expectedBaseTip ?? "unreadable").slice(0, 40)}, not the evaluated base ${base}: re-run on the current tip (R-2)`);
     let contains = false;
     try { execFileSync("git", ["merge-base", "--is-ancestor", base, head], { cwd: repo, stdio: "ignore" }); contains = true; } catch { contains = false; }
     if (!contains) reasons.push("the candidate does not contain the current tip of the target branch: update the branch so the verdict judges the policy the merge will produce (R-2)");
+    // the CODEOWNERS GitHub uses is the first found in its lookup order
     const owners = CODEOWNERS_PATHS.map((p) => ({ path: p, text: gitBlob(repo, base, p).text })).find((x) => typeof x.text === "string") ?? null;
-    const t = targetProtection({ rules: protection.rules ?? null, requiredContext: protection.requiredContext, mode: protection.mode, callerPath: closureWorkflow, codeowners: owners });
+    const t = targetProtection({ rules: protection.rules ?? null, requiredContext: protection.requiredContext, mode: protection.mode, callerPath: closureWorkflow, codeowners: owners, codeownersErrors: protection.codeownersErrors ?? null });
     reasons.push(...t.reasons);
   }
   // NUL-delimited: line output quotes non-ASCII paths, and anchored patterns would miss them
@@ -242,12 +246,11 @@ export function analyze({ repo, base, head, closureDir = null, run = null, closu
   // the BASE or the candidate contract is a governance finding: a weakened or deleted assertion never passes silently
   const bc = b0.contract && !b0.contract.__invalid ? b0.contract : null;
   const hc = h0.contract && !h0.contract.__invalid ? h0.contract : null;
-  findings.push(...caseImplementationFindings({
-    baseSurface: caseSurfaceAt(repo, base, bc),
-    headSurface: caseSurfaceAt(repo, head, hc),
+  findings.push(...caseFindings({
+    baseReport: caseSurfaceAt(repo, base, bc),
+    headReport: caseSurfaceAt(repo, head, hc),
     same: (p) => objectId(repo, base, p) === objectId(repo, head, p),
     atBase: (p) => objectId(repo, base, p) !== null,
-    dirs: [...caseSurfaceDirs({ contract: bc, kind: (p) => objectKind(repo, base, p) }), ...caseSurfaceDirs({ contract: hc, kind: (p) => objectKind(repo, head, p) })],
   }));
   for (const slug of slugs) {
     const pb = read(base, `specs/${slug}/acceptance/plan.json`);
@@ -287,7 +290,9 @@ export function analyze({ repo, base, head, closureDir = null, run = null, closu
     featureSlugs.sort();
   }
   // merge closure: without the CI artifact of this exact head, a changed feature's acceptance is BLOCKED (RF-31)
-  const producer = featureSlugs.length ? producerChanges(repo, base, head, closureWorkflow) : [];
+  // computed for every change, not only when a feature is selected: a caller-only edit (its Environment or reviewer
+  // inputs) is a finding even when no feature closes (Codex review of 8248c5b)
+  const producer = producerChanges(repo, base, head, closureWorkflow);
   // audit N-58: a candidate that changes the closure producer (ci.yml, ci-closure.mjs and its imports, or the
   // consumer's caller workflow) produced its own artifact. The closure is still derived (a FAIL stays FAIL, a missing
   // or unanchored output stays BLOCKED), but its PASS can never close silently: it is the governance finding
@@ -319,12 +324,17 @@ if (process.argv[1] && resolve(fileURLToPath(import.meta.url)) === resolve(proce
   const closureWorkflow = v("--closure-workflow") ?? CLOSURE_WORKFLOW;
   // --target-rules <file> --required-context <check> [--protection-mode platform|consumer]: an unreadable or invalid
   // rules file is null, which targetProtection reports as BLOCKED (fail closed)
-  let protection = null;
-  if (a.includes("--target-rules")) {
-    let rules = null;
-    try { const t = readBounded(resolve(v("--target-rules")), 4 * 1024 * 1024); rules = t === null ? null : JSON.parse(t); } catch { rules = null; }
-    protection = { rules, requiredContext: v("--required-context") ?? "", mode: v("--protection-mode") === "consumer" ? "consumer" : "platform" };
-  }
+  // the protection inputs are mandatory for the CLI (the trusted workflows): omitting them is BLOCKED, never a skip
+  const json = (flag) => { try { const t = v(flag) ? readBounded(resolve(v(flag)), 4 * 1024 * 1024) : null; return t === null ? null : JSON.parse(t); } catch { return null; } };
+  const protection = a.includes("--target-rules")
+    ? {
+      rules: json("--target-rules"),
+      requiredContext: v("--required-context") ?? "",
+      mode: v("--protection-mode") ?? "",
+      codeownersErrors: json("--codeowners-errors"),
+      ...(a.includes("--expected-base-tip") ? { expectedBaseTip: /^[0-9a-f]{40}$/.test(v("--expected-base-tip") ?? "") ? v("--expected-base-tip") : null } : {}),
+    }
+    : { missing: true };
   const verdict = analyze({ repo: resolve(v("--repo") ?? "."), base: v("--base"), head: v("--head"), closureDir: v("--closure") ? resolve(v("--closure")) : null, run, closureLog, closureWorkflow, protection });
   // R-4: the run attempt of THIS analysis, which an approval token must name (from the job environment, never the PR)
   const runId = process.env.GITHUB_RUN_ID, runAttempt = process.env.GITHUB_RUN_ATTEMPT;
