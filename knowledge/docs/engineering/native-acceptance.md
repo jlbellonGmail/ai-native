@@ -99,9 +99,12 @@ A consumer without a validation contract gets `BLOCKED` with an actionable diagn
   * a `pull_request` rule with `require_code_owner_review`, at least one approval and
     `dismiss_stale_reviews_on_push`, so an owner's approval of one caller edit does not survive a rewrite;
   * a CODEOWNERS file at the target tip that gives owners to the caller workflow, to every other workflow and to a
-    new file under `.github/workflows/` (an unowned workflow could post the same required check name), and to every
+    new file under `.github/workflows/` of either extension (`.yml`, `.yaml`; an unowned workflow could post the same
+    required check name), with no owner-less line that may match a file there (checked conservatively: any wildcard
+    that can reach one counts, wherever the line is), and to every
     CODEOWNERS location (`.github/`, root, `docs/`), so an unowned higher-priority file cannot be added unreviewed.
-    The file in use is chosen from one successful tree listing; a failed listing or an unreadable file is BLOCKED;
+    The file in use is the first regular file of one successful tree listing (a directory at a higher-priority
+    path is not one); a failed listing or an unreadable file is BLOCKED;
   * no error in GitHub's own CODEOWNERS validation of the evaluated tip (an owner without write access is one);
   * an approver who is a required User reviewer of the Environment as the repository settings report it, not only
     a login of the caller's `acceptance-reviewers` input.

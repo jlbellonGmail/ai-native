@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { analyze } from "./verdict.mjs";
 import { closureRun } from "./ci-closure.mjs";
 import { caseSurface, caseSurfaceReport, caseFindings, caseImplementationFindings, repoPath, MAX_FILES, hasComputedImport } from "./case-surface.mjs";
-import { codeownersFor, codeownersPattern, targetProtection } from "./target-protection.mjs";
+import { codeownersFor, codeownersPattern, targetProtection, mayMatchWorkflow } from "./target-protection.mjs";
 import { makeConsumer, git, put, BUGGY_SRC, GOOD_SRC, CONTRACT } from "./acceptance.fixture.mjs";
 
 const CALLER = ".github/workflows/l3.yml";
@@ -497,6 +497,14 @@ test("workflows: merge-gate and l3-consumer pass the target tip, the target rule
   assert.match(l3Analyze, /BASE_SHA: \$\{\{ needs\.l3\.outputs\.base_sha \}\}[\s\S]*base="\$BASE_SHA"/);
   const l3Closure = l3.slice(l3.indexOf("\n  acceptance-closure:\n"), l3.indexOf("\n  acceptance-analyze:\n"));
   assert.match(l3Closure, /ci-closure\.mjs --project consumer --base "\$BASE_SHA" --out/);
+  // Codex review of c9c829a: the bindings themselves (removing one would leave the steps above unchanged), and the lock
+  // read and the L3 gate on the same snapshot SHA, never on the branch name
+  assert.match(l3, /\n      base_sha: \$\{\{ steps\.base\.outputs\.base_sha \}\}\n/);
+  assert.match(l3Closure, /\n          BASE_SHA: \$\{\{ needs\.l3\.outputs\.base_sha \}\}\n/);
+  assert.equal((l3.match(/\n          BASE_SHA: \$\{\{ steps\.base\.outputs\.base_sha \}\}\n/g) ?? []).length, 2);
+  assert.match(l3, /git -C consumer show "\$BASE_SHA:ai-native\.lock\.json"/);
+  assert.match(l3, /l3\.mjs --project consumer --cache "\$RUNNER_TEMP\/ai-native-cache" --base "\$BASE_SHA" --require-base/);
+  assert.doesNotMatch(l3, /origin\/\$BASE:ai-native\.lock\.json|--base "origin\/\$BASE"/);
   assert.match(l3Analyze, /CONTEXT: \$\{\{ steps\.run\.outputs\.context \}\}/);
   // the exact decision-job name of THIS run, derived from this analyze job's own name
   assert.ok(l3Analyze.includes(`select(.name == "acceptance-analyze" or (.name | endswith(" / acceptance-analyze")))] | if length == 1 then (.[0].name | sub("acceptance-analyze$"; "acceptance-governance")) else empty end') || context=""`));
@@ -535,4 +543,46 @@ test("R-1 rule (GI pilot on 95b9cd1): a case directory created by the change is 
   const base = { files: ["tests/pilot/test_a.py"], dirs: ["tests/pilot"], unresolved: [] };
   const added = caseFindings({ baseReport: base, headReport: head, same: (p) => p === "tests/pilot/test_a.py", atBase: (p) => p === "tests/pilot/test_a.py" });
   assert.deepEqual(added.map((f) => f.detail.split(" ")[0]), ["tests/pilot/conftest.py"]);
+});
+
+// ---- Codex review of c9c829a ---------------------------------------------------------------------------------------
+
+test("R-3 (Codex review of c9c829a): a new workflow of either extension, and owner-less lines that may match one", () => {
+  const consumer = (text) => targetProtection({ rules: strictRules(CTX), requiredContext: CTX, mode: "consumer", callerPath: CALLER, codeowners: { path: ".github/CODEOWNERS", text }, codeownersErrors: NO_ERRORS, workflowFiles: WORKFLOWS });
+  const locations = "/.github/CODEOWNERS @acme/devs\n/CODEOWNERS @acme/devs\n/docs/ @acme/devs\n";
+  assert.deepEqual(consumer(`${locations}/.github/workflows/ @acme/devs\n`), { ok: true, reasons: [] });
+  assert.deepEqual(consumer(`${locations}/.github/workflows/*.y*ml @acme/devs\n`), { ok: true, reasons: [] });
+  // owning only `*.yml` leaves a NEW `.yaml` workflow unowned: it could post the required check (this passed before)
+  const ymlOnly = consumer(`${locations}/.github/workflows/*.yml @acme/devs\n`);
+  assert.equal(ymlOnly.ok, false);
+  assert.match(ymlOnly.reasons.join("\n"), /new file under \.github\/workflows\/ \(for example "ai-native-probe-new-workflow\.yaml"\)/);
+  // a later line without owners for SOME names unsets them for a new workflow of that name, whatever the probes say
+  for (const gap of ["/.github/workflows/z*.yml", ".github/workflows/z*", "z*.yaml", "evil.yml", "/.github/*/x.yml", "**/z*.yml", "workflows/", "/.github/", "z*.yml not-an-owner"]) {
+    const t = consumer(`${locations}/.github/workflows/ @acme/devs\n${gap}\n`);
+    assert.equal(t.ok, false, gap);
+    assert.match(t.reasons.join("\n"), /line without owners that may match a workflow file/, gap);
+  }
+  // lines without owners that cannot match a file directly under .github/workflows/ do not block
+  for (const safe of ["/docs/draft.md", "/src/**", "notes.txt", "/.github/ISSUE_TEMPLATE/", "/.github/workflows/sub/x.yml", "!x.yml"]) {
+    assert.deepEqual(consumer(`${locations}/.github/workflows/ @acme/devs\n${safe}\n`), { ok: true, reasons: [] }, safe);
+  }
+  assert.equal(mayMatchWorkflow("*"), true);
+  assert.equal(mayMatchWorkflow("/.github/workflows"), true);
+  assert.equal(mayMatchWorkflow("/docs/*"), false);
+});
+
+test("R-3 in the analyzer (Codex review of c9c829a): a DIRECTORY at a higher-priority CODEOWNERS path is not the file in use", () => {
+  const dir = established();
+  try {
+    put(dir, ".github/CODEOWNERS/README.md", "a directory, not a CODEOWNERS file\n");
+    put(dir, "CODEOWNERS", "* @acme/maintainers\n");
+    commit(dir, "root CODEOWNERS; a directory at .github/CODEOWNERS");
+    git(dir, "checkout", "-q", "main");
+    git(dir, "merge", "-q", "--ff-only", "candidate");
+    git(dir, "checkout", "-q", "candidate");
+    const tip = git(dir, "rev-parse", "main");
+    const v = analyze({ repo: dir, base: tip, head: tip, closureWorkflow: CALLER, protection: { rules: strictRules(CTX), requiredContext: CTX, mode: "consumer", codeownersErrors: NO_ERRORS, expectedBaseTip: tip } });
+    // before: the name-only listing picked the directory, whose "text" is unreadable, so the consumer was BLOCKED
+    assert.deepEqual(v.reasons.filter((r) => /R-[23]/.test(r)), []);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

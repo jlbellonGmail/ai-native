@@ -219,7 +219,11 @@ export function analyze({ repo, base, head, closureDir = null, run = null, closu
     // size bound), coverage cannot be checked: its text is null, which is BLOCKED (never a fall-through to another)
     // precedence from ONE successful tree listing (a lookup that fails is BLOCKED, never "absent")
     let present = null;
-    try { present = execFileSync("git", ["ls-tree", "-z", "--name-only", base, "--", ...CODEOWNERS_PATHS], { cwd: repo, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).split("\0").filter(Boolean); } catch { present = null; }
+    // entry types are kept: a DIRECTORY at a higher-priority path is not a CODEOWNERS file (Codex review of c9c829a)
+    try {
+      present = execFileSync("git", ["ls-tree", "-z", base, "--", ...CODEOWNERS_PATHS], { cwd: repo, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] })
+        .split("\0").filter(Boolean).map((e) => /^\d+ (\w+) [0-9a-f]+\t(.*)$/s.exec(e)).filter((m) => m && m[1] === "blob").map((m) => m[2]);
+    } catch { present = null; }
     if (present === null) reasons.push("the CODEOWNERS locations at the target tip could not be listed (R-3)");
     const usedPath = present ? CODEOWNERS_PATHS.find((p) => present.includes(p)) : undefined;
     const owners = usedPath ? { path: usedPath, text: gitBlob(repo, base, usedPath).text ?? null } : null;

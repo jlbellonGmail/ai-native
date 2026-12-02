@@ -124,14 +124,16 @@ jobs:
         shell: bash
         env:
           BASE: ${{ steps.base.outputs.base }}
+          BASE_SHA: ${{ steps.base.outputs.base_sha }}
           PLATFORM_REPO: ${{ inputs.platform-repo }}
           INPUT_REF: ${{ inputs.platform-ref }}
         run: |
           set -euo pipefail
           test -f consumer/ai-native.lock.json || { echo "::error::ai-native.lock.json not found: this repository is not adopted"; exit 1; }
           # absence is checked explicitly: any other git failure must stop the job, not silently pick the PR-controlled lock
-          if git -C consumer cat-file -e "origin/$BASE:ai-native.lock.json" 2>/dev/null; then
-            git -C consumer show "origin/$BASE:ai-native.lock.json" > "$RUNNER_TEMP/base.lock.json"
+          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::no base snapshot"; exit 1; }
+          if git -C consumer cat-file -e "$BASE_SHA:ai-native.lock.json" 2>/dev/null; then
+            git -C consumer show "$BASE_SHA:ai-native.lock.json" > "$RUNNER_TEMP/base.lock.json"
           else
             rm -f "$RUNNER_TEMP/base.lock.json"
           fi
@@ -196,9 +198,10 @@ jobs:
         shell: bash
         env:
           BASE: ${{ steps.base.outputs.base }}
+          BASE_SHA: ${{ steps.base.outputs.base_sha }}
         run: |
           set -euo pipefail
-          node platform/runtime/consumer/l3.mjs --project consumer --cache "$RUNNER_TEMP/ai-native-cache" --base "origin/$BASE" --require-base --out "$RUNNER_TEMP/l3.json"
+          node platform/runtime/consumer/l3.mjs --project consumer --cache "$RUNNER_TEMP/ai-native-cache" --base "$BASE_SHA" --require-base --out "$RUNNER_TEMP/l3.json"
 
       - name: Upload the L3 result
         if: always()

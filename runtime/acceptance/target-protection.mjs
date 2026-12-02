@@ -77,8 +77,48 @@ const ruleList = (rules) => (Array.isArray(rules) && rules.every(isObj) ? rules 
  * @param workflowFiles    consumer only: every file under .github/workflows/ at the target tip, or null when unlisted
  * @returns {{ ok: boolean, reasons: string[] }}
  */
-// a workflow ADDED by a PR is owned only if the rules for the directory cover a new name too
+// a workflow ADDED by a PR is owned only if the rules for the directory cover a new name too. GitHub runs files
+// directly under .github/workflows/ with either extension, so one name per extension is probed, plus short and
+// unusual names (Codex review of c9c829a: a policy owning only `*.yml` left `.yaml` workflows unowned)
 export const NEW_WORKFLOW_PROBE = ".github/workflows/ai-native-probe-new-workflow.yml";
+export const NEW_WORKFLOW_PROBES = [NEW_WORKFLOW_PROBE, ".github/workflows/ai-native-probe-new-workflow.yaml",
+  ".github/workflows/.yml", ".github/workflows/.yaml", ".github/workflows/\u0001.yml", ".github/workflows/zz.yaml"];
+
+/**
+ * Whether a CODEOWNERS pattern may match some file directly under .github/workflows/ ending in .yml or .yaml.
+ * Conservative (fail closed): any wildcard in a segment that could reach such a file counts as a match. A line
+ * WITHOUT owners that may match one would leave a new workflow of a matching name unowned, whatever the probes say.
+ */
+export function mayMatchWorkflow(raw) {
+  if (!codeownersPattern(raw)) return false; // never matches anything (refused pattern)
+  let p = String(raw);
+  if (p.endsWith("/")) p = p.slice(0, -1);
+  const anchored = p.startsWith("/") || p.includes("/");
+  p = p.replace(/^\/+/, "");
+  const wild = (s) => /[*?]/.test(s);
+  const yaml = (s) => /\.ya?ml$/.test(s);
+  if (!anchored) return wild(p) || p === ".github" || p === "workflows" || yaml(p);
+  const segs = p.split("/");
+  const target = [".github", "workflows"];
+  for (let i = 0; i < segs.length; i++) {
+    if (wild(segs[i])) return true;
+    if (i < 2 && segs[i] !== target[i]) return false;
+    if (i === 2) return segs.length === 3 && yaml(segs[i]);
+  }
+  return true; // `.github` or `.github/workflows` itself: everything below
+}
+
+/** The patterns of CODEOWNERS lines that assign no (valid) owner. */
+export function ownerlessPatterns(text) {
+  const out = [];
+  for (const line of String(text ?? "").split(/\r?\n/)) {
+    const t = line.replace(/(^|\s)#.*$/, "").trim();
+    if (!t) continue;
+    const [pattern, ...rest] = t.split(/\s+/);
+    if (!rest.some((o) => OWNER.test(o))) out.push(pattern);
+  }
+  return out;
+}
 
 export function targetProtection({ rules, requiredContext, mode, callerPath = null, codeowners = null, codeownersErrors = null, appId = null, workflowFiles = null }) {
   const reasons = [];
@@ -111,8 +151,12 @@ export function targetProtection({ rules, requiredContext, mode, callerPath = nu
       // Actions when the genuine caller does not run (Codex review of f536e04)
       if (!Array.isArray(workflowFiles)) reasons.push("the workflows at the target tip could not be listed: their ownership cannot be verified (R-3)");
       else {
-        const unowned = [...workflowFiles, NEW_WORKFLOW_PROBE].filter((p) => !codeownersFor(codeowners.text, p).length);
-        if (unowned.length) reasons.push(`CODEOWNERS (${codeowners.path}) at the target tip assigns no owner to ${unowned.length === 1 && unowned[0] === NEW_WORKFLOW_PROBE ? "a new file under .github/workflows/" : unowned.slice(0, 3).join(", ")}: an unowned workflow could post the required check (R-3)`);
+        const unownedFiles = workflowFiles.filter((p) => !codeownersFor(codeowners.text, p).length);
+        const unownedProbes = NEW_WORKFLOW_PROBES.filter((p) => !codeownersFor(codeowners.text, p).length);
+        if (unownedFiles.length) reasons.push(`CODEOWNERS (${codeowners.path}) at the target tip assigns no owner to ${unownedFiles.slice(0, 3).join(", ")}: an unowned workflow could post the required check (R-3)`);
+        else if (unownedProbes.length) reasons.push(`CODEOWNERS (${codeowners.path}) at the target tip assigns no owner to a new file under .github/workflows/ (for example ${JSON.stringify(unownedProbes[0].slice(".github/workflows/".length))}): an unowned workflow could post the required check (R-3)`);
+        const gap = ownerlessPatterns(codeowners.text).filter(mayMatchWorkflow);
+        if (gap.length) reasons.push(`CODEOWNERS (${codeowners.path}) at the target tip has a line without owners that may match a workflow file (${JSON.stringify(gap[0].slice(0, 80))}): a new workflow of a matching name would be unowned (R-3)`);
       }
     }
     if (!isObj(codeownersErrors) || !Array.isArray(codeownersErrors.errors)) reasons.push("GitHub's CODEOWNERS validation could not be read: owners without write access or invalid lines cannot be ruled out (R-3)");
