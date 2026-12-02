@@ -118,3 +118,24 @@ test("RF-24: zero, missing, skipped, unknown are BLOCKED whatever the exit code;
   assert.equal(ev("TAP version 13\nok 1 - c1\n", ["c1"], 3).status, "FAIL");
   assert.equal(evaluateObserved({ expectedIds: ["a", "b"], observed: new Map([["a", { status: "pass" }], ["b", { status: "pass" }]]), minObserved: 3 }).status, "BLOCKED");
 });
+
+test("Codex review 2026-12-02: caseStatus never hides a runner-level FAIL or BLOCKED behind a per-case PASS", async () => {
+  const { caseStatus } = await import("./results-parser.mjs");
+  const both = new Map([["a", { status: "pass" }], ["b", { status: "pass" }]]);
+  // every mandatory case passes, but the runner exited 1: FAIL for every case
+  const exit1 = evaluateObserved({ expectedIds: ["a", "b"], observed: both, exitCode: 1 });
+  assert.equal(exit1.status, "FAIL");
+  assert.deepEqual(["a", "b"].map((id) => caseStatus(exit1, id)), ["FAIL", "FAIL"]);
+  // an unexpected observed case or a parse error: BLOCKED for every case
+  const extra = evaluateObserved({ expectedIds: ["a"], observed: both });
+  assert.equal(caseStatus(extra, "a"), "BLOCKED");
+  const parse = evaluateObserved({ expectedIds: ["a", "b"], observed: both, parseErrors: ["truncated"] });
+  assert.equal(caseStatus(parse, "a"), "BLOCKED");
+  // a failing case stays FAIL inside a BLOCKED runner; an all-pass runner stays PASS
+  const mixed = evaluateObserved({ expectedIds: ["a", "b"], observed: new Map([["a", { status: "fail" }], ["b", { status: "pass" }], ["c", { status: "pass" }]]) });
+  assert.equal(caseStatus(mixed, "a"), "FAIL");
+  assert.equal(caseStatus(mixed, "b"), "BLOCKED");
+  const ok = evaluateObserved({ expectedIds: ["a", "b"], observed: both });
+  assert.deepEqual(["a", "b"].map((id) => caseStatus(ok, id)), ["PASS", "PASS"]);
+  assert.equal(caseStatus({ status: "PASS", perCase: {} }, "missing"), "BLOCKED");
+});

@@ -10,7 +10,7 @@ import { changeRevision } from "../circuit/review-ledger.mjs";
 import { validateContract, TIER_RANK } from "./contract.mjs";
 import { validatePlan, naItems } from "./plan.mjs";
 import { classifyFeature } from "./spec-acceptance.mjs";
-import { parseStructured, evaluateObserved } from "./results-parser.mjs";
+import { parseStructured, evaluateObserved, caseStatus } from "./results-parser.mjs";
 import { runRunner, resolveExecutable } from "./runner.mjs";
 import { appendEvidence, closureStatus, inputFingerprint, readLedger, sha256, canonical, uncoveredPaths, ledgerDir } from "./evidence.mjs";
 import { consolidate, PENDING_REASONS, toResultStatus } from "./result.mjs";
@@ -260,11 +260,13 @@ export async function runFeatureAcceptance(project, slug, { base, approvals = ()
     // runner-owned output, outside the repository and the git common dir (002 RF-9)
     const outDir = mkdtempSync(join(tmpdir(), `ai-acc-${runnerId}-`));
     const r = await run({ root: project, runner, outDir, minTier });
-    if (onRaw) onRaw({ runnerId, outputDigest: r.stdout ? `sha256:${sha256(r.stdout)}` : null, status: r.status });
+    const meta = { runnerId, status: r.status, exitCode: r.exitCode ?? null, tier: r.tier ?? runner.isolation, isolated: Boolean(r.isolated), reasons: r.reasons ?? [], outputDigest: r.stdout ? `sha256:${sha256(r.stdout)}` : null };
+    // the anchor carries every field the trusted analyzer relies on, so the artifact metadata cannot differ from it
+    if (onRaw) onRaw({ runnerId, outputDigest: meta.outputDigest, status: meta.status, exitCode: meta.exitCode, tier: meta.tier });
     if (rawDir) {
       mkdirSync(rawDir, { recursive: true });
       writeFileSync(join(rawDir, `${runnerId}.out`), r.stdout ?? "");
-      writeFileSync(join(rawDir, `${runnerId}.json`), `${JSON.stringify({ runnerId, status: r.status, exitCode: r.exitCode ?? null, tier: r.tier ?? runner.isolation, isolated: Boolean(r.isolated), reasons: r.reasons ?? [], outputDigest: r.stdout ? `sha256:${sha256(r.stdout)}` : null })}\n`);
+      writeFileSync(join(rawDir, `${runnerId}.json`), `${JSON.stringify(meta)}\n`);
     }
     let evaluated;
     if (r.status !== "RAN") evaluated = { status: "BLOCKED", reasons: r.reasons, perCase: {} };
@@ -275,7 +277,7 @@ export async function runFeatureAcceptance(project, slug, { base, approvals = ()
     const after = changeRevision(project, base);
     for (const k of cases) {
       const fp = caseFingerprint(project, p, k);
-      let result = evaluated.perCase[k.id] ?? evaluated.status;
+      let result = caseStatus(evaluated, k.id);
       let reasons = evaluated.reasons;
       if (!fp.ok) { result = "BLOCKED"; reasons = fp.reasons; }
       // the code under test changed the change it validated: its evidence cannot stand

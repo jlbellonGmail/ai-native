@@ -13,7 +13,7 @@ import { canonical, featuresCoveringChanges, sha256 } from "./evidence.mjs";
 import { TIER_RANK, validateContract } from "./contract.mjs";
 import { validatePlan } from "./plan.mjs";
 import { classifyFeature } from "./spec-acceptance.mjs";
-import { parseStructured, evaluateObserved } from "./results-parser.mjs";
+import { parseStructured, evaluateObserved, caseStatus } from "./results-parser.mjs";
 import { consolidate } from "./result.mjs";
 import { buildGraph } from "./graph.mjs";
 import { analyzeImpact, gitRefResolver } from "./impact.mjs";
@@ -110,7 +110,7 @@ export function parseAnchors(logText) {
     try { a = JSON.parse(m[1]); } catch { continue; }
     if (typeof a?.slug !== "string" || typeof a?.runnerId !== "string") continue;
     const k = `${a.slug}/${a.runnerId}`;
-    map.set(k, [...(map.get(k) ?? []), a.digest ?? null]);
+    map.set(k, [...(map.get(k) ?? []), a]);
   }
   return map;
 }
@@ -157,17 +157,20 @@ export function deriveClosure({ repo, head, slugs, closureDir, run, closureLog =
       if (!runner || m === null || raw === null) { for (const id of ids) results.push({ id, status: "BLOCKED", reason: "no raw structured output for this runner in the CI artifact" }); continue; }
       if (m.outputDigest !== (raw ? `sha256:${sha256(raw)}` : null)) { for (const id of ids) results.push({ id, status: "BLOCKED", reason: "raw output does not match its recorded digest" }); continue; }
       const an = anchors.get(`${slug}/${runnerId}`) ?? [];
-      if (an.length !== 1 || an[0] !== m.outputDigest) { for (const id of ids) results.push({ id, status: "BLOCKED", reason: `raw output is not anchored exactly once in the producing job log (${an.length} anchor(s))` }); continue; }
+      if (an.length !== 1 || (an[0].digest ?? null) !== m.outputDigest) { for (const id of ids) results.push({ id, status: "BLOCKED", reason: `raw output is not anchored exactly once in the producing job log (${an.length} anchor(s))` }); continue; }
       if (m.status !== "RAN") { for (const id of ids) results.push({ id, status: "BLOCKED", reason: `runner did not run: ${(m.reasons ?? [])[0] ?? m.status}` }); continue; }
       // the recorded tier must be the contract's, and at or above every case's minimum (RF-33)
       if (m.tier !== runner.isolation) { for (const id of ids) results.push({ id, status: "BLOCKED", reason: "recorded isolation tier differs from the validation contract" }); continue; }
       const low = mandatory.filter((c) => c.runner === runnerId && !(TIER_RANK[m.tier] >= TIER_RANK[c.minTier ?? "restricted"]));
       for (const c of low) results.push({ id: c.id, status: "BLOCKED", reason: `runner tier ${m.tier} is below the case minimum ${c.minTier}` });
       if (low.length) { for (const id of ids.filter((x) => !low.some((c) => c.id === x))) results.push({ id, status: "BLOCKED", reason: "a sibling case of this runner is below its minimum tier" }); continue; }
+      // status, exit code and tier above are artifact metadata: they must equal the record anchored in memory
+      const a0 = an[0];
+      if (a0.status !== m.status || a0.exitCode !== (m.exitCode ?? null) || a0.tier !== m.tier) { for (const id of ids) results.push({ id, status: "BLOCKED", reason: "runner metadata in the artifact differs from the record anchored in the producing job log" }); continue; }
       tiersOf.push(`${runnerId}:${m.tier}`);
       const parsed = parseStructured(runner.format, raw);
       const ev = evaluateObserved({ expectedIds: ids, observed: parsed.cases, parseErrors: parsed.errors, minObserved: contract.minObservedCases, exitCode: Number.isInteger(m.exitCode) ? m.exitCode : 1 });
-      for (const id of ids) results.push({ id, status: ev.perCase[id] ?? ev.status, reason: ev.reasons[0] });
+      for (const id of ids) results.push({ id, status: caseStatus(ev, id), reason: ev.reasons[0] });
     }
     const c = consolidate(results);
     features.push({ slug, classification: "REQUIRED", status: c.status, reasons: c.reasons.slice(0, 10), tiers: tiersOf });
@@ -180,7 +183,8 @@ export function deriveClosure({ repo, head, slugs, closureDir, run, closureLog =
 export function analyze({ repo, base, head, closureDir = null, run = null, closureLog = null, closureWorkflow = CLOSURE_WORKFLOW }) {
   const reasons = [];
   if (!SHA.test(String(base)) || !SHA.test(String(head))) return { schemaVersion: 1, headSha: head ?? null, baseSha: base ?? null, status: "BLOCKED", findings: [], reasons: ["base and head must be full commit SHAs"] };
-  const changed = execFileSync("git", ["diff", "--name-only", "--no-renames", base, head], { cwd: repo, encoding: "utf8" }).split("\n").filter(Boolean);
+  // NUL-delimited: line output quotes non-ASCII paths, and anchored patterns would miss them
+  const changed = execFileSync("git", ["diff", "--name-only", "--no-renames", "-z", base, head], { cwd: repo, encoding: "utf8" }).split("\0").filter(Boolean);
   const slugs = [...new Set(changed.map((p) => /^specs\/([^/]+)\/(spec\.md|acceptance\/plan\.json)$/.exec(p)?.[1]).filter(Boolean))].sort();
   const featureSlugs = [...new Set(changed.map((p) => /^specs\/([^/]+)\//.exec(p)?.[1]).filter(Boolean))].sort();
   const read = (sha, p) => gitBlob(repo, sha, p);

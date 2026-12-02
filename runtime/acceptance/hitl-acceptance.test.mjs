@@ -49,3 +49,16 @@ test("creating the validation contract is a finding (requires the human gate)", 
     assert.ok(r.units.every((u) => u.gate === "required"));
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("Codex review 2026-12-02: a finding of a feature with no unit of its own (plan-only change) still reaches a unit", () => {
+  const changedPaths = ["specs/feature-a/spec.md", "specs/feature-b/acceptance/plan.json"];
+  const findings = [{ kind: "MANDATORY_LOWERED", slug: "feature-b", detail: "case B-01 is no longer mandatory" }];
+  const r = checkHumanGate({ project: ".", changedPaths, controlPlanePatterns: [], acceptanceFindings: findings });
+  assert.equal(r.units.length, 1);
+  // before the fix the finding was dropped: feature-a's unit filtered it out and feature-b had no unit
+  assert.ok((r.units[0].acceptanceFindings ?? []).some((f) => f.slug === "feature-b"), JSON.stringify(r.units));
+  assert.equal(r.units[0].gate, "required");
+  // a finding of a feature that has its own unit stays on that unit only
+  const own = checkHumanGate({ project: ".", changedPaths: [...changedPaths, "specs/feature-b/spec.md"], controlPlanePatterns: [], acceptanceFindings: findings });
+  assert.deepEqual(own.units.map((u) => [u.unit, (u.acceptanceFindings ?? []).length]), [["specs/feature-a/spec.md", 0], ["specs/feature-b/spec.md", 1]]);
+});

@@ -24,16 +24,20 @@ const LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
 
 /** The approval of `environment` in this run by a pinned human reviewer other than the PR author. */
 export function humanApproval({ approvals, environment, reviewers = [], author = "" }) {
-  const pinned = reviewers.filter((r) => LOGIN.test(r));
+  const pinned = (Array.isArray(reviewers) ? reviewers : []).filter((r) => typeof r === "string" && LOGIN.test(r));
   if (!pinned.length) return { ok: false, reason: "no pinned human reviewer configured (input acceptance-reviewers)" };
+  // the self-approval check needs the PR author: without a valid login it cannot be made, so nothing is approved
+  if (typeof author !== "string" || !LOGIN.test(author)) return { ok: false, reason: "no valid PR author login: the self-approval check cannot be made" };
   const list = Array.isArray(approvals) ? approvals : [];
-  const hit = list.find((a) => a?.state === "approved" && (a.environments ?? []).some((e) => e?.name === environment));
+  const hit = list.find((a) => a?.state === "approved" && Array.isArray(a.environments) && a.environments.some((e) => e?.name === environment));
   if (!hit) return { ok: false, reason: `no approval record of Environment ${environment} in this run (an Environment without required reviewers approves nothing)` };
   const login = hit.user?.login;
   // fail closed: a record without a user type is not proven human (fourth review)
   if (hit.user?.type !== "User") return { ok: false, reason: `approver ${login} is not a proven human user (type ${hit.user?.type ?? "missing"})` };
-  if (!pinned.includes(login)) return { ok: false, reason: `approver ${login} is not a pinned reviewer` };
-  if (author && login === author) return { ok: false, reason: `approver ${login} is the PR author` };
+  // GitHub logins are case-insensitive
+  const same = (x, y) => typeof x === "string" && typeof y === "string" && x.toLowerCase() === y.toLowerCase();
+  if (!pinned.some((r) => same(r, login))) return { ok: false, reason: `approver ${login} is not a pinned reviewer` };
+  if (same(login, author)) return { ok: false, reason: `approver ${login} is the PR author` };
   return { ok: true, record: { environment, reviewer: login, id: hit.user?.id ?? null, comment: String(hit.comment ?? "").slice(0, 200) } };
 }
 

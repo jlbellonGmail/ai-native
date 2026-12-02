@@ -174,7 +174,7 @@ test("candidate code next to the closure: outputs must be anchored exactly once 
     const base = git(dir, "rev-parse", "main");
     const head = commitAll(dir, "feature");
     const log = await closeLog(dir, out);
-    assert.match(log, /^ACCEPTANCE_RAW_DIGEST \{"slug":".+","runnerId":"unit","digest":"sha256:[0-9a-f]{64}"\}$/m);
+    assert.match(log, /^ACCEPTANCE_RAW_DIGEST \{"slug":".+","runnerId":"unit","digest":"sha256:[0-9a-f]{64}","status":"RAN","exitCode":0,"tier":"[a-z]+"\}$/m);
     const at = (closureLog) => analyze({ repo: dir, base, head, closureDir: out, closureLog, run: runOf(head) }).closure;
     assert.equal(at(log).features[0].status, "PASS");
     // no log, no anchor, a duplicated anchor (another process writing to the job log) or a conflicting one: BLOCKED
@@ -240,5 +240,45 @@ test("fourth review: a rewritten test script or a changed configuration file re-
     put(dir, "package.json", '{"name":"c","type":"module"}');
     const cfg = commitAll(dir, "configuration only");
     assert.equal(analyze({ repo: dir, base, head: cfg }).status, "BLOCKED");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("Codex review 2026-12-02: artifact metadata must equal the anchored record; a nonzero exit is never PASS", async () => {
+  const dir = makeConsumer();
+  const out = mkdtempSync(join(tmpdir(), "closure-"));
+  try {
+    const base = git(dir, "rev-parse", "main");
+    const head = commitAll(dir, "feature");
+    const log = await closeLog(dir, out);
+    const at = (closureLog) => analyze({ repo: dir, base, head, closureDir: out, closureLog, run: runOf(head) }).closure;
+    assert.equal(at(log).features[0].status, "PASS");
+    const metaFile = join(out, SLUG, "unit.json");
+    const meta = JSON.parse(readFileSync(metaFile, "utf8"));
+    // the anchored run exited 1 (or did not run): an artifact whose metadata claims a clean run is BLOCKED
+    const exit1 = log.replace('"exitCode":0', '"exitCode":1');
+    assert.match(JSON.stringify(at(exit1)), /differs from the record anchored in the producing job log/);
+    const timedOut = log.replace('"status":"RAN"', '"status":"TIMEOUT"');
+    assert.match(JSON.stringify(at(timedOut)), /differs from the record anchored/);
+    // a genuine run whose cases all pass but whose runner exited 1: FAIL, not PASS (the runner-level status is kept)
+    writeFileSync(metaFile, JSON.stringify({ ...meta, exitCode: 1 }));
+    const failed = at(exit1);
+    assert.equal(failed.features[0].status, "FAIL", JSON.stringify(failed));
+    writeFileSync(metaFile, JSON.stringify(meta));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(out, { recursive: true, force: true });
+  }
+});
+
+test("Codex review 2026-12-02: a changed non-ASCII path under a feature selects it (NUL-delimited git output)", () => {
+  const dir = makeConsumer();
+  try {
+    const base = commitAll(dir, "feature with acceptance");
+    put(dir, `specs/${SLUG}/notas-é.md`, "nota\n");
+    const head = commitAll(dir, "non-ASCII note under the feature");
+    const v = analyze({ repo: dir, base, head });
+    // the feature is selected, so without a closure artifact it cannot PASS
+    assert.equal(v.status, "BLOCKED", JSON.stringify(v));
+    assert.match(v.reasons.join(), /no CI closure artifact/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

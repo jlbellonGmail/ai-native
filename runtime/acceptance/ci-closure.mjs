@@ -14,7 +14,7 @@ import { analyzeImpact, gitRefResolver } from "./impact.mjs";
 import { featuresCoveringChanges } from "./evidence.mjs";
 
 export function changedFeatureSlugs(project, base) {
-  const changed = execFileSync("git", ["diff", "--name-only", "--no-renames", `${base}...HEAD`], { cwd: project, encoding: "utf8" }).split("\n").filter(Boolean);
+  const changed = execFileSync("git", ["diff", "--name-only", "--no-renames", "-z", `${base}...HEAD`], { cwd: project, encoding: "utf8" }).split("\0").filter(Boolean);
   const direct = changed.map((p) => /^specs\/([^/]+)\//.exec(p)?.[1]).filter(Boolean);
   // a code-only change re-runs every feature whose plan (BASE or head) declares a changed path as a case input
   const mb = execFileSync("git", ["merge-base", base, "HEAD"], { cwd: project, encoding: "utf8" }).trim();
@@ -51,7 +51,7 @@ export function impactSelection(project, base) {
   if (baseText !== null) { try { baseManifest = JSON.parse(baseText); } catch { baseManifest = { __invalid: true }; } }
   const headManifest = readJsonIf(join(project, DEFAULT_MANIFEST_PATH));
   if (baseManifest === null && headManifest === null) return { slugs: [], blocked: [] };
-  const changed = execFileSync("git", ["diff", "--name-only", "--no-renames", `${base}...HEAD`], { cwd: project, encoding: "utf8" }).split("\n").filter(Boolean);
+  const changed = execFileSync("git", ["diff", "--name-only", "--no-renames", "-z", `${base}...HEAD`], { cwd: project, encoding: "utf8" }).split("\0").filter(Boolean);
   const declarations = readJsonIf(join(project, "acceptance", "contract-changes.json"));
   if (declarations?.__invalid) return { slugs: [], blocked: ["acceptance/contract-changes.json is not valid JSON"] };
   const blocked = [];
@@ -80,8 +80,8 @@ export function impactSelection(project, base) {
 }
 
 export const ANCHOR = "ACCEPTANCE_RAW_DIGEST";
-/** One job-log line per runner output, written synchronously the moment the digest is known. */
-export const anchorLine = ({ slug, runnerId, outputDigest }) => `${ANCHOR} ${JSON.stringify({ slug, runnerId, digest: outputDigest })}`;
+/** One job-log line per runner output, written synchronously when the run ends: digest, status, exit code and tier. */
+export const anchorLine = ({ slug, runnerId, outputDigest, status = null, exitCode = null, tier = null }) => `${ANCHOR} ${JSON.stringify({ slug, runnerId, digest: outputDigest, status, exitCode, tier })}`;
 
 export async function closureRun({ project, base, outDir, log = (line) => process.stdout.write(`${line}
 `) }) {

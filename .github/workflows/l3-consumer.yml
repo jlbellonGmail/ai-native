@@ -317,7 +317,8 @@ jobs:
           run=$(gh api "repos/$REPO/actions/runs/$RUN_ID" --jq '{path, event, headSha: .head_sha, id, attempt: .run_attempt}')
           echo "run=$run" >> "$GITHUB_OUTPUT"
           echo "path=$(jq -r .path <<<"$run")" >> "$GITHUB_OUTPUT"
-          job_id=$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100" --jq '[.jobs[] | select(.name | endswith("acceptance-closure"))][0].id // empty')
+          # exactly one closure job in this attempt, and it succeeded; otherwise no log, so BLOCKED
+          job_id=$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?filter=latest&per_page=100" --jq '[.jobs[] | select(.name | endswith("acceptance-closure"))] | if length == 1 and .[0].conclusion == "success" then .[0].id else empty end')
           if [ -n "$job_id" ]; then gh api --allow-escape-sequences "repos/$REPO/actions/jobs/$job_id/logs" > closure.log || rm -f closure.log; fi
           [ -f closure.log ] && [ "$(wc -c < closure.log)" -le 16777216 ] || { echo "no bounded closure job log"; rm -f closure.log; }
 

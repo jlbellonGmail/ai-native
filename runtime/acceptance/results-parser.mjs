@@ -99,3 +99,13 @@ export function evaluateObserved({ expectedIds, observed, parseErrors = [], minO
   if (exitCode !== 0) return { status: "FAIL", reasons: [`runner exited ${exitCode} although all observed cases passed`], perCase };
   return { status: "PASS", reasons: [], perCase };
 }
+
+/**
+ * A case's result inside its runner's evaluation. A runner-level FAIL or BLOCKED (nonzero exit, parse errors,
+ * unexpected or too few observed cases) is never hidden behind a per-case PASS (Codex review, 2026-12-02).
+ */
+export function caseStatus(evaluated, id) {
+  const own = evaluated?.perCase?.[id];
+  if (evaluated?.status === "PASS") return own ?? "BLOCKED";
+  return own === "FAIL" ? "FAIL" : (evaluated?.status ?? "BLOCKED");
+}

@@ -176,3 +176,32 @@ test("l3-consumer.yml binds the verdict artifact to the acceptance-analyze diges
   assert.match(governance, /VERDICT_SHA256: \$\{\{ needs\.acceptance-analyze\.outputs\.verdict_sha256 \}\}/);
   assert.match(governance, /acceptance-gate\.mjs --verdict acceptance-verdict\/verdict\.json --verdict-sha256 "\$VERDICT_SHA256" /);
 });
+
+test("Codex review 2026-12-02: approval inputs are validated; a missing author approves nothing; logins compare case-insensitively", () => {
+  const n = v("NEEDS_HUMAN", { findings: [{ kind: "CONTRACT_CREATED", detail: "validation contract created" }] });
+  for (const [over, re] of [
+    [{ author: "" }, /no valid PR author login/],
+    [{ author: undefined }, /no valid PR author login/],
+    [{ author: "not a login!" }, /no valid PR author login/],
+    [{ approvals: [{ ...APPROVED[0], environments: {} }] }, /no approval record/],
+    [{ approvals: [{ ...APPROVED[0], environments: null }] }, /no approval record/],
+    [{ author: "MAINTAINER" }, /is the PR author/],
+    [{ reviewers: "maintainer" }, /no pinned human reviewer/],
+  ]) {
+    const d = consumerAcceptanceDecision({ verdict: n, headSha: HEAD, ...human, ...over });
+    assert.equal(d.ok, false, JSON.stringify(over));
+    assert.match(d.title, re, JSON.stringify(over));
+  }
+  // a pinned reviewer written with another case is still that reviewer
+  assert.equal(consumerAcceptanceDecision({ verdict: n, headSha: HEAD, ...human, reviewers: ["Maintainer"] }).ok, true);
+});
+
+test("Codex review 2026-12-02: the closure job log is taken only from exactly one successful closure job of the latest attempt", () => {
+  for (const [file, sel] of [["l3-consumer.yml", 'select(.name | endswith("acceptance-closure"))'], ["merge-gate.yml", 'select(.name=="acceptance-closure")']]) {
+    const yml = readFileSync(join(repoRoot, ".github", "workflows", file), "utf8").replaceAll("\r\n", "\n");
+    const line = yml.split("\n").find((l) => l.includes("job_id=$(gh api") && l.includes(sel));
+    assert.ok(line, `${file}: closure job lookup`);
+    assert.match(line, /jobs\?filter=latest&per_page=100/, file);
+    assert.ok(line.includes(`[.jobs[] | ${sel}] | if length == 1 and .[0].conclusion == "success" then .[0].id else empty end`), `${file}: ${line}`);
+  }
+});

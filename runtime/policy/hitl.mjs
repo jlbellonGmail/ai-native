@@ -116,12 +116,16 @@ export function checkHumanGate({ project, changedPaths, base = null, allowNone =
   const declared = specs.map((p) => ({ unit: p, declaration: existsSync(join(project, p)) ? readDeclaration(readFileSync(join(project, p), "utf8")) : {} }));
   if (!declared.length) declared.push({ unit: "(change)", declaration: {} });
   const findings = acceptanceFindings ?? (base ? acceptanceFindingsAgainstBase(project, base, changedPaths) : []);
-  const units = declared.map(({ unit, declaration }) => ({ unit, ...deriveHumanGate({ changedPaths, declared: declaration, controlPlanePatterns: patterns, environment, allowNone, acceptanceFindings: findingsFor(unit, findings) }, policy) }));
+  const unitNames = new Set(declared.map((d) => d.unit));
+  const units = declared.map(({ unit, declaration }) => ({ unit, ...deriveHumanGate({ changedPaths, declared: declaration, controlPlanePatterns: patterns, environment, allowNone, acceptanceFindings: findingsFor(unit, findings, unitNames) }, policy) }));
   return { ok: units.every((u) => u.ok), units };
 }
 
-/** Findings that concern a unit: its own feature's, plus project-wide (contract, cutoff) findings. */
-const findingsFor = (unit, findings) => findings.filter((f) => !f.slug || unit === "(change)" || unit === `specs/${f.slug}/spec.md`);
+/**
+ * Findings that concern a unit: its own feature's, project-wide (contract, cutoff) findings, and those of a feature
+ * with no unit of its own (e.g. a plan-only change next to another feature's spec): every finding reaches a unit.
+ */
+const findingsFor = (unit, findings, unitNames = new Set()) => findings.filter((f) => !f.slug || unit === "(change)" || unit === `specs/${f.slug}/spec.md` || !unitNames.has(`specs/${f.slug}/spec.md`));
 
 const readJsonText = (t) => {
   if (t === null || t === undefined) return null;
