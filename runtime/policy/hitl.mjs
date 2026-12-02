@@ -188,8 +188,9 @@ export function checkChangeAgainstBase({ project, base, environment = "developme
   if (!base) throw new Error("--base <ref> is required: the change must be assessed from git");
   // the real change = base..working tree (committed, staged and unstaged) plus untracked files: work in progress counts, so
   // an agent that has not committed yet cannot get a lighter gate than the commit would
-  const out = git(project, ["diff", "--name-only", "--no-renames", base]);
-  const untracked = git(project, ["ls-files", "--others", "--exclude-standard"]);
+  // NUL-delimited: line output quotes non-ASCII paths, which no control-plane glob would match
+  const out = git(project, ["diff", "--name-only", "--no-renames", "-z", base]);
+  const untracked = git(project, ["ls-files", "--others", "--exclude-standard", "-z"]);
   if (out === null || untracked === null) throw new Error(`cannot diff ${base} against the working tree`);
   // policy comes from the lock on the BASE ref (never from the working tree or a flag); --profile only applies without a base lock (factory)
   let baseLock = null;
@@ -204,7 +205,7 @@ export function checkChangeAgainstBase({ project, base, environment = "developme
   return checkHumanGate({
     project,
     base,
-    changedPaths: [...new Set(`${out}\n${untracked}`.split(/\r?\n/).filter(Boolean))],
+    changedPaths: [...new Set(`${out}\0${untracked}`.split("\0").filter(Boolean))],
     environment,
     allowNone: allowNoneFromLock(baseLock, undefined) || (baseLock === null && allowNoneFor(profile)),
     requireGateConfig: existsSync(join(project, "governance", "gates", "gates.json")),

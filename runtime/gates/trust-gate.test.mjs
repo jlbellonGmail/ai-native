@@ -5,7 +5,7 @@ import { mkdtempSync, writeFileSync, mkdirSync, rmSync, readFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { spawnSync } from "node:child_process";
-import { classifyPaths, changedFiles, loadGateConfig, readFromCommit, ControlPlaneError } from "./control-plane.mjs";
+import { classifyPaths, changedFiles, listFilesAtCommit, loadGateConfig, readFromCommit, ControlPlaneError } from "./control-plane.mjs";
 import { findSpoofedCheckNames, checkCallerIntegrity } from "./trusted-caller.mjs";
 import { evaluateTrustGate } from "./trust-gate.mjs";
 
@@ -118,4 +118,24 @@ test("the real caller workflow is its own trusted baseline: pull_request_target,
   assert.doesNotMatch(text, /ref: \$\{\{ github\.event\.pull_request\.head/);
   assert.match(text, /create-github-app-token@[0-9a-f]{40}/);
   assert.match(text, /secrets\.TRUST_APP_ID/);
+});
+
+test("non-ASCII paths are diffed and listed unquoted: a control-plane change and a spoofed check name are still found", () => {
+  const dir = repoWithBase(baseFiles);
+  try {
+    // git quotes non-ASCII names in line output by default (core.quotePath); pin it so the test does not depend on the host
+    git(dir, "config", "core.quotePath", "true");
+    const base = git(dir, "rev-parse", "HEAD");
+    put(dir, ".github/workflows/é.yml", "jobs:\n  fake:\n    name: ai-native/trust-gate\n    steps:\n      - run: echo ok\n");
+    const head = commitAll(dir, "non-ASCII workflow");
+    const changed = changedFiles(dir, base, head);
+    assert.deepEqual(changed, [".github/workflows/é.yml"]);
+    assert.deepEqual(classifyPaths(changed, realConfig.controlPlane).controlPlane, [".github/workflows/é.yml"]);
+    const listed = listFilesAtCommit(dir, head, ".github/workflows");
+    assert.ok(listed.includes(".github/workflows/é.yml"), JSON.stringify(listed));
+    const headWorkflows = Object.fromEntries(listed.map((p) => [p, readFromCommit(dir, head, p)]));
+    const v = evaluateTrustGate({ config: realConfig, changed, baseWorkflows: { [CALLER]: baseFiles[CALLER] }, headWorkflows });
+    assert.equal(v.conclusion, "failure");
+    assert.match(v.title, /SPOOFED_CHECK_NAME/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
