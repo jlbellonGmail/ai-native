@@ -317,8 +317,10 @@ jobs:
           run=$(gh api "repos/$REPO/actions/runs/$RUN_ID" --jq '{path, event, headSha: .head_sha, id, attempt: .run_attempt}')
           echo "run=$run" >> "$GITHUB_OUTPUT"
           echo "path=$(jq -r .path <<<"$run")" >> "$GITHUB_OUTPUT"
-          # exactly one closure job in this attempt, and it succeeded; otherwise no log, so BLOCKED
-          job_id=$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?filter=latest&per_page=100" --jq '[.jobs[] | select(.name | endswith("acceptance-closure"))] | if length == 1 and .[0].conclusion == "success" then .[0].id else empty end')
+          # exactly one closure job (bare, or "<caller job> / acceptance-closure"), over all pages of this attempt, and it
+          # succeeded; otherwise no log, so the analyzer BLOCKS
+          attempt=$(jq -r '.attempt // empty' <<<"$run"); [[ "$attempt" =~ ^[0-9]+$ ]] || attempt=0
+          job_id=$(gh api --paginate --slurp "repos/$REPO/actions/runs/$RUN_ID/attempts/$attempt/jobs?per_page=100" | jq -r '[.[].jobs[] | select(.name == "acceptance-closure" or (.name | endswith(" / acceptance-closure")))] | if length == 1 and .[0].conclusion == "success" then .[0].id else empty end') || job_id=""
           if [ -n "$job_id" ]; then gh api --allow-escape-sequences "repos/$REPO/actions/jobs/$job_id/logs" > closure.log || rm -f closure.log; fi
           [ -f closure.log ] && [ "$(wc -c < closure.log)" -le 16777216 ] || { echo "no bounded closure job log"; rm -f closure.log; }
 

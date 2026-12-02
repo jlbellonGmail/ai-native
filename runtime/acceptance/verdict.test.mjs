@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { analyze, CLOSURE_WORKFLOW } from "./verdict.mjs";
-import { closureRun } from "./ci-closure.mjs";
+import { closureRun, changedFeatureSlugs } from "./ci-closure.mjs";
 import { makeConsumer, git, put, SLUG, GOOD_SRC, CONTRACT } from "./acceptance.fixture.mjs";
 
 const commitAll = (dir, msg) => { git(dir, "add", "-A"); git(dir, "commit", "-qm", msg); return git(dir, "rev-parse", "HEAD"); };
@@ -259,11 +259,16 @@ test("Codex review 2026-12-02: artifact metadata must equal the anchored record;
     assert.match(JSON.stringify(at(exit1)), /differs from the record anchored in the producing job log/);
     const timedOut = log.replace('"status":"RAN"', '"status":"TIMEOUT"');
     assert.match(JSON.stringify(at(timedOut)), /differs from the record anchored/);
-    // a genuine run whose cases all pass but whose runner exited 1: FAIL, not PASS (the runner-level status is kept)
+    // a genuine run whose cases all pass but whose runner exited 1: BLOCKED, never PASS (the runner-level status is kept)
     writeFileSync(metaFile, JSON.stringify({ ...meta, exitCode: 1 }));
     const failed = at(exit1);
-    assert.equal(failed.features[0].status, "FAIL", JSON.stringify(failed));
+    assert.equal(failed.features[0].status, "BLOCKED", JSON.stringify(failed));
+    assert.match(JSON.stringify(failed), /runner exited 1 although all observed cases passed/);
     writeFileSync(metaFile, JSON.stringify(meta));
+    // an anchor from an older producer (digest only) is BLOCKED with an explicit diagnosis
+    const legacy = log.replace(/,"status":"RAN","exitCode":0,"tier":"[a-z]+"/, "");
+    assert.notEqual(legacy, log);
+    assert.match(JSON.stringify(at(legacy)), /closure producer older than this analyzer/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
     rmSync(out, { recursive: true, force: true });
@@ -273,9 +278,13 @@ test("Codex review 2026-12-02: artifact metadata must equal the anchored record;
 test("Codex review 2026-12-02: a changed non-ASCII path under a feature selects it (NUL-delimited git output)", () => {
   const dir = makeConsumer();
   try {
+    // pin git's default quoting so the test does not depend on the host configuration
+    git(dir, "config", "core.quotePath", "true");
     const base = commitAll(dir, "feature with acceptance");
     put(dir, `specs/${SLUG}/notas-é.md`, "nota\n");
     const head = commitAll(dir, "non-ASCII note under the feature");
+    // the producer (CI closure) selects it too
+    assert.ok(changedFeatureSlugs(dir, base).includes(SLUG));
     const v = analyze({ repo: dir, base, head });
     // the feature is selected, so without a closure artifact it cannot PASS
     assert.equal(v.status, "BLOCKED", JSON.stringify(v));

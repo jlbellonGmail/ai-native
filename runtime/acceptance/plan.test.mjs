@@ -122,10 +122,11 @@ test("RF-24: zero, missing, skipped, unknown are BLOCKED whatever the exit code;
 test("Codex review 2026-12-02: caseStatus never hides a runner-level FAIL or BLOCKED behind a per-case PASS", async () => {
   const { caseStatus } = await import("./results-parser.mjs");
   const both = new Map([["a", { status: "pass" }], ["b", { status: "pass" }]]);
-  // every mandatory case passes, but the runner exited 1: FAIL for every case
+  // every mandatory case passes, but the runner exited 1: BLOCKED for every case, never PASS, and never a case FAIL
+  // (a case FAIL in the ledger is what 002 RF-32 credits as a seeded-failure run; Codex re-review of dfd81ca)
   const exit1 = evaluateObserved({ expectedIds: ["a", "b"], observed: both, exitCode: 1 });
   assert.equal(exit1.status, "FAIL");
-  assert.deepEqual(["a", "b"].map((id) => caseStatus(exit1, id)), ["FAIL", "FAIL"]);
+  assert.deepEqual(["a", "b"].map((id) => caseStatus(exit1, id)), ["BLOCKED", "BLOCKED"]);
   // an unexpected observed case or a parse error: BLOCKED for every case
   const extra = evaluateObserved({ expectedIds: ["a"], observed: both });
   assert.equal(caseStatus(extra, "a"), "BLOCKED");

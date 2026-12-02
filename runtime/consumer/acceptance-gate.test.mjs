@@ -194,14 +194,27 @@ test("Codex review 2026-12-02: approval inputs are validated; a missing author a
   }
   // a pinned reviewer written with another case is still that reviewer
   assert.equal(consumerAcceptanceDecision({ verdict: n, headSha: HEAD, ...human, reviewers: ["Maintainer"] }).ok, true);
+  // a PR opened by a GitHub App bot can be approved by a pinned human (Codex re-review of dfd81ca)
+  assert.equal(consumerAcceptanceDecision({ verdict: n, headSha: HEAD, ...human, author: "dependabot[bot]" }).ok, true);
+  // a comment that is not a string is not coerced, so it cannot throw
+  const odd = consumerAcceptanceDecision({ verdict: n, headSha: HEAD, ...human, approvals: [{ ...APPROVED[0], comment: { toString: null, valueOf: null } }] });
+  assert.equal(odd.ok, true);
 });
 
-test("Codex review 2026-12-02: the closure job log is taken only from exactly one successful closure job of the latest attempt", () => {
-  for (const [file, sel] of [["l3-consumer.yml", 'select(.name | endswith("acceptance-closure"))'], ["merge-gate.yml", 'select(.name=="acceptance-closure")']]) {
-    const yml = readFileSync(join(repoRoot, ".github", "workflows", file), "utf8").replaceAll("\r\n", "\n");
-    const line = yml.split("\n").find((l) => l.includes("job_id=$(gh api") && l.includes(sel));
-    assert.ok(line, `${file}: closure job lookup`);
-    assert.match(line, /jobs\?filter=latest&per_page=100/, file);
-    assert.ok(line.includes(`[.jobs[] | ${sel}] | if length == 1 and .[0].conclusion == "success" then .[0].id else empty end`), `${file}: ${line}`);
+test("Codex reviews 2026-12-02: the closure log comes only from exactly one successful closure job, over all pages of the recorded attempt", () => {
+  const sels = {
+    "l3-consumer.yml": 'select(.name == "acceptance-closure" or (.name | endswith(" / acceptance-closure")))',
+    "merge-gate.yml": 'select(.name=="acceptance-closure")',
+  };
+  for (const [file, sel] of Object.entries(sels)) {
+    const lines = readFileSync(join(repoRoot, ".github", "workflows", file), "utf8").replaceAll("\r\n", "\n").split("\n");
+    const i = lines.findIndex((l) => l.includes("job_id=$(gh api"));
+    assert.ok(i > 0, `${file}: closure job lookup`);
+    const line = lines[i];
+    // the attempt is the one read with the run JSON (the attempt the verdict records), validated as a number
+    assert.ok(lines[i - 1].includes(`attempt=$(jq -r '.attempt // empty' <<<"$run"); [[ "$attempt" =~ ^[0-9]+$ ]] || attempt=0`), `${file}: ${lines[i - 1]}`);
+    assert.match(line, /gh api --paginate --slurp "repos\/\$REPO\/actions\/runs\/\$(run_id|RUN_ID)\/attempts\/\$attempt\/jobs\?per_page=100" \| jq -r '/, file);
+    assert.ok(line.includes(`[.[].jobs[] | ${sel}] | if length == 1 and .[0].conclusion == "success" then .[0].id else empty end`), `${file}: ${line}`);
+    assert.ok(line.endsWith(' || job_id=""'), `${file}: a failed lookup leaves no job id`);
   }
 });

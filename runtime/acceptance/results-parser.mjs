@@ -107,5 +107,7 @@ export function evaluateObserved({ expectedIds, observed, parseErrors = [], minO
 export function caseStatus(evaluated, id) {
   const own = evaluated?.perCase?.[id];
   if (evaluated?.status === "PASS") return own ?? "BLOCKED";
-  return own === "FAIL" ? "FAIL" : (evaluated?.status ?? "BLOCKED");
+  // FAIL only when the case itself failed: a runner-level failure of a passing case is BLOCKED, so it can never
+  // stand in the ledger as a case FAIL (which 002 RF-32 credits as a seeded-failure run)
+  return own === "FAIL" ? "FAIL" : "BLOCKED";
 }

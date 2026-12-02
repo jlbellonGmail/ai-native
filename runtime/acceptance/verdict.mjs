@@ -166,6 +166,7 @@ export function deriveClosure({ repo, head, slugs, closureDir, run, closureLog =
       if (low.length) { for (const id of ids.filter((x) => !low.some((c) => c.id === x))) results.push({ id, status: "BLOCKED", reason: "a sibling case of this runner is below its minimum tier" }); continue; }
       // status, exit code and tier above are artifact metadata: they must equal the record anchored in memory
       const a0 = an[0];
+      if (!Object.hasOwn(a0, "status")) { for (const id of ids) results.push({ id, status: "BLOCKED", reason: "the anchor comes from a closure producer older than this analyzer (no status, exit code or tier): re-run the closure with the current platform" }); continue; }
       if (a0.status !== m.status || a0.exitCode !== (m.exitCode ?? null) || a0.tier !== m.tier) { for (const id of ids) results.push({ id, status: "BLOCKED", reason: "runner metadata in the artifact differs from the record anchored in the producing job log" }); continue; }
       tiersOf.push(`${runnerId}:${m.tier}`);
       const parsed = parseStructured(runner.format, raw);
