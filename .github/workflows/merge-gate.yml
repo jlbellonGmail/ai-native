@@ -21,6 +21,9 @@ name: merge-gate
 #   merge-gate/finalize the existing holders read ONLY that verdict JSON (schema- and SHA-checked), fold it into the
 #                       merge decision and publish `ai-native/acceptance-governance`. NEEDS_HUMAN resolves only via
 #                       the `ai-native-human-review` Environment approval of a governance.humanMergers login.
+#   R-2/R-4 (2026-12-02) the verdict judges the target tip (the head must contain it) and is BLOCKED unless the main
+#                       rules require ai-native/merge-gate as strict; the approval comment must carry the
+#                       AI-NATIVE-APPROVE token of this run attempt, head and verdict bytes (shown in the pending check).
 
 on:
   pull_request_target:
@@ -110,6 +113,21 @@ jobs:
           find closure -type l -delete
           [ "$(du -sk closure | cut -f1)" -le 65536 ] || { echo "closure artifact too large"; rm -rf closure; mkdir closure; }
 
+      # R-2 (v4.1.0): the policy is the target tip's (the checkout above), the head must contain it, and the target
+      # branch must require the merge-gate check as strict (up to date); the rules are read here, never from the PR.
+      # An unreadable answer is written as null, which the analyzer reports as BLOCKED.
+      - name: Read the target branch rules (read-only)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          set -euo pipefail
+          branch=$(jq -rn --arg b "$BASE_REF" '$b|@uri')
+          gh api "repos/$REPO/rules/branches/$branch" > target-rules.json 2>/dev/null || echo null > target-rules.json
+          jq -c '[.[]? | {type, strict: .parameters.strict_required_status_checks_policy}]' target-rules.json || true
+
       - name: Analyze (trusted BASE code, candidate as data)
         shell: bash
         env:
@@ -118,9 +136,9 @@ jobs:
           RUN_JSON: ${{ steps.run.outputs.run }}
         run: |
           set -euo pipefail
-          base=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
           log_arg=(); [ -f closure.log ] && log_arg=(--closure-log closure.log)
-          node runtime/acceptance/verdict.mjs --repo . --base "$base" --head "$HEAD_SHA" --closure closure --run "$RUN_JSON" "${log_arg[@]}" --out verdict.json || rc=$?; echo "analyzer exit ${rc:-0}: a non-PASS verdict is carried in verdict.json and decided by merge-gate"
+          context=$(jq -r .mergeGate.checkName governance/gates/gates.json)
+          node runtime/acceptance/verdict.mjs --repo . --base "$BASE_SHA" --head "$HEAD_SHA" --closure closure --run "$RUN_JSON" "${log_arg[@]}" --target-rules target-rules.json --required-context "$context" --protection-mode platform --out verdict.json || rc=$?; echo "analyzer exit ${rc:-0}: a non-PASS verdict is carried in verdict.json and decided by merge-gate"
           jq -e '.schemaVersion == 1 and .headSha == env.HEAD_SHA' verdict.json >/dev/null || { echo '{"schemaVersion":1,"headSha":null,"status":"BLOCKED","reasons":["analyzer produced no verdict"],"findings":[]}' > verdict.json; }
           jq -r '"acceptance verdict: \(.status)", (.reasons[]? | "- \(.)")' verdict.json
 

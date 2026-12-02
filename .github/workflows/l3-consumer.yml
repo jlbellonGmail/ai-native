@@ -38,6 +38,14 @@ name: l3-consumer
 #                         verdict artifact only if its SHA-256 equals acceptance-analyze's `verdict_sha256` output:
 #                         the l3 and acceptance-closure jobs run candidate code in this same run and could upload an
 #                         artifact named acceptance-verdict first.
+# Consumer preconditions verified by the analyzer and the decision (v4.1.0 residuals R-2..R-4); without them the
+# gate is BLOCKED, never PASS:
+#   * the target branch requires "<job> / acceptance-governance" with "Require branches to be up to date" (strict),
+#     and the PR head contains the target tip (the verdict judges the target tip's policy, not the merge base);
+#   * the target branch requires a code-owner review (ruleset pull_request: require_code_owner_review, >= 1 approval)
+#     and CODEOWNERS at the target tip owns the caller workflow and CODEOWNERS itself;
+#   * the approver is a required User reviewer of the Environment in the repository settings, and the approval
+#     comment contains the AI-NATIVE-APPROVE token printed by acceptance-analyze for this run attempt and verdict.
 # `platform-ref` (optional) overrides the platform commit, ONLY for evidence runs of a platform not yet
 # released; it must still be on the platform's default branch and it is reported as a warning.
 
@@ -310,6 +318,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
+          BASE: ${{ needs.l3.outputs.base }}
         run: |
           set -euo pipefail
           mkdir -p closure
@@ -323,6 +332,9 @@ jobs:
           job_id=$(gh api --paginate --slurp "repos/$REPO/actions/runs/$RUN_ID/attempts/$attempt/jobs?per_page=100" | jq -r '[.[].jobs[] | select(.name == "acceptance-closure" or (.name | endswith(" / acceptance-closure")))] | if length == 1 and .[0].conclusion == "success" then .[0].id else empty end') || job_id=""
           if [ -n "$job_id" ]; then gh api --allow-escape-sequences "repos/$REPO/actions/jobs/$job_id/logs" > closure.log || rm -f closure.log; fi
           [ -f closure.log ] && [ "$(wc -c < closure.log)" -le 16777216 ] || { echo "no bounded closure job log"; rm -f closure.log; }
+          # R-2/R-3 (v4.1.0): the target branch rules, read here (never from the PR); unreadable -> null -> BLOCKED
+          branch=$(jq -rn --arg b "$BASE" '$b|@uri')
+          gh api "repos/$REPO/rules/branches/$branch" > target-rules.json 2>/dev/null || echo null > target-rules.json
 
       - name: Analyze (trusted platform code, candidate as data)
         id: verdict
@@ -331,15 +343,25 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           RUN_JSON: ${{ steps.run.outputs.run }}
           CALLER: ${{ steps.run.outputs.path }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          base=$(git -C objects merge-base refs/candidate/base "$HEAD_SHA")
+          # R-2: the policy is the target branch TIP's, and the head must contain it (checked by the analyzer); R-3: the
+          # consumer's target must require code-owner review with BASE CODEOWNERS owning the caller workflow
+          base=$(git -C objects rev-parse refs/candidate/base)
           log_arg=(); [ -f closure.log ] && log_arg=(--closure-log closure.log)
-          node platform/runtime/acceptance/verdict.mjs --repo objects --base "$base" --head "$HEAD_SHA" --closure closure --run "$RUN_JSON" --closure-workflow "$CALLER" "${log_arg[@]}" --out verdict.json || rc=$?; echo "analyzer exit ${rc:-0}: a non-PASS verdict is carried in verdict.json and fails acceptance-governance"
+          node platform/runtime/acceptance/verdict.mjs --repo objects --base "$base" --head "$HEAD_SHA" --closure closure --run "$RUN_JSON" --closure-workflow "$CALLER" "${log_arg[@]}" --target-rules target-rules.json --required-context acceptance-governance --protection-mode consumer --out verdict.json || rc=$?; echo "analyzer exit ${rc:-0}: a non-PASS verdict is carried in verdict.json and fails acceptance-governance"
           jq -e '.schemaVersion == 1 and .headSha == env.HEAD_SHA' verdict.json >/dev/null || echo '{"schemaVersion":1,"headSha":null,"status":"BLOCKED","reasons":["analyzer produced no verdict"],"findings":[]}' > verdict.json
           echo "status=$(jq -r .status verdict.json)" >> "$GITHUB_OUTPUT"
-          echo "verdict_sha256=$(sha256sum verdict.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          sha=$(sha256sum verdict.json | cut -d' ' -f1)
+          echo "verdict_sha256=$sha" >> "$GITHUB_OUTPUT"
           jq -r '"acceptance verdict: \(.status)", (.reasons[]? | "- \(.)")' verdict.json
+          # R-4: the approval of NEEDS_HUMAN must name this verdict; the token comes from the module that checks it
+          if [ "$(jq -r .status verdict.json)" = "NEEDS_HUMAN" ]; then
+            token=$(node platform/runtime/acceptance/approval-binding.mjs --repo "$REPO" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --head "$HEAD_SHA" --verdict-sha256 "$sha") || token="(no token: the approval cannot be bound)"
+            echo "To approve, the comment of the Environment approval must contain exactly: $token"
+            printf '### acceptance approval token\n\nThe comment of the Environment approval must contain exactly:\n\n    %s\n' "$token" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -401,9 +423,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
+          ENVIRONMENT: ${{ inputs.acceptance-environment }}
         run: |
           set -euo pipefail
           gh api "repos/$REPO/actions/runs/$RUN_ID/approvals" > approvals.json || echo "[]" > approvals.json
+          # R-3: the Environment's required reviewers from the repository settings (the reviewer input is the PR's)
+          env_name=$(jq -rn --arg e "$ENVIRONMENT" '$e|@uri')
+          gh api "repos/$REPO/environments/$env_name" > environment.json 2>/dev/null || echo null > environment.json
 
       - name: Decide (PASS, or NEEDS_HUMAN approved by a pinned consumer reviewer; otherwise this check fails)
         shell: bash
@@ -414,7 +440,10 @@ jobs:
           ENVIRONMENT: ${{ inputs.acceptance-environment }}
           REVIEWERS: ${{ inputs.acceptance-reviewers }}
           AUTHOR: ${{ github.event.pull_request.user.login }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           [ -f approvals.json ] || echo "[]" > approvals.json
-          node platform/runtime/consumer/acceptance-gate.mjs --verdict acceptance-verdict/verdict.json --verdict-sha256 "$VERDICT_SHA256" --head "$HEAD_SHA" --human "$HUMAN" --environment "$ENVIRONMENT" --reviewers "$REVIEWERS" --author "$AUTHOR" --approvals approvals.json
+          [ -f environment.json ] || echo null > environment.json
+          # R-4: the approval is bound to this repository, run, attempt, head and verdict digest
+          node platform/runtime/consumer/acceptance-gate.mjs --verdict acceptance-verdict/verdict.json --verdict-sha256 "$VERDICT_SHA256" --head "$HEAD_SHA" --human "$HUMAN" --environment "$ENVIRONMENT" --reviewers "$REVIEWERS" --author "$AUTHOR" --approvals approvals.json --environment-config environment.json --repo "$REPO" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"

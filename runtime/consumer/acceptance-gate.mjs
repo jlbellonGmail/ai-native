@@ -12,35 +12,64 @@
 // when its SHA-256 equals the `verdict_sha256` output of the acceptance-analyze job, which runs no candidate code;
 // a missing or different digest is BLOCKED (CodeQL #58 review).
 //
+// R-3/R-4 (2026-12-02): the approver must also be a required reviewer of that Environment as GitHub reports it
+// (repository settings, which the PR cannot write, unlike the reviewer input of its caller workflow), and the
+// approval comment must carry the token that binds it to this repository, run, attempt, head and verdict digest
+// (runtime/acceptance/approval-binding.mjs).
+//
 // node runtime/consumer/acceptance-gate.mjs --verdict <file> --verdict-sha256 <hex> --head <sha> --human <job result>
-//   --environment <name> --reviewers <login,login> --author <pr author> [--approvals <file with the run approvals JSON>]
+//   --environment <name> --reviewers <login,login> --author <pr author> --repo <owner/repo> --run-id <id>
+//   --attempt <n> [--approvals <run approvals JSON>] [--environment-config <GET environments/{name} JSON>]
 import { createHash } from "node:crypto";
 import { appendFileSync, closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { bindApproval } from "../acceptance/approval-binding.mjs";
 
 const STATUSES = new Set(["PASS", "NEEDS_HUMAN", "FAIL", "BLOCKED"]);
 const LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
 // a PR author may also be a GitHub App bot (e.g. dependabot[bot]); reviewers must be plain user logins
 const AUTHOR = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?$/;
 
-/** The approval of `environment` in this run by a pinned human reviewer other than the PR author. */
-export function humanApproval({ approvals, environment, reviewers = [], author = "" }) {
+// GitHub logins are case-insensitive
+const same = (x, y) => typeof x === "string" && typeof y === "string" && x.toLowerCase() === y.toLowerCase();
+
+/**
+ * R-3: the user reviewers GitHub enforces on the Environment (GET /repos/{o}/{r}/environments/{name}). Team reviewers
+ * cannot be resolved with a read-only token, so only User reviewers count; none means nothing can be approved.
+ */
+export function environmentReviewers(config, environment) {
+  if (!config || typeof config !== "object" || Array.isArray(config)) return { ok: false, reason: `the configuration of Environment ${environment} could not be read: its required reviewers cannot be verified (R-3)` };
+  if (config.name !== undefined && config.name !== environment) return { ok: false, reason: `the Environment configuration read is for '${config.name}', not '${environment}'` };
+  const rules = Array.isArray(config.protection_rules) ? config.protection_rules : [];
+  const users = rules.filter((r) => r?.type === "required_reviewers").flatMap((r) => (Array.isArray(r.reviewers) ? r.reviewers : []))
+    .filter((x) => x?.type === "User" && typeof x.reviewer?.login === "string").map((x) => x.reviewer.login);
+  if (!users.length) return { ok: false, reason: `Environment ${environment} has no required User reviewer in the repository settings: its approval proves nothing (R-3)` };
+  return { ok: true, users };
+}
+
+/**
+ * The approval of `environment` in this run, bound to this verdict (R-4), by a pinned human reviewer who is a
+ * required reviewer of that Environment (R-3) and not the PR author.
+ */
+export function humanApproval({ approvals, environment, reviewers = [], author = "", environmentConfig = null, expected = null, verdictRun = null }) {
   const pinned = (Array.isArray(reviewers) ? reviewers : []).filter((r) => typeof r === "string" && LOGIN.test(r));
   if (!pinned.length) return { ok: false, reason: "no pinned human reviewer configured (input acceptance-reviewers)" };
   // the self-approval check needs the PR author: without a valid login it cannot be made, so nothing is approved
   if (typeof author !== "string" || !AUTHOR.test(author)) return { ok: false, reason: "no valid PR author login: the self-approval check cannot be made" };
-  const list = Array.isArray(approvals) ? approvals : [];
-  const hit = list.find((a) => a?.state === "approved" && Array.isArray(a.environments) && a.environments.some((e) => e?.name === environment));
-  if (!hit) return { ok: false, reason: `no approval record of Environment ${environment} in this run (an Environment without required reviewers approves nothing)` };
-  const login = typeof hit.user?.login === "string" ? hit.user.login : null;
-  // fail closed: a record without a user type is not proven human (fourth review)
-  if (hit.user?.type !== "User") return { ok: false, reason: `approver ${login} is not a proven human user (type ${hit.user?.type ?? "missing"})` };
-  // GitHub logins are case-insensitive
-  const same = (x, y) => typeof x === "string" && typeof y === "string" && x.toLowerCase() === y.toLowerCase();
-  if (!pinned.some((r) => same(r, login))) return { ok: false, reason: `approver ${login} is not a pinned reviewer` };
-  if (same(login, author)) return { ok: false, reason: `approver ${login} is the PR author` };
-  return { ok: true, record: { environment, reviewer: login, id: hit.user?.id ?? null, comment: typeof hit.comment === "string" ? hit.comment.slice(0, 200) : "" } };
+  const env = environmentReviewers(environmentConfig, environment);
+  if (!env.ok) return { ok: false, reason: env.reason };
+  const authorize = (hit) => {
+    const login = typeof hit.user?.login === "string" ? hit.user.login : null;
+    // fail closed: a record without a user type is not proven human (fourth review)
+    if (hit.user?.type !== "User") return { ok: false, reason: `approver ${login} is not a proven human user (type ${hit.user?.type ?? "missing"})` };
+    if (!pinned.some((r) => same(r, login))) return { ok: false, reason: `approver ${login} is not a pinned reviewer` };
+    if (!env.users.some((u) => same(u, login))) return { ok: false, reason: `approver ${login} is not a required reviewer of Environment ${environment} in the repository settings (R-3)` };
+    if (same(login, author)) return { ok: false, reason: `approver ${login} is the PR author` };
+    return { ok: true, record: { comment: typeof hit.comment === "string" ? hit.comment.slice(0, 300) : "" } };
+  };
+  const b = bindApproval({ approvals, environment, expected: expected ?? {}, verdictRun, authorize });
+  return b.ok ? { ok: true, record: b.record } : { ok: false, reason: b.reason, token: b.token ?? null };
 }
 
 /**
@@ -56,7 +85,7 @@ export function boundVerdict(bytes, expectedSha256) {
 }
 
 /** @returns {{ ok: boolean, status: string, title: string, lines: string[] }} */
-export function consumerAcceptanceDecision({ verdict, verdictError = null, headSha, humanResult = "", environment = "", approvals = null, reviewers = [], author = "" }) {
+export function consumerAcceptanceDecision({ verdict, verdictError = null, headSha, humanResult = "", environment = "", approvals = null, reviewers = [], author = "", environmentConfig = null, repo = "", runId = "", attempt = "", verdictSha256 = "" }) {
   const no = (status, title, lines = []) => ({ ok: false, status, title, lines });
   if (verdictError) return no("BLOCKED", `ACCEPTANCE_BLOCKED: ${verdictError}`);
   if (!verdict || typeof verdict !== "object" || Array.isArray(verdict) || verdict.schemaVersion !== 1) return no("BLOCKED", "no trusted acceptance verdict for this head SHA");
@@ -72,8 +101,8 @@ export function consumerAcceptanceDecision({ verdict, verdictError = null, headS
   // NEEDS_HUMAN: only a recorded approval of the consumer-owned Environment by a pinned human clears it
   if (!environment) return no("BLOCKED", "ACCEPTANCE_BLOCKED: governance findings need a human, and no consumer-owned human Environment is configured (input acceptance-environment)", lines);
   if (humanResult !== "success") return no("NEEDS_HUMAN", `ACCEPTANCE_NEEDS_HUMAN: pending the approval of Environment ${environment}`, lines);
-  const a = humanApproval({ approvals, environment, reviewers, author });
-  if (!a.ok) return no("BLOCKED", `ACCEPTANCE_BLOCKED: ${a.reason}`, lines);
+  const a = humanApproval({ approvals, environment, reviewers, author, environmentConfig, expected: { repo, runId, attempt, headSha, verdictSha256 }, verdictRun: verdict.analysisRun ?? null });
+  if (!a.ok) return no("BLOCKED", `ACCEPTANCE_BLOCKED: ${a.reason}`, [...lines, ...(a.token ? [`- the approval comment must contain: ${a.token}`] : [])]);
   return { ok: true, status: "APPROVED", title: `ACCEPTANCE_APPROVED by ${a.record.reviewer} through Environment ${environment}`, lines: [...lines, `- approval: ${JSON.stringify(a.record)}`] };
 }
 
@@ -102,6 +131,8 @@ if (process.argv[1] && resolve(fileURLToPath(import.meta.url)) === resolve(proce
     headSha: v("--head"), humanResult: v("--human"), environment: v("--environment"),
     approvals: v("--approvals") ? readBounded(resolve(v("--approvals"))) : null,
     reviewers: v("--reviewers").split(",").map((s) => s.trim()).filter(Boolean), author: v("--author"),
+    environmentConfig: v("--environment-config") ? readBounded(resolve(v("--environment-config"))) : null,
+    repo: v("--repo"), runId: v("--run-id"), attempt: v("--attempt"), verdictSha256: v("--verdict-sha256"),
   });
   const text = [d.title, ...d.lines].join("\n");
   console.log(text);

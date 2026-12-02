@@ -69,6 +69,27 @@ A consumer without a validation contract gets `BLOCKED` with an actionable diagn
   `ai-native/acceptance-governance`. No third key holder exists. `NEEDS_HUMAN` clears only with the
   `ai-native-human-review` Environment approval of that run by a `governance.humanMergers` login, recorded with
   run id, reviewer, time, head SHA and findings digest; `FAIL` and `BLOCKED` never clear.
+- **Approval bound to the verdict (R-4).** An Environment approval approves a job, not a verdict. The comment of
+  the approval must therefore contain the exact token
+  `AI-NATIVE-APPROVE repo=<owner/repo> run=<id> attempt=<n> head=<sha> verdict=sha256:<hex>` that the run prints
+  (factory: the pending `ai-native/acceptance-governance` check summary; consumers: the `acceptance-analyze` step
+  summary). A missing token, a token of another repository, run, attempt, head or verdict, a discrepant record in
+  the same run, or a verdict from an earlier attempt (partial re-run) is BLOCKED: re-run all jobs and approve the
+  new token (`runtime/acceptance/approval-binding.mjs`). This binds what was approved, not who could approve: while
+  the agent session holds the human's GitHub credentials (U0 pending), it could post a matching approval.
+- **Target branch preconditions (R-2, R-3).** The analyze job reads the target branch rules from the API (never
+  from the PR) and judges the candidate against the target TIP, not the merge base. BLOCKED unless the head
+  contains the tip and the gate's check (`ai-native/merge-gate`; consumers `<job> / acceptance-governance`) is
+  required by a rule with "Require branches to be up to date before merging" (`strict`). An unreadable answer is
+  BLOCKED. Consumers also need a `pull_request` rule with `require_code_owner_review` and at least one approval, and
+  a CODEOWNERS file at the target tip that gives owners to the caller workflow and to CODEOWNERS itself. The
+  approver must also be a required User reviewer of the Environment as the repository settings report it, not only
+  a login of the caller's `acceptance-reviewers` input.
+- **Case implementation (R-1).** The runner entry files of the BASE and the candidate contract, every file under an
+  entry directory, and their test-support imports (same directory, `*.test.*`, `*.spec.*`, `*.fixture.*`,
+  `*.cases.*`, `harness.*`, `tests/`, `test/`, `__tests__/`, `fixtures/`) form the case implementation surface
+  (`runtime/acceptance/case-surface.mjs`). Any change to it is the finding `CASE_IMPLEMENTATION_CHANGED`: a
+  weakened or deleted assertion never closes silently. The early `ci.yml` HITL derivation reports it too.
 - **Consumers.** The reusable `l3-consumer.yml`, from the platform commit pinned by the consumer's BASE lock, runs
   `acceptance-closure` (its own job, fresh head checkout), `acceptance-analyze` (no product test, candidate as Git
   objects), `acceptance-human` (consumer-owned Environment, input `acceptance-environment`) and
@@ -144,15 +165,20 @@ A consumer without a validation contract gets `BLOCKED` with an actionable diagn
   only), pending a human decision to run the gate on `develop` too.
 - A consumer must make `l3 / acceptance-governance` required and own a human Environment; otherwise its acceptance
   governance is not enforced (BLOCKED without the Environment, unenforced without the required check).
-  The Environment and the reviewer logins are inputs of the consumer's caller workflow at the PR head: a PR that
-  edits its own caller also chooses who can approve its `CLOSURE_PRODUCER_CHANGED` or other findings (fifth review
-  R5-4). That approval is only as independent as the consumer's mandatory human review of `.github/**` (RF-25).
+  The Environment and the reviewer logins are inputs of the consumer's caller workflow at the PR head (fifth review
+  R5-4). Since R-3 the approver must also be a required reviewer of that Environment in the repository settings,
+  and the gate is BLOCKED unless the target branch requires code-owner review and CODEOWNERS owns the caller
+  workflow. What stays outside the platform's reach: a PR that replaces the caller with a job of the same name runs
+  no platform code, so only that code-owner review stops it; ruleset bypass actors and whether the code owners are
+  independent humans cannot be read with a read-only token.
 - A PR to `main` that deletes a REQUIRED feature (its spec or plan) is BLOCKED with no human path (`verdict.mjs`,
   deriveClosure); so is a full revert of v4.1.0, which also removes the `acceptance-closure` job. Recovery is a
   forward fix that keeps specs 001-003, the contract, the plans and the closure job (fifth review R5-1, R5-7).
 - A case's own code decides its own result: the platform verifies that the declared cases ran, were observed,
-  can fail (a rejection-expecting case per criterion) and were not swapped, but it cannot prove that a test
-  asserts what its name says. That remains the review's job.
+  can fail (a rejection-expecting case per criterion) and were not swapped, and that their code did not change
+  without a human decision (R-1), but it cannot prove that a test asserts what its name says. That remains the
+  review's job. Code under test that runs in the case's process can still write to the runner's output; only the
+  `container` tier and the human review of the diff address that.
 - `restricted` is labelled not isolated; `node-permission` only where the runtime supports it; `container` needs a
   container runtime and is BLOCKED without one (no fallback). `loopback` service networks are refused.
 - The local acceptance ledger is a keyless hash chain: anything with the developer's OS rights can append a

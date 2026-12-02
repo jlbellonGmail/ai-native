@@ -17,6 +17,8 @@ import { parseStructured, evaluateObserved, caseStatus } from "./results-parser.
 import { consolidate } from "./result.mjs";
 import { buildGraph } from "./graph.mjs";
 import { analyzeImpact, gitRefResolver } from "./impact.mjs";
+import { caseSurface, caseSurfaceDirs, caseImplementationFindings } from "./case-surface.mjs";
+import { CODEOWNERS_PATHS, targetProtection } from "./target-protection.mjs";
 
 const MAX_BYTES = 1024 * 1024;
 const MAX_RAW = 8 * 1024 * 1024;
@@ -49,6 +51,19 @@ function gitBytes(repo, sha, path) {
 const objectId = (repo, sha, path) => {
   try { return execFileSync("git", ["rev-parse", "--verify", "--quiet", `${sha}:${path}`], { cwd: repo, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim(); } catch { return null; }
 };
+const objectKind = (repo, sha, path) => {
+  try {
+    const t = execFileSync("git", ["cat-file", "-t", `${sha}:${path}`], { cwd: repo, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+    return t === "blob" ? "file" : t === "tree" ? "dir" : null;
+  } catch { return null; }
+};
+const filesUnder = (repo, sha, dir) => {
+  try { return execFileSync("git", ["ls-tree", "-r", "-z", "--name-only", sha, "--", dir], { cwd: repo, encoding: "utf8", maxBuffer: 16 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] }).split("\0").filter(Boolean); } catch { return []; }
+};
+/** R-1: the case implementation surface of the validation contract at one revision, read as Git objects. */
+export function caseSurfaceAt(repo, sha, contract) {
+  return caseSurface({ contract, kind: (p) => objectKind(repo, sha, p), read: (p) => gitBlob(repo, sha, p).text ?? null, list: (d) => filesUnder(repo, sha, d) });
+}
 
 // the code that PRODUCES the closure artifact: the CI workflow plus the transitive relative imports of the closure
 // entry point, read from Git objects of one revision (never executed)
@@ -181,9 +196,24 @@ export function deriveClosure({ repo, head, slugs, closureDir, run, closureLog =
 }
 
 /** @returns verdict { schemaVersion, headSha, baseSha, status: PASS|NEEDS_HUMAN|BLOCKED|FAIL, findings, reasons, closure } */
-export function analyze({ repo, base, head, closureDir = null, run = null, closureLog = null, closureWorkflow = CLOSURE_WORKFLOW }) {
+/**
+ * `protection` (the trusted workflows always pass it): { rules, requiredContext, mode } with `rules` the target branch
+ * rules read from the API (null when unreadable). With it, `base` must be the target branch TIP and the head must
+ * contain it (R-2), and the target branch must hold the strict / code-owner preconditions (R-2, R-3).
+ */
+export function analyze({ repo, base, head, closureDir = null, run = null, closureLog = null, closureWorkflow = CLOSURE_WORKFLOW, protection = null }) {
   const reasons = [];
   if (!SHA.test(String(base)) || !SHA.test(String(head))) return { schemaVersion: 1, headSha: head ?? null, baseSha: base ?? null, status: "BLOCKED", findings: [], reasons: ["base and head must be full commit SHAs"] };
+  if (protection) {
+    // R-2: the policy is the target tip's, and the candidate must already contain it: a verdict against an older
+    // merge base would judge an older contract, plan or case set than the one the merge produces
+    let contains = false;
+    try { execFileSync("git", ["merge-base", "--is-ancestor", base, head], { cwd: repo, stdio: "ignore" }); contains = true; } catch { contains = false; }
+    if (!contains) reasons.push("the candidate does not contain the current tip of the target branch: update the branch so the verdict judges the policy the merge will produce (R-2)");
+    const owners = CODEOWNERS_PATHS.map((p) => ({ path: p, text: gitBlob(repo, base, p).text })).find((x) => typeof x.text === "string") ?? null;
+    const t = targetProtection({ rules: protection.rules ?? null, requiredContext: protection.requiredContext, mode: protection.mode, callerPath: closureWorkflow, codeowners: owners });
+    reasons.push(...t.reasons);
+  }
   // NUL-delimited: line output quotes non-ASCII paths, and anchored patterns would miss them
   const changed = execFileSync("git", ["diff", "--name-only", "--no-renames", "-z", base, head], { cwd: repo, encoding: "utf8" }).split("\0").filter(Boolean);
   const slugs = [...new Set(changed.map((p) => /^specs\/([^/]+)\/(spec\.md|acceptance\/plan\.json)$/.exec(p)?.[1]).filter(Boolean))].sort();
@@ -208,6 +238,17 @@ export function analyze({ repo, base, head, closureDir = null, run = null, closu
   featureSlugs.sort();
   if (h0.contract?.__invalid || h0.cutoff?.__invalid) reasons.push("candidate acceptance governance data is not valid JSON");
   findings.push(...detectDowngrades({ ...b0, plan: null, specText: null }, { ...h0, plan: null, specText: null }).findings);
+  // R-1: the code that implements the cases is candidate-writable. Any change to the case implementation surface of
+  // the BASE or the candidate contract is a governance finding: a weakened or deleted assertion never passes silently
+  const bc = b0.contract && !b0.contract.__invalid ? b0.contract : null;
+  const hc = h0.contract && !h0.contract.__invalid ? h0.contract : null;
+  findings.push(...caseImplementationFindings({
+    baseSurface: caseSurfaceAt(repo, base, bc),
+    headSurface: caseSurfaceAt(repo, head, hc),
+    same: (p) => objectId(repo, base, p) === objectId(repo, head, p),
+    atBase: (p) => objectId(repo, base, p) !== null,
+    dirs: [...caseSurfaceDirs({ contract: bc, kind: (p) => objectKind(repo, base, p) }), ...caseSurfaceDirs({ contract: hc, kind: (p) => objectKind(repo, head, p) })],
+  }));
   for (const slug of slugs) {
     const pb = read(base, `specs/${slug}/acceptance/plan.json`);
     const ph = read(head, `specs/${slug}/acceptance/plan.json`);
@@ -276,7 +317,18 @@ if (process.argv[1] && resolve(fileURLToPath(import.meta.url)) === resolve(proce
   try { run = v("--run") ? JSON.parse(v("--run")) : null; } catch { run = null; }
   const closureLog = v("--closure-log") ? readBounded(resolve(v("--closure-log")), 16 * 1024 * 1024) : null;
   const closureWorkflow = v("--closure-workflow") ?? CLOSURE_WORKFLOW;
-  const verdict = analyze({ repo: resolve(v("--repo") ?? "."), base: v("--base"), head: v("--head"), closureDir: v("--closure") ? resolve(v("--closure")) : null, run, closureLog, closureWorkflow });
+  // --target-rules <file> --required-context <check> [--protection-mode platform|consumer]: an unreadable or invalid
+  // rules file is null, which targetProtection reports as BLOCKED (fail closed)
+  let protection = null;
+  if (a.includes("--target-rules")) {
+    let rules = null;
+    try { const t = readBounded(resolve(v("--target-rules")), 4 * 1024 * 1024); rules = t === null ? null : JSON.parse(t); } catch { rules = null; }
+    protection = { rules, requiredContext: v("--required-context") ?? "", mode: v("--protection-mode") === "consumer" ? "consumer" : "platform" };
+  }
+  const verdict = analyze({ repo: resolve(v("--repo") ?? "."), base: v("--base"), head: v("--head"), closureDir: v("--closure") ? resolve(v("--closure")) : null, run, closureLog, closureWorkflow, protection });
+  // R-4: the run attempt of THIS analysis, which an approval token must name (from the job environment, never the PR)
+  const runId = process.env.GITHUB_RUN_ID, runAttempt = process.env.GITHUB_RUN_ATTEMPT;
+  if (/^[0-9]+$/.test(runId ?? "") && /^[0-9]+$/.test(runAttempt ?? "")) verdict.analysisRun = { id: runId, attempt: runAttempt };
   const text = `${JSON.stringify(verdict, null, 2)}\n`;
   if (v("--out")) writeFileSync(v("--out"), text); else process.stdout.write(text);
   process.exit(verdict.status === "BLOCKED" ? 1 : 0);

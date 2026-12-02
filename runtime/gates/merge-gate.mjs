@@ -7,10 +7,12 @@
 // A required check only counts if it was emitted by the expected app: a
 // same-named check from another source (github-actions) is ignored (P44).
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { appendFileSync, closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { evaluateApprovals } from "./governance-modes.mjs";
 import { loadGateConfig } from "./control-plane.mjs";
+import { approvalToken, bindApproval } from "../acceptance/approval-binding.mjs";
 
 // `neutral` is NOT a pass (fail closed): GitHub branch protection treats it as success, so this gate is what blocks it.
 // The only neutral that can ever be accepted is the trust-gate one on a control-plane change, and only after the workflow
@@ -43,20 +45,27 @@ export function evaluateRequiredChecks(requiredChecks, checkRuns, { humanReviewe
 export const ACCEPTANCE_STATUSES = new Set(["PASS", "NEEDS_HUMAN", "FAIL", "BLOCKED"]);
 export const HUMAN_ENVIRONMENT = "ai-native-human-review";
 
-/** The Environment approval of THIS run, by a pinned human merger, as approval evidence (RF-35). */
-export function approvalEvidence({ approvals = [], humanMergers = [], runId, headSha, findingsDigest, approvedAt = null }) {
-  const a = (Array.isArray(approvals) ? approvals : []).find((x) => x?.state === "approved" && (x.environments ?? []).some((e) => e?.name === HUMAN_ENVIRONMENT));
-  if (!a) return { ok: false, reason: `no approval of the Environment ${HUMAN_ENVIRONMENT} in run ${runId}` };
-  const login = a.user?.login;
-  if (!humanMergers.includes(login)) return { ok: false, reason: `approver '${login}' is not a pinned human merger of the trusted config` };
-  return { ok: true, record: { runId: String(runId), environment: HUMAN_ENVIRONMENT, headSha, reviewer: { login, id: a.user?.id ?? null }, approvedAt, findingsDigest, comment: String(a.comment ?? "").slice(0, 200) } };
+/**
+ * The Environment approval of THIS run, by a pinned human merger, as approval evidence (RF-35), bound to this
+ * repository, run attempt, head SHA and verdict bytes by the token in its comment (R-4, approval-binding.mjs).
+ */
+export function approvalEvidence({ approvals = [], humanMergers = [], runId, headSha, findingsDigest, approvedAt = null, repo = "", attempt = "", verdictSha256 = "", verdictRun = null }) {
+  const authorize = (a) => {
+    const login = a.user?.login;
+    if (!humanMergers.includes(login)) return { ok: false, reason: `approver '${login}' is not a pinned human merger of the trusted config` };
+    return { ok: true };
+  };
+  const b = bindApproval({ approvals, environment: HUMAN_ENVIRONMENT, expected: { repo, runId, attempt, headSha, verdictSha256 }, verdictRun, authorize });
+  if (!b.ok) return { ok: false, reason: b.reason, token: b.token ?? null };
+  const a = (Array.isArray(approvals) ? approvals : []).find((x) => x?.state === "approved" && typeof x.comment === "string" && x.comment.includes(b.token));
+  return { ok: true, record: { runId: String(runId), attempt: String(attempt), environment: HUMAN_ENVIRONMENT, headSha, verdictSha256, reviewer: { login: a.user?.login, id: a.user?.id ?? null }, approvedAt, findingsDigest, token: b.token, comment: String(a.comment ?? "").slice(0, 300) } };
 }
 
 /**
  * @param verdict  parsed verdict JSON or null; @param approval result of approvalEvidence (finalize only)
  * @returns {{ findings, check: { pending, conclusion, title, summary } }}
  */
-export function evaluateAcceptance(verdict, { headSha, humanReviewed = false, approval = null } = {}) {
+export function evaluateAcceptance(verdict, { headSha, humanReviewed = false, approval = null, token = null } = {}) {
   const blocked = (detail) => ({ findings: [{ code: "ACCEPTANCE_BLOCKED", detail }], check: { pending: false, conclusion: "failure", title: `ACCEPTANCE_BLOCKED: ${detail}`.slice(0, 250), summary: detail } });
   if (!verdict || typeof verdict !== "object" || Array.isArray(verdict) || verdict.schemaVersion !== 1) return blocked("no trusted acceptance verdict for this head SHA");
   if (verdict.headSha !== headSha) return blocked(`acceptance verdict is bound to ${String(verdict.headSha).slice(0, 12)}, not to the head ${String(headSha).slice(0, 12)}`);
@@ -68,7 +77,9 @@ export function evaluateAcceptance(verdict, { headSha, humanReviewed = false, ap
   if (verdict.status === "BLOCKED") return { findings: [{ code: "ACCEPTANCE_BLOCKED", detail: reasons[0] ?? "acceptance is BLOCKED" }], check: { pending: false, conclusion: "failure", title: "ACCEPTANCE_BLOCKED", summary: summary("Acceptance cannot be closed for this head SHA.") } };
   if (verdict.status === "PASS") return { findings: [], check: { pending: false, conclusion: "success", title: "ACCEPTANCE_PASS", summary: summary("Every changed feature closed from the CI raw output; no governance finding.") } };
   // NEEDS_HUMAN: governance findings (contract created/changed, N/A, DOWNGRADE) wait for the human Environment
-  if (!humanReviewed) return { findings: [{ code: "ACCEPTANCE_HUMAN_REVIEW", detail: `${kinds.length} acceptance governance finding(s) need the human Environment approval` }], check: { pending: true, conclusion: null, title: "ACCEPTANCE_NEEDS_HUMAN", summary: summary("Pending the human Environment approval for this head SHA.") } };
+  // R-4: the approval must name this verdict; without a token (unreadable verdict bytes, no run) nothing can be bound
+  const bindLine = token ? `\n\nTo approve, the comment of the ${HUMAN_ENVIRONMENT} approval must contain exactly:\n\n    ${token}` : `\n\nNo approval token could be computed for this run: the approval cannot be bound, so it will be BLOCKED.`;
+  if (!humanReviewed) return { findings: [{ code: "ACCEPTANCE_HUMAN_REVIEW", detail: `${kinds.length} acceptance governance finding(s) need the human Environment approval` }], check: { pending: true, conclusion: null, title: "ACCEPTANCE_NEEDS_HUMAN", summary: `${summary("Pending the human Environment approval for this head SHA.")}${bindLine}` } };
   if (!approval?.ok) return blocked(`human review reported but not verifiable: ${approval?.reason ?? "no approval evidence"}`);
   return { findings: [], check: { pending: false, conclusion: "success", title: `ACCEPTANCE_APPROVED by ${approval.record.reviewer.login}`, summary: `${summary("Approved by the human Environment gate for this exact head SHA.")}\n\napproval: ${JSON.stringify(approval.record)}` } };
 }
@@ -156,17 +167,21 @@ function main() {
   let acceptance;
   if (config.acceptanceGovernance?.required) {
     const raw = readVerdict(process.env.ACCEPTANCE_VERDICT);
+    const verdictSha256 = verdictFileSha256(process.env.ACCEPTANCE_VERDICT);
+    const runId = process.env.GITHUB_RUN_ID;
+    const attempt = process.env.GITHUB_RUN_ATTEMPT;
+    const token = approvalToken({ repo, runId, attempt, headSha: data.pr.headSha, verdictSha256 }).token;
     let approval = null;
     if (humanReviewed && raw?.status === "NEEDS_HUMAN") {
       try {
-        const runId = process.env.GITHUB_RUN_ID;
         const approvals = gh(["api", `repos/${repo}/actions/runs/${runId}/approvals`]);
         const jobs = gh(["api", `repos/${repo}/actions/runs/${runId}/jobs`]).jobs ?? [];
         const approvedAt = jobs.find((j) => j.name === "human-review")?.completed_at ?? null;
-        approval = approvalEvidence({ approvals, humanMergers: config.governance.humanMergers ?? [], runId, headSha: data.pr.headSha, findingsDigest: raw.digest ?? null, approvedAt });
+        approval = approvalEvidence({ approvals, humanMergers: config.governance.humanMergers ?? [], runId, headSha: data.pr.headSha, findingsDigest: raw.digest ?? null, approvedAt, repo, attempt, verdictSha256, verdictRun: raw.analysisRun ?? null });
       } catch (e) { approval = { ok: false, reason: `approval could not be read: ${String(e.message).slice(0, 120)}` }; }
     }
-    acceptance = evaluateAcceptance(raw, { headSha: data.pr.headSha, humanReviewed, approval });
+    acceptance = evaluateAcceptance(raw, { headSha: data.pr.headSha, humanReviewed, approval, token });
+    if (token && raw?.status === "NEEDS_HUMAN" && !humanReviewed) console.log(`approval token for this run attempt: ${token}`);
   }
   const verdict = evaluateMergeGate({ config, ...data, humanReviewed, expectedHeadSha, acceptance });
   console.log(verdict.title);
@@ -202,6 +217,18 @@ function main() {
 `);
     console.log(`acceptance check run ${ar.id}: ${a.title}`);
   }
+}
+
+/** SHA-256 (hex) of the verdict file bytes, under the same bounds as readVerdict; null when unreadable. */
+export function verdictFileSha256(file) {
+  if (!file) return null;
+  let fd;
+  try { fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0)); } catch { return null; }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > 1024 * 1024) return null;
+    return createHash("sha256").update(readFileSync(fd)).digest("hex");
+  } catch { return null; } finally { closeSync(fd); }
 }
 
 /** The verdict file written by the acceptance-analyze job: bounded, regular file, never a symlink. */

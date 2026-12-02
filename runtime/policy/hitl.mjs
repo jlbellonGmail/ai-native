@@ -3,13 +3,14 @@
 // from the trusted base gate config, environment from the caller (CI / release), and `none` needs the
 // repo policy (profile.governance.allowNone) on top of the work unit's own explicit declaration
 // (human_gate: none + autonomy: full). It never lifts branch protection or the release policy.
-import { readFileSync, existsSync } from "node:fs";
+import { readFileSync, existsSync, readdirSync, statSync } from "node:fs";
 import { spawnSync } from "node:child_process";
-import { join, dirname, resolve } from "node:path";
+import { join, dirname, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { assess } from "../circuit/assess.mjs";
 import { classifyPaths, loadGateConfig } from "../gates/control-plane.mjs";
 import { detectDowngrades } from "../acceptance/downgrade.mjs";
+import { caseSurface, caseSurfaceDirs, caseImplementationFindings } from "../acceptance/case-surface.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const PLATFORM_ROOT = join(here, "..", "..");
@@ -142,9 +143,25 @@ export function acceptanceFindingsAgainstBase(project, base, changedPaths) {
   const atBase = (p) => git(project, ["show", `${base}:${p}`]);
   const atHead = (p) => (existsSync(join(project, p)) ? readFileSync(join(project, p), "utf8") : null);
   const MANIFEST = "acceptance/dependency-manifest.json";
+  // R-1 (v4.1.0): a changed file of the case implementation surface (BASE or working-tree contract) is a finding,
+  // as in the trusted verdict: a weakened or deleted assertion forces the human gate here too
+  const changedSet = new Set(changedPaths);
+  const baseKind = (p) => { const t = git(project, ["cat-file", "-t", `${base}:${p}`]); return t?.trim() === "blob" ? "file" : t?.trim() === "tree" ? "dir" : null; };
+  const baseList = (d) => (git(project, ["ls-tree", "-r", "-z", "--name-only", base, "--", d]) ?? "").split("\0").filter(Boolean);
+  const headKind = (p) => { try { const st = statSync(join(project, p)); return st.isFile() ? "file" : st.isDirectory() ? "dir" : null; } catch { return null; } };
+  const headList = (d) => { try { return readdirSync(join(project, d), { recursive: true, withFileTypes: true }).filter((e) => e.isFile()).map((e) => relative(project, join(e.parentPath ?? e.path, e.name)).replaceAll("\\", "/")); } catch { return []; } };
+  const baseContract = readJsonText(atBase(CONTRACT));
+  const headContract = readJsonText(atHead(CONTRACT));
+  const caseFindings = caseImplementationFindings({
+    baseSurface: caseSurface({ contract: baseContract, kind: baseKind, read: atBase, list: baseList }),
+    headSurface: caseSurface({ contract: headContract, kind: headKind, read: atHead, list: headList }),
+    same: (p) => !changedSet.has(p),
+    atBase: (p) => baseKind(p) === "file",
+    dirs: [...caseSurfaceDirs({ contract: baseContract, kind: baseKind }), ...caseSurfaceDirs({ contract: headContract, kind: headKind })],
+  });
   const relevant = changedPaths.filter((p) => p === CONTRACT || p === CUTOFF || p === MANIFEST || /^specs\/[^/]+\/(spec\.md|acceptance\/plan\.json)$/.test(p));
-  if (!relevant.length) return [];
-  const out = [];
+  if (!relevant.length) return caseFindings;
+  const out = [...caseFindings];
   const baseSpecs = git(project, ["ls-tree", "-d", "--name-only", `${base}:specs`]);
   const specSlugs = baseSpecs === null ? [] : baseSpecs.split(/\r?\n/).filter(Boolean).map((p) => p.replace(/^specs\//, ""));
   // features whose acceptance was established at BASE (plan present) may not be moved into a new cutoff
