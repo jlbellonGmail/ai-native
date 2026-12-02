@@ -92,13 +92,16 @@ A consumer without a validation contract gets `BLOCKED` with an actionable diagn
     GitHub Actions; another caller job's check does not count.
 
   An unreadable answer, missing analyzer inputs or an unknown mode is BLOCKED. A consumer `base-ref` that differs
-  from the pull request's target fails the gate.
+  from the pull request's target fails the gate. The consumer's l3, closure and analysis jobs use one base SHA,
+  taken by the l3 job; the analysis is BLOCKED if the live tip has moved since.
 
   Consumers also need:
   * a `pull_request` rule with `require_code_owner_review`, at least one approval and
     `dismiss_stale_reviews_on_push`, so an owner's approval of one caller edit does not survive a rewrite;
-  * a CODEOWNERS file at the target tip that gives owners to the caller workflow and to every CODEOWNERS location
-    (`.github/`, root, `docs/`), so an unowned higher-priority file cannot be added unreviewed;
+  * a CODEOWNERS file at the target tip that gives owners to the caller workflow, to every other workflow and to a
+    new file under `.github/workflows/` (an unowned workflow could post the same required check name), and to every
+    CODEOWNERS location (`.github/`, root, `docs/`), so an unowned higher-priority file cannot be added unreviewed.
+    The file in use is chosen from one successful tree listing; a failed listing or an unreadable file is BLOCKED;
   * no error in GitHub's own CODEOWNERS validation of the evaluated tip (an owner without write access is one);
   * an approver who is a required User reviewer of the Environment as the repository settings report it, not only
     a login of the caller's `acceptance-reviewers` input.
@@ -119,11 +122,16 @@ A consumer without a validation contract gets `BLOCKED` with an actionable diagn
   * a file added under a case directory.
 
   A new feature's new case files are not a finding: they are reachable only through a changed surface file or a
-  changed runner, which are findings themselves. Paths are resolved from both the runner cwd and the repository root
-  (the runner uses the root for an executable and for container argv). Discovery that cannot be completed is
+  changed runner, which are findings themselves. Paths are resolved as the runner does: an executable from the
+  repository root, host argv from the runner cwd, container argv from the root. Discovery that cannot be completed is
   `CASE_SURFACE_UNRESOLVED`, never "no change". Examples are bare test discovery, an executable outside the
   repository with no file argument, a computed import (an expression or a template with a substitution), an
-  unreadable or oversized source, and the 2,000-file bound. The early `ci.yml` HITL derivation reports both findings too.
+  unreadable or oversized source, a failed directory listing, a Python star import from a package, and the
+  2,000-file bound.
+
+  **R-1 remains BLOCKED as a guarantee.** Static discovery of what a test loads cannot be proven complete for
+  arbitrary code; four Codex reviews each found a further loading form. The surface makes every known form a human
+  finding, but it is a mitigation, not a proof that a weakened assertion can never close silently. The early `ci.yml` HITL derivation reports both findings too.
 - **Consumers.** The reusable `l3-consumer.yml`, from the platform commit pinned by the consumer's BASE lock, runs
   `acceptance-closure` (its own job, fresh head checkout), `acceptance-analyze` (no product test, candidate as Git
   objects), `acceptance-human` (consumer-owned Environment, input `acceptance-environment`) and

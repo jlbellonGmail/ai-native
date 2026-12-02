@@ -217,9 +217,13 @@ export function analyze({ repo, base, head, closureDir = null, run = null, closu
     if (!contains) reasons.push("the candidate does not contain the current tip of the target branch: update the branch so the verdict judges the policy the merge will produce (R-2)");
     // the CODEOWNERS GitHub uses is the first that EXISTS in its lookup order; if that one cannot be read (over the
     // size bound), coverage cannot be checked: its text is null, which is BLOCKED (never a fall-through to another)
-    const usedPath = CODEOWNERS_PATHS.find((p) => objectKind(repo, base, p) === "file");
+    // precedence from ONE successful tree listing (a lookup that fails is BLOCKED, never "absent")
+    let present = null;
+    try { present = execFileSync("git", ["ls-tree", "-z", "--name-only", base, "--", ...CODEOWNERS_PATHS], { cwd: repo, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).split("\0").filter(Boolean); } catch { present = null; }
+    if (present === null) reasons.push("the CODEOWNERS locations at the target tip could not be listed (R-3)");
+    const usedPath = present ? CODEOWNERS_PATHS.find((p) => present.includes(p)) : undefined;
     const owners = usedPath ? { path: usedPath, text: gitBlob(repo, base, usedPath).text ?? null } : null;
-    const t = targetProtection({ rules: protection.rules ?? null, requiredContext: protection.requiredContext, mode: protection.mode, callerPath: closureWorkflow, codeowners: owners, codeownersErrors: protection.codeownersErrors ?? null, appId: protection.appId ?? null });
+    const t = targetProtection({ rules: protection.rules ?? null, requiredContext: protection.requiredContext, mode: protection.mode, callerPath: closureWorkflow, codeowners: owners, codeownersErrors: protection.codeownersErrors ?? null, appId: protection.appId ?? null, workflowFiles: filesUnder(repo, base, ".github/workflows") });
     reasons.push(...t.reasons);
   }
   // NUL-delimited: line output quotes non-ASCII paths, and anchored patterns would miss them

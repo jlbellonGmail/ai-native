@@ -74,9 +74,13 @@ const ruleList = (rules) => (Array.isArray(rules) && rules.every(isObj) ? rules 
  * @param codeowners       consumer only: { path, text } of the CODEOWNERS file GitHub uses at the target tip, or null
  * @param codeownersErrors consumer only: GET /repos/{o}/{r}/codeowners/errors?ref=<target SHA> (object), or null
  * @param appId            platform only: the trust App id from the BASE gate config (gates.json mergeGate.appId)
+ * @param workflowFiles    consumer only: every file under .github/workflows/ at the target tip, or null when unlisted
  * @returns {{ ok: boolean, reasons: string[] }}
  */
-export function targetProtection({ rules, requiredContext, mode, callerPath = null, codeowners = null, codeownersErrors = null, appId = null }) {
+// a workflow ADDED by a PR is owned only if the rules for the directory cover a new name too
+export const NEW_WORKFLOW_PROBE = ".github/workflows/ai-native-probe-new-workflow.yml";
+
+export function targetProtection({ rules, requiredContext, mode, callerPath = null, codeowners = null, codeownersErrors = null, appId = null, workflowFiles = null }) {
   const reasons = [];
   if (mode !== "platform" && mode !== "consumer") return { ok: false, reasons: [`unknown protection mode '${String(mode).slice(0, 40)}': the target preconditions cannot be verified`] };
   const list = ruleList(rules);
@@ -103,6 +107,13 @@ export function targetProtection({ rules, requiredContext, mode, callerPath = nu
       if (callerPath && !codeownersFor(codeowners.text, callerPath).length) reasons.push(`CODEOWNERS (${codeowners.path}) at the target tip assigns no owner to ${callerPath} (R-3)`);
       // every location, not only the file in use: an unowned higher-priority location could be added unreviewed
       for (const p of CODEOWNERS_PATHS) if (!codeownersFor(codeowners.text, p).length) reasons.push(`CODEOWNERS (${codeowners.path}) at the target tip assigns no owner to ${p} (R-3)`);
+      // every workflow, and any NEW one: another workflow job could post the same required check name from GitHub
+      // Actions when the genuine caller does not run (Codex review of f536e04)
+      if (!Array.isArray(workflowFiles)) reasons.push("the workflows at the target tip could not be listed: their ownership cannot be verified (R-3)");
+      else {
+        const unowned = [...workflowFiles, NEW_WORKFLOW_PROBE].filter((p) => !codeownersFor(codeowners.text, p).length);
+        if (unowned.length) reasons.push(`CODEOWNERS (${codeowners.path}) at the target tip assigns no owner to ${unowned.length === 1 && unowned[0] === NEW_WORKFLOW_PROBE ? "a new file under .github/workflows/" : unowned.slice(0, 3).join(", ")}: an unowned workflow could post the required check (R-3)`);
+      }
     }
     if (!isObj(codeownersErrors) || !Array.isArray(codeownersErrors.errors)) reasons.push("GitHub's CODEOWNERS validation could not be read: owners without write access or invalid lines cannot be ruled out (R-3)");
     else if (codeownersErrors.errors.length) reasons.push(`GitHub reports ${codeownersErrors.errors.length} CODEOWNERS error(s) at the target tip (for example an owner without write access): ${String(codeownersErrors.errors[0]?.message ?? codeownersErrors.errors[0]?.kind ?? "").slice(0, 160)} (R-3)`);

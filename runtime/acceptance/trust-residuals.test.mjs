@@ -224,6 +224,25 @@ test("R-1 surface (Codex review of 8248c5b): executables, directory imports, hid
   assert.match(r.unresolved.join("\n"), /tests: the case directory could not be listed/);
   r = caseSurfaceReport({ contract: { runners: [{ id: "b", executable: "node", argv: ["--test", "tests"] }] }, ...make({ "tests/a.test.mjs": "" }), list: () => Array.from({ length: MAX_FILES + 1 }, (_, i) => `tests/t${i}.mjs`) });
   assert.match(r.unresolved.join("\n"), /exceeds 2000 files/);
+  // Codex review of f536e04: Node's module.require is the loader; a comment inside a parenthesised Python list cannot
+  // hide the next name; a star import from a package is unresolved; a container's Python root is the repository root;
+  // overlapping directory entries are counted once
+  assert.equal(hasComputedImport("module.require(name)"), true);
+  assert.equal(hasComputedImport("module . require('./x.mjs')"), false);
+  const py4 = {
+    "py/tests/test_d.py": "from . import (\n    alpha,  # first\n    beta,\n)\nfrom .pkg import *\n",
+    "py/tests/alpha.py": "", "py/tests/beta.py": "", "py/tests/pkg/__init__.py": "",
+  };
+  r = caseSurfaceReport({ contract: { runners: [{ id: "p4", executable: "python", argv: ["-m", "pytest", "tests/test_d.py"], cwd: "py" }] }, ...make(py4) });
+  assert.ok(r.files.includes("py/tests/alpha.py") && r.files.includes("py/tests/beta.py"), JSON.stringify(r.files));
+  assert.match(r.unresolved.join("\n"), /import \*` loads the package's __all__ submodules/);
+  const pyc = { "tests/test_e.py": "from fixtures.data import rows\n", "fixtures/data.py": "", "py/fixtures/data.py": "" };
+  r = caseSurfaceReport({ contract: { runners: [{ id: "pc", executable: "python", argv: ["-m", "pytest", "tests/test_e.py"], cwd: "py", isolation: "container" }] }, ...make(pyc) });
+  assert.deepEqual(r.files, ["fixtures/data.py", "tests/test_e.py"]);
+  const big = Object.fromEntries(Array.from({ length: 1200 }, (_, i) => [`tests/t${i}.test.mjs`, ""]));
+  r = caseSurfaceReport({ contract: { runners: [{ id: "o1", executable: "node", argv: ["--test", "tests"] }, { id: "o2", executable: "node", argv: ["--test", "tests"] }] }, ...make(big) });
+  assert.deepEqual(r.unresolved, []);
+  assert.equal(r.files.length, 1200);
   // the finding form: an unresolved surface on either side is CASE_SURFACE_UNRESOLVED
   const f = caseFindings({ baseReport: { files: [], dirs: [], unresolved: [] }, headReport: { files: [], dirs: [], unresolved: ["runner x: no case file"] }, same: () => true, atBase: () => true });
   assert.deepEqual(f.map((x) => x.kind), ["CASE_SURFACE_UNRESOLVED"]);
@@ -239,6 +258,7 @@ const strictRules = (context, { integration = context === "ai-native/merge-gate"
 ];
 const OWNERS = { path: ".github/CODEOWNERS", text: "# owners\n* @acme/devs\n/.github/ @acme/maintainers\n" };
 const NO_ERRORS = { errors: [] };
+const WORKFLOWS = [".github/workflows/l3.yml", ".github/workflows/ci.yml"];
 
 test("R-2 rules: THIS gate's exact check, from its expected source, required by a strict rule; anything else is BLOCKED", () => {
   const platform = (rules, over = {}) => targetProtection({ rules, requiredContext: "ai-native/merge-gate", mode: "platform", appId: APP, ...over });
@@ -268,7 +288,7 @@ test("R-2 rules: THIS gate's exact check, from its expected source, required by 
     assert.match(t.reasons.join("\n"), re, JSON.stringify({ rules, over }));
   }
   // consumers: the run's own "<caller job> / acceptance-governance", exactly; another caller job's check does not count
-  const consumer = (rules, ctx = CTX) => targetProtection({ rules, requiredContext: ctx, mode: "consumer", callerPath: CALLER, codeowners: OWNERS, codeownersErrors: NO_ERRORS });
+  const consumer = (rules, ctx = CTX) => targetProtection({ rules, requiredContext: ctx, mode: "consumer", callerPath: CALLER, codeowners: OWNERS, codeownersErrors: NO_ERRORS, workflowFiles: WORKFLOWS });
   assert.equal(consumer(strictRules(CTX)).ok, true);
   for (const rules of [strictRules("other / acceptance-governance"), strictRules("acceptance-governance"), strictRules(CTX, { integration: null }), strictRules(CTX, { integration: APP })]) {
     assert.equal(consumer(rules).ok, false, JSON.stringify(rules));
@@ -276,9 +296,9 @@ test("R-2 rules: THIS gate's exact check, from its expected source, required by 
 });
 
 test("R-3 rules: code-owner review dismissed on push, CODEOWNERS owning the caller and every CODEOWNERS location, no GitHub errors", () => {
-  const ok = targetProtection({ rules: strictRules(CTX), requiredContext: CTX, mode: "consumer", callerPath: CALLER, codeowners: OWNERS, codeownersErrors: NO_ERRORS });
+  const ok = targetProtection({ rules: strictRules(CTX), requiredContext: CTX, mode: "consumer", callerPath: CALLER, codeowners: OWNERS, codeownersErrors: NO_ERRORS, workflowFiles: WORKFLOWS });
   assert.deepEqual(ok, { ok: true, reasons: [] });
-  const consumer = (over) => targetProtection({ rules: strictRules(CTX), requiredContext: CTX, mode: "consumer", callerPath: CALLER, codeowners: OWNERS, codeownersErrors: NO_ERRORS, ...over });
+  const consumer = (over) => targetProtection({ rules: strictRules(CTX), requiredContext: CTX, mode: "consumer", callerPath: CALLER, codeowners: OWNERS, codeownersErrors: NO_ERRORS, workflowFiles: WORKFLOWS, ...over });
   for (const [over, re] of [
     [{ rules: [strictRules(CTX)[1]] }, /does not require a code-owner review/],
     [{ rules: strictRules(CTX, { pr: { required_approving_review_count: 0 } }) }, /does not require a code-owner review/],
@@ -302,6 +322,11 @@ test("R-3 rules: code-owner review dismissed on push, CODEOWNERS owning the call
     [{ codeownersErrors: null }, /validation could not be read/],
     [{ codeownersErrors: { errors: "none" } }, /validation could not be read/],
     [{ callerPath: "../x.yml" }, /caller workflow path of this run is unknown/],
+    // Codex review of f536e04: every workflow, and a NEW one, must be owned (another workflow job could post the
+    // same required check name from GitHub Actions when the genuine caller does not run)
+    [{ workflowFiles: null }, /workflows at the target tip could not be listed/],
+    [{ codeowners: { path: ".github/CODEOWNERS", text: "/.github/workflows/l3.yml @acme/devs\n/.github/CODEOWNERS @acme/devs\n/CODEOWNERS @acme/devs\n/docs/ @acme/devs\n" } }, /assigns no owner to \.github\/workflows\/ci\.yml/],
+    [{ codeowners: { path: ".github/CODEOWNERS", text: "/.github/workflows/l3.yml @acme/devs\n/.github/workflows/ci.yml @acme/devs\n/.github/CODEOWNERS @acme/devs\n/CODEOWNERS @acme/devs\n/docs/ @acme/devs\n" } }, /assigns no owner to a new file under \.github\/workflows\//],
   ]) {
     const t = consumer(over);
     assert.equal(t.ok, false, JSON.stringify(over));
@@ -382,6 +407,15 @@ test("R-2/R-3 in the analyzer: a stale candidate, a moved tip, a non-strict targ
     assert.match(v3([strictRules(CTX)[1]]).reasons.join("\n"), /does not require a code-owner review/);
     assert.equal(v3([strictRules(CTX)[1]]).status, "BLOCKED");
     assert.match(v3(strictRules(CTX), { codeownersErrors: null }).reasons.join("\n"), /validation could not be read/);
+    // a caller-only edit (its Environment or reviewer inputs) is CLOSURE_PRODUCER_CHANGED even when no feature closes;
+    // under VALID protection it is exactly NEEDS_HUMAN with no reason (Codex review of f536e04)
+    git(dir, "reset", "-q", "--hard", "main"); // in this fixture the caller edit is then the candidate's only change
+    put(dir, CALLER, "on: pull_request\n# acceptance-reviewers: accomplice\n");
+    commit(dir, "caller only");
+    const callerOnly = v3(strictRules(CTX));
+    assert.deepEqual(callerOnly.reasons, []);
+    assert.equal(callerOnly.status, "NEEDS_HUMAN");
+    assert.ok(callerOnly.findings.some((f) => f.kind === "CLOSURE_PRODUCER_CHANGED" && f.detail.startsWith(CALLER)), JSON.stringify(callerOnly.findings));
     // Codex review of 83d9f62: a protected analysis without the live tip is BLOCKED (not only through the CLI)
     const noTip = analyze({ repo: dir, base: git(dir, "rev-parse", "main"), head: git(dir, "rev-parse", "HEAD"), closureWorkflow: CALLER, protection: { rules: strictRules(CTX), requiredContext: CTX, mode: "consumer", codeownersErrors: NO_ERRORS } });
     assert.match(noTip.reasons.join("\n"), /live target branch tip was not given/);
@@ -395,12 +429,6 @@ test("R-2/R-3 in the analyzer: a stale candidate, a moved tip, a non-strict targ
     git(dir, "merge", "-q", "--no-edit", "candidate");
     git(dir, "checkout", "-q", "candidate");
     assert.match(v3(strictRules(CTX)).reasons.join("\n"), /CODEOWNERS file GitHub uses at the target tip \(\.github\/CODEOWNERS\) could not be read/);
-    // a caller-only edit (its Environment or reviewer inputs) is CLOSURE_PRODUCER_CHANGED even when no feature closes
-    put(dir, CALLER, "on: pull_request\n# acceptance-reviewers: accomplice\n");
-    commit(dir, "caller only");
-    const callerOnly = v3(strictRules(CTX));
-    assert.ok(callerOnly.findings.some((f) => f.kind === "CLOSURE_PRODUCER_CHANGED" && f.detail.startsWith(CALLER)), JSON.stringify(callerOnly.findings));
-    assert.notEqual(callerOnly.status, "PASS");
   } finally { dropCache(cache); rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -451,23 +479,29 @@ test("workflows: merge-gate and l3-consumer pass the target tip, the target rule
   const l3 = wf("l3-consumer.yml");
   const l3Analyze = l3.slice(l3.indexOf("\n  acceptance-analyze:\n"), l3.indexOf("\n  acceptance-human:\n"));
   const l3Gov = l3.slice(l3.indexOf("\n  acceptance-governance:\n"));
-  assert.match(l3Analyze, /base=\$\(git -C objects rev-parse refs\/candidate\/base\)/);
+  assert.match(l3Analyze, /base="\$BASE_SHA"/);
   assert.ok(!/git -C objects merge-base refs\/candidate\/base/.test(l3Analyze));
   // finalize runs for every terminal review result (Codex re-review of f990a27: each branch is checked)
   const fin = mg.slice(mg.indexOf("\n  finalize:\n"));
   for (const result of ["success", "failure", "cancelled"]) assert.ok(fin.includes(`needs.human-review.result == '${result}'`), result);
   // the three results are alternatives (Codex review of 83d9f62: joined with && the test above would still pass)
-  assert.ok(fin.includes("(needs.human-review.result == 'success' || needs.human-review.result == 'failure' || needs.human-review.result == 'cancelled')"));
+  // the actual `if:` expression of the job (not text anywhere in the block)
+  assert.equal(fin.split("\n").find((l) => l.startsWith("    if: ")), "    if: ${{ !cancelled() && github.event.pull_request.base.ref == 'main' && needs.merge-gate.result == 'success' && needs.merge-gate.outputs.needs_human == 'true' && (needs.human-review.result == 'success' || needs.human-review.result == 'failure' || needs.human-review.result == 'cancelled') }}");
   assert.match(fin, /if: \$\{\{ !cancelled\(\) && /);
   assert.match(l3Analyze, /BASE: \$\{\{ needs\.l3\.outputs\.base \}\}/);
   assert.match(l3Analyze, /gh api "repos\/\$REPO\/rules\/branches\/\$branch" > target-rules\.json 2>\/dev\/null \|\| echo null > target-rules\.json/);
   assert.match(l3Analyze, /--closure-workflow "\$CALLER" .*--target-rules target-rules\.json --required-context "\$CONTEXT" --protection-mode consumer --codeowners-errors codeowners-errors\.json --expected-base-tip "\$tip" --out verdict\.json/);
   assert.match(l3Analyze, /tip=\$\(gh api "repos\/\$REPO\/git\/ref\/heads\/\$branch" --jq \.object\.sha 2>\/dev\/null\) \|\| tip=""/);
+  // one base snapshot for the three jobs (Codex review of f536e04)
+  assert.match(l3, /echo "base_sha=\$\(git -C consumer rev-parse --verify "origin\/\$base\^\{commit\}"\)" >> "\$GITHUB_OUTPUT"/);
+  assert.match(l3Analyze, /BASE_SHA: \$\{\{ needs\.l3\.outputs\.base_sha \}\}[\s\S]*base="\$BASE_SHA"/);
+  const l3Closure = l3.slice(l3.indexOf("\n  acceptance-closure:\n"), l3.indexOf("\n  acceptance-analyze:\n"));
+  assert.match(l3Closure, /ci-closure\.mjs --project consumer --base "\$BASE_SHA" --out/);
   assert.match(l3Analyze, /CONTEXT: \$\{\{ steps\.run\.outputs\.context \}\}/);
   // the exact decision-job name of THIS run, derived from this analyze job's own name
   assert.ok(l3Analyze.includes(`select(.name == "acceptance-analyze" or (.name | endswith(" / acceptance-analyze")))] | if length == 1 then (.[0].name | sub("acceptance-analyze$"; "acceptance-governance")) else empty end') || context=""`));
   // GitHub's CODEOWNERS validation of the evaluated base SHA (one snapshot), not of the moving branch name
-  assert.match(l3Analyze, /base=\$\(git -C objects rev-parse refs\/candidate\/base\)[\s\S]*gh api "repos\/\$REPO\/codeowners\/errors\?ref=\$base" > codeowners-errors\.json 2>\/dev\/null \|\| echo null > codeowners-errors\.json/);
+  assert.match(l3Analyze, /base="\$BASE_SHA"[\s\S]*gh api "repos\/\$REPO\/codeowners\/errors\?ref=\$base" > codeowners-errors\.json 2>\/dev\/null \|\| echo null > codeowners-errors\.json/);
   // a base-ref override naming another branch than the PR's target is refused
   assert.match(l3, /if \[ -n "\$EVENT_BASE" \] && \[ -n "\$BASE_REF" \] && \[ "\$BASE_REF" != "\$EVENT_BASE" \]; then echo "::error::base-ref/);
   // the documented caller example grants what the acceptance jobs read with

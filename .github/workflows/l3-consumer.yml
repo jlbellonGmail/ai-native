@@ -90,6 +90,7 @@ jobs:
     outputs:
       platform_commit: ${{ steps.lock.outputs.commit }}
       base: ${{ steps.base.outputs.base }}
+      base_sha: ${{ steps.base.outputs.base_sha }}
     steps:
       - name: Checkout consumer (PR head, no credentials)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -115,6 +116,8 @@ jobs:
           git -C consumer fetch --no-tags origin "$base"
           git -C consumer rev-parse --verify "origin/$base" >/dev/null
           echo "base=$base" >> "$GITHUB_OUTPUT"
+          # R-2: ONE base snapshot for l3, closure and analysis (the analyzer then requires the live tip to equal it)
+          echo "base_sha=$(git -C consumer rev-parse --verify "origin/$base^{commit}")" >> "$GITHUB_OUTPUT"
 
       - name: Read the locks and pick the trust root (base lock first, then the head lock)
         id: lock
@@ -250,11 +253,14 @@ jobs:
         shell: bash
         env:
           BASE: ${{ needs.l3.outputs.base }}
+          BASE_SHA: ${{ needs.l3.outputs.base_sha }}
         run: |
           set -euo pipefail
+          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::no base snapshot from the l3 job"; exit 1; }
           git -C consumer fetch --no-tags origin "+refs/heads/$BASE:refs/remotes/origin/$BASE"
+          git -C consumer cat-file -e "$BASE_SHA^{commit}"
           mkdir -p "$RUNNER_TEMP/acceptance-closure"
-          node platform/runtime/acceptance/ci-closure.mjs --project consumer --base "origin/$BASE" --out "$RUNNER_TEMP/acceptance-closure"
+          node platform/runtime/acceptance/ci-closure.mjs --project consumer --base "$BASE_SHA" --out "$RUNNER_TEMP/acceptance-closure"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -356,11 +362,15 @@ jobs:
           REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
           BASE: ${{ needs.l3.outputs.base }}
+          BASE_SHA: ${{ needs.l3.outputs.base_sha }}
         run: |
           set -euo pipefail
           # R-2: the policy is the target branch TIP's, and the head must contain it (checked by the analyzer); R-3: the
           # consumer's target must require code-owner review with BASE CODEOWNERS owning the caller workflow
-          base=$(git -C objects rev-parse refs/candidate/base)
+          # the l3 job's base snapshot (the same one the closure used); it must still be the live tip (checked below)
+          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::no base snapshot from the l3 job"; exit 1; }
+          git -C objects cat-file -e "$BASE_SHA^{commit}"
+          base="$BASE_SHA"
           # the live tip (must still be the evaluated base) and GitHub's CODEOWNERS validation OF THAT SHA (R-2, R-3):
           # one snapshot; unreadable -> empty / null -> BLOCKED
           branch=$(jq -rn --arg b "$BASE" '$b|@uri')

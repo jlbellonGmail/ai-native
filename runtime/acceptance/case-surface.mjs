@@ -60,7 +60,8 @@ function literalEnd(t, i) {
 /** Does a JavaScript source call import() or require() with anything but one plain string literal? */
 export function hasComputedImport(text) {
   for (const m of String(text).matchAll(/\b(?:import|require)\b/g)) {
-    if (m.index > 0 && text[m.index - 1] === ".") continue; // a property (`x.require`), not the call
+    // a property (`x.require`) is not the loader, except Node's `module.require`
+    if (m.index > 0 && text[m.index - 1] === "." && !/\bmodule\s*\.\s*$/.test(text.slice(Math.max(0, m.index - 40), m.index))) continue;
     let i = skipTrivia(text, m.index + m[0].length);
     if (text[i] !== "(") continue; // a static import, import.meta, require.resolve(...): literals are scanned anyway
     i = skipTrivia(text, i + 1);
@@ -93,7 +94,8 @@ const runnerCwd = (r) => (r.cwd === undefined || r.cwd === "." ? "" : repoPath("
 // root; host argv from the cwd; container argv from /work, the repository root (docker -w /work)
 
 /** Python module names of one file -> candidate repository paths (relative to the file, then to the runner cwd). */
-const pyNames = (list) => String(list).split(",").map((x) => x.trim().split(/\s+/)[0].replace(/[()]/g, "")).filter((n) => /^[\w.]+$/.test(n));
+// comments inside a parenthesised list are dropped before splitting, so one cannot hide the next name
+const pyNames = (list) => String(list).replace(/#[^\r\n]*/g, "").split(",").map((x) => x.trim().split(/\s+/)[0].replace(/[()]/g, "")).filter((n) => /^[\w.]+$/.test(n));
 const subName = (pkg, n) => `${pkg}${/\.$/.test(pkg) || !pkg ? "" : "."}${n}`;
 function pyTargets(file, text, cwds) {
   const out = [];
@@ -135,7 +137,7 @@ export function caseSurfaceReport({ contract, kind, read, list }) {
   for (const r of contract.runners) {
     if (!r || typeof r !== "object" || !Array.isArray(r.argv)) continue;
     const cwd = runnerCwd(r);
-    cwds.push(cwd);
+    cwds.push(r.isolation === "container" ? "" : cwd);
     let resolved = 0;
     if (typeof r.executable === "string" && r.executable.includes("/")) {
       const e = repoPath("", r.executable);
@@ -153,7 +155,8 @@ export function caseSurfaceReport({ contract, kind, read, list }) {
         // a listing that fails, or that is over the bound, is unresolved: never an empty directory
         const listed = list(p);
         if (!Array.isArray(listed)) { unresolved.push(`${p}: the case directory could not be listed`); continue; }
-        if (listed.length + files.size > MAX_FILES) { unresolved.push(`the case surface exceeds ${MAX_FILES} files: discovery stopped`); continue; }
+        // unique paths only: overlapping directory entries do not count twice
+        if (files.size + listed.filter((x) => !files.has(x)).length > MAX_FILES) { unresolved.push(`the case surface exceeds ${MAX_FILES} files: discovery stopped`); continue; }
         for (const f of listed) { files.add(f); entries.push(f); }
       }
     }
@@ -174,6 +177,10 @@ export function caseSurfaceReport({ contract, kind, read, list }) {
       targets = [...text.matchAll(REL_LITERAL)].map((m) => repoPath(dirOf(f), m[2]));
     } else {
       if (PY_DYNAMIC.test(text)) unresolved.push(`${f}: an importlib or __import__ call with a computed argument cannot be followed`);
+      for (const m of text.matchAll(/^[ \t]*from[ \t]+(\.*[\w.]*)[ \t]+import[ \t]*\*/gm)) {
+        const pkg = pyTargets(f, `from ${m[1]} import x`, cwds).filter((t) => t.endsWith("/__init__.py") && !t.endsWith("/x/__init__.py") && kind(t) === "file");
+        if (pkg.length) unresolved.push(`${f}: \`from ${m[1]} import *\` loads the package's __all__ submodules, which cannot be followed`);
+      }
       targets = pyTargets(f, text, cwds);
     }
     for (const p of targets) {
