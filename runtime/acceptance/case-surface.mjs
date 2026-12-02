@@ -29,9 +29,10 @@ const SUPPORT_NAME = /(?:^|\/)(?:[^/]+\.(?:test|spec|fixture|cases)\.[cm]?[jt]s|
 const SUPPORT_DIR = /(?:^|\/)(?:tests?|__tests__|fixtures?)\//;
 // every relative path literal: '...', "..." or a template literal without substitutions
 const REL_LITERAL = /(["'`])(\.{1,2}\/[^"'`\r\n$]*)\1/g;
-// an import or require whose argument is not a literal is computed: the surface cannot follow it
-const COMPUTED = /\b(?:import|require)\s*\(\s*(?!["'`]|\))/;
-const PY_IMPORT = /^[ \t]*(?:from[ \t]+(\.*[\w.]*)[ \t]+import\b|import[ \t]+([\w.]+(?:[ \t]*,[ \t]*[\w.]+)*))/gm;
+// an import or require whose argument is not a plain literal is computed: the surface cannot follow it (a variable,
+// an expression, or a template literal with a substitution)
+const COMPUTED = /\b(?:import|require)\s*\(\s*(?:(?!["'`)])|`[^`]*\$\{)/;
+const PY_IMPORT = /^[ \t]*(?:from[ \t]+(\.*[\w.]*)[ \t]+import[ \t]+\(?[ \t]*([\w.]+(?:[ \t]*,[ \t]*[\w.]+)*)|import[ \t]+([\w.]+(?:[ \t]*,[ \t]*[\w.]+)*))/gm;
 export const MAX_FILES = 2000;
 
 /** posix-normalise `rel` against `dir` inside the repository; null when it escapes the root or is absolute. */
@@ -49,12 +50,18 @@ const dirOf = (p) => p.split("/").slice(0, -1).join("/");
 // an entry at the repository root does not make the whole repository test support (only the naming rules apply)
 const isSupport = (p, entryDirs) => SUPPORT_NAME.test(p) || SUPPORT_DIR.test(p) || entryDirs.some((d) => d !== "" && p.startsWith(`${d}/`));
 const runnerCwd = (r) => (r.cwd === undefined || r.cwd === "." ? "" : repoPath("", String(r.cwd)) ?? "");
+// the runner resolves a repository executable from the repository root, host argv from the cwd, container argv from
+// /work (the repository root): both resolutions are taken (a superset never hides case code)
+const bases = (cwd) => [...new Set([cwd, ""])];
 
 /** Python module names of one file -> candidate repository paths (relative to the file, then to the runner cwd). */
 function pyTargets(file, text, cwds) {
   const out = [];
   for (const m of text.matchAll(PY_IMPORT)) {
-    const names = m[1] !== undefined ? [m[1]] : m[2].split(",").map((s) => s.trim());
+    // `from pkg import a, b`: pkg itself, and pkg.a / pkg.b (a submodule is imported that way, e.g. `from . import x`)
+    const names = m[1] !== undefined
+      ? [m[1], ...m[2].split(",").map((s) => s.trim().split(/\s/)[0]).filter(Boolean).map((n) => `${m[1]}${/\.$/.test(m[1]) ? "" : "."}${n}`)]
+      : m[3].split(",").map((s) => s.trim());
     for (const name of names) {
       const dots = /^\.*/.exec(name)[0].length;
       const mod = name.slice(dots).split(".").filter(Boolean).join("/");
@@ -92,15 +99,19 @@ export function caseSurfaceReport({ contract, kind, read, list }) {
     cwds.push(cwd);
     let resolved = 0;
     if (typeof r.executable === "string" && r.executable.includes("/")) {
-      const e = repoPath(cwd, r.executable);
-      if (e && kind(e) === "file") { files.add(e); entries.push(e); resolved++; }
+      for (const b of bases(cwd)) {
+        const e = repoPath(b, r.executable);
+        if (e && kind(e) === "file") { files.add(e); entries.push(e); resolved++; }
+      }
     }
     for (const arg of r.argv) {
       if (typeof arg !== "string" || arg.startsWith("-")) continue;
-      const p = repoPath(cwd, arg);
-      if (!p) continue;
-      const k = kind(p);
-      if (k === "file") { files.add(p); entries.push(p); resolved++; } else if (k === "dir") { dirs.add(p); resolved++; for (const f of list(p)) { files.add(f); entries.push(f); } }
+      for (const b of bases(cwd)) {
+        const p = repoPath(b, arg);
+        if (!p) continue;
+        const k = kind(p);
+        if (k === "file") { files.add(p); entries.push(p); resolved++; } else if (k === "dir") { dirs.add(p); resolved++; for (const f of list(p)) { files.add(f); entries.push(f); } }
+      }
     }
     if (!resolved) unresolved.push(`runner ${typeof r.id === "string" ? r.id : "?"}: no case file or directory resolves from its executable and argv (for example bare test discovery): its case code cannot be compared with BASE`);
   }
@@ -111,7 +122,8 @@ export function caseSurfaceReport({ contract, kind, read, list }) {
     if (files.size >= MAX_FILES) { unresolved.push(`the case surface exceeds ${MAX_FILES} files: discovery stopped`); break; }
     const f = queue.shift();
     const text = read(f);
-    if (typeof text !== "string") continue;
+    // an unreadable or oversized source cannot be scanned: its imports are unknown
+    if (typeof text !== "string") { unresolved.push(`${f}: the source could not be read (missing, unreadable or over the size bound)`); continue; }
     let targets;
     if (JS.test(f)) {
       if (COMPUTED.test(text)) unresolved.push(`${f}: an import or require with a computed argument cannot be followed`);
@@ -125,6 +137,8 @@ export function caseSurfaceReport({ contract, kind, read, list }) {
       if (JS.test(p) || PY.test(p)) queue.push(p);
     }
   }
+  // the bound applies to the whole surface, including files listed from directory entries
+  if (files.size >= MAX_FILES && !unresolved.some((u) => u.includes("exceeds"))) unresolved.push(`the case surface exceeds ${MAX_FILES} files: discovery stopped`);
   return { files: [...files].sort(), dirs: [...dirs].sort(), unresolved };
 }
 

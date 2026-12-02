@@ -183,6 +183,18 @@ test("R-1 surface (Codex review of 8248c5b): executables, directory imports, hid
   r = caseSurfaceReport({ contract: { runners: [{ id: "p", executable: "python", argv: ["-m", "pytest", "tests"], cwd: "py" }] }, ...make(py) });
   assert.deepEqual(r.files, ["py/tests/__init__.py", "py/tests/conftest.py", "py/tests/helpers.py", "py/tests/test_a.py"]);
   assert.ok(!r.files.includes("py/app/core.py"), "the SUT reached by name is not case code");
+  // Codex re-review of f990a27: a template import with a substitution is computed; an unreadable source is unresolved
+  r = caseSurfaceReport({ contract: { runners: [{ id: "t", executable: "node", argv: ["t/x.cases.mjs"] }] }, ...make({ "t/x.cases.mjs": "const m = await import(`./parts/${name}.mjs`);" }) });
+  assert.match(r.unresolved.join("\n"), /computed argument/);
+  r = caseSurfaceReport({ contract: { runners: [{ id: "u", executable: "node", argv: ["t/x.cases.mjs"] }] }, ...make({ "t/x.cases.mjs": "" }), read: () => null });
+  assert.match(r.unresolved.join("\n"), /t\/x\.cases\.mjs: the source could not be read/);
+  // the runner resolves a repository executable from the root, not from cwd: both are taken
+  r = caseSurfaceReport({ contract: { runners: [{ id: "e", executable: "tools/run.mjs", argv: ["cases/a.cases.mjs"], cwd: "pkg" }] }, ...make({ "tools/run.mjs": "", "pkg/cases/a.cases.mjs": "" }) });
+  assert.deepEqual(r.files, ["pkg/cases/a.cases.mjs", "tools/run.mjs"]);
+  // Python: a helper OUTSIDE the entry directory, reached by module name from the runner cwd, and `from . import x`
+  const py2 = { "py/tests/test_b.py": "from fixtures.data import rows\nfrom . import helper\n", "py/tests/helper.py": "", "py/fixtures/data.py": "" };
+  r = caseSurfaceReport({ contract: { runners: [{ id: "p2", executable: "python", argv: ["-m", "pytest", "tests/test_b.py"], cwd: "py" }] }, ...make(py2) });
+  assert.deepEqual(r.files, ["py/fixtures/data.py", "py/tests/helper.py", "py/tests/test_b.py"]);
   // the finding form: an unresolved surface on either side is CASE_SURFACE_UNRESOLVED
   const f = caseFindings({ baseReport: { files: [], dirs: [], unresolved: [] }, headReport: { files: [], dirs: [], unresolved: ["runner x: no case file"] }, same: () => true, atBase: () => true });
   assert.deepEqual(f.map((x) => x.kind), ["CASE_SURFACE_UNRESOLVED"]);
@@ -200,7 +212,7 @@ const OWNERS = { path: ".github/CODEOWNERS", text: "# owners\n* @acme/devs\n/.gi
 const NO_ERRORS = { errors: [] };
 
 test("R-2 rules: THIS gate's exact check, from its expected source, required by a strict rule; anything else is BLOCKED", () => {
-  const platform = (rules, over = {}) => targetProtection({ rules, requiredContext: "ai-native/merge-gate", mode: "platform", ...over });
+  const platform = (rules, over = {}) => targetProtection({ rules, requiredContext: "ai-native/merge-gate", mode: "platform", appId: APP, ...over });
   assert.deepEqual(platform(strictRules("ai-native/merge-gate")), { ok: true, reasons: [] });
   for (const [rules, re, over] of [
     [null, /could not be read/],
@@ -211,9 +223,13 @@ test("R-2 rules: THIS gate's exact check, from its expected source, required by 
     [strictRules("ai-native/merge-gate", { strict: false }), /without "Require branches to be up to date/],
     // Codex review of 8248c5b: the source matters. "Any source" or GitHub Actions (which any workflow can post as)
     // is not the pinned App
-    [strictRules("ai-native/merge-gate", { integration: null }), /from a pinned App/],
-    [strictRules("ai-native/merge-gate", { integration: 15368 }), /from a pinned App/],
-    [strictRules("ai-native/merge-gate", { integration: "5170488" }), /from a pinned App/],
+    [strictRules("ai-native/merge-gate", { integration: null }), /from the trust App 5170488/],
+    [strictRules("ai-native/merge-gate", { integration: 15368 }), /from the trust App 5170488/],
+    [strictRules("ai-native/merge-gate", { integration: "5170488" }), /from the trust App 5170488/],
+    // Codex re-review of f990a27: a strict rule pinned to ANOTHER App does not require the trust App's check
+    [strictRules("ai-native/merge-gate", { integration: 4242 }), /from the trust App 5170488/],
+    [strictRules("ai-native/merge-gate"), /trust App id is not configured at BASE/, { appId: null }],
+    [strictRules("ai-native/merge-gate"), /trust App id is not configured at BASE/, { appId: 15368 }],
     [strictRules("ai-native/merge-gate"), /unknown protection mode/, { mode: "bogus" }],
     [strictRules("ai-native/merge-gate"), /unknown protection mode/, { mode: undefined }],
     [strictRules("ai-native/merge-gate"), /exact check name is unknown/, { requiredContext: "" }],
@@ -247,6 +263,8 @@ test("R-3 rules: code-owner review dismissed on push, CODEOWNERS owning the call
     // the last matching line wins: an owner-less line for the workflows directory unsets the owners
     [{ codeowners: { path: ".github/CODEOWNERS", text: "* @acme/devs\n/.github/workflows/\n" } }, /assigns no owner to \.github\/workflows\/l3\.yml/],
     [{ codeowners: { path: ".github/CODEOWNERS", text: "/.github/ @acme/devs\n" } }, /assigns no owner to CODEOWNERS/],
+    // `/.github/*` owns .github/CODEOWNERS but not the nested caller workflow
+    [{ codeowners: { path: ".github/CODEOWNERS", text: "/.github/* @acme/devs\n/CODEOWNERS @acme/devs\n/docs/ @acme/devs\n" } }, /assigns no owner to \.github\/workflows\/l3\.yml/],
     // root CODEOWNERS owns itself and the caller, but not the higher-priority .github/CODEOWNERS a PR could add
     [{ codeowners: { path: "CODEOWNERS", text: "/CODEOWNERS @acme/devs\n/.github/workflows/ @acme/devs\n/docs/ @acme/devs\n" } }, /assigns no owner to \.github\/CODEOWNERS/],
     // GitHub's own validation: an owner without write access, an invalid line, or an unreadable answer
@@ -273,6 +291,13 @@ test("R-3 CODEOWNERS patterns follow GitHub's rules (anchoring, directories, glo
   assert.ok(m(".github/**", ".github/workflows/l3.yml"));
   assert.ok(m("/.github/workflows/l3.yml", ".github/workflows/l3.yml"));
   assert.ok(!m("/.github/workflows/l3.yaml", ".github/workflows/l3.yml"));
+  // Codex re-review of f990a27: a single-level wildcard in the last segment does not reach nested files (GitHub)
+  assert.ok(!m("/.github/*", ".github/workflows/l3.yml"));
+  assert.ok(m("/.github/*", ".github/CODEOWNERS"));
+  assert.ok(!m("docs/*", "docs/build-app/troubleshooting.md"));
+  assert.ok(m("docs/*", "docs/getting-started.md"));
+  assert.ok(m("*", "deep/nested/file.txt"), "a bare * is unanchored and matches any file");
+  assert.deepEqual(codeownersFor("/.github/* @acme/devs\n", ".github/workflows/l3.yml"), []);
   assert.equal(codeownersPattern("!x"), null);
   assert.deepEqual(codeownersFor("* @a\n.github/ @b @c # inline comment\n", ".github/workflows/l3.yml"), ["@b", "@c"]);
   assert.deepEqual(codeownersFor("* @a\n/.github/workflows/l3.yml\n", ".github/workflows/l3.yml"), []);
@@ -293,7 +318,7 @@ test("R-2/R-3 in the analyzer: a stale candidate, a moved tip, a non-strict targ
     put(dir, "src/slugify.mjs", `${GOOD_SRC}\n// refactor\n`);
     commit(dir, "refactor");
     const head = git(dir, "rev-parse", "HEAD");
-    const platform = { rules: strictRules("ai-native/merge-gate"), requiredContext: "ai-native/merge-gate", mode: "platform" };
+    const platform = { rules: strictRules("ai-native/merge-gate"), requiredContext: "ai-native/merge-gate", mode: "platform", appId: APP };
     assert.ok(clean(await verdictOf(dir, { cache, protection: platform })));
     // the live tip read by the workflow must be the evaluated base: an event or re-run that carries an older base.sha
     // (or an unreadable tip) is BLOCKED
@@ -355,8 +380,12 @@ test("CLI: without the protection inputs, or with an unknown mode, the trusted a
     assert.equal(run([]).status, "BLOCKED");
     assert.match(run(["--target-rules", rules, "--required-context", "ai-native/merge-gate", "--protection-mode", "plattform"]).reasons.join("\n"), /unknown protection mode/);
     assert.match(run(["--target-rules", join(tmp, "absent.json"), "--required-context", "ai-native/merge-gate", "--protection-mode", "platform"]).reasons.join("\n"), /could not be read/);
-    assert.match(run(["--target-rules", rules, "--required-context", "ai-native/merge-gate", "--protection-mode", "platform", "--expected-base-tip", ""]).reasons.join("\n"), /re-run on the current tip/);
-    const ok = run(["--target-rules", rules, "--required-context", "ai-native/merge-gate", "--protection-mode", "platform", "--expected-base-tip", base]);
+    const app = ["--required-integration-id", String(APP)];
+    assert.match(run(["--target-rules", rules, "--required-context", "ai-native/merge-gate", "--protection-mode", "platform", ...app, "--expected-base-tip", ""]).reasons.join("\n"), /re-run on the current tip/);
+    // the live tip is mandatory (Codex re-review of f990a27): omitting it is BLOCKED, never a skip
+    assert.match(run(["--target-rules", rules, "--required-context", "ai-native/merge-gate", "--protection-mode", "platform", ...app]).reasons.join("\n"), /re-run on the current tip/);
+    assert.match(run(["--target-rules", rules, "--required-context", "ai-native/merge-gate", "--protection-mode", "platform", "--expected-base-tip", base]).reasons.join("\n"), /trust App id is not configured/);
+    const ok = run(["--target-rules", rules, "--required-context", "ai-native/merge-gate", "--protection-mode", "platform", ...app, "--expected-base-tip", base]);
     assert.deepEqual(ok.reasons, []);
     assert.equal(ok.status, "PASS");
   } finally { rmSync(dir, { recursive: true, force: true }); rmSync(tmp, { recursive: true, force: true }); }
@@ -373,7 +402,7 @@ test("workflows: merge-gate and l3-consumer pass the target tip, the target rule
   const mgAnalyze = mg.slice(mg.indexOf("\n  acceptance-analyze:\n"), mg.indexOf("\n  merge-gate:\n"));
   assert.ok(!/git merge-base "\$BASE_SHA"/.test(mgAnalyze), "R-2: no merge-base: the policy is the target tip");
   assert.match(mgAnalyze, /gh api "repos\/\$REPO\/rules\/branches\/\$branch" > target-rules\.json 2>\/dev\/null \|\| echo null > target-rules\.json/);
-  assert.match(mgAnalyze, /verdict\.mjs --repo \. --base "\$BASE_SHA" --head "\$HEAD_SHA" .*--target-rules target-rules\.json --required-context "\$context" --protection-mode platform --expected-base-tip "\$\(head -c 40 base-tip\.txt\)" --out verdict\.json/);
+  assert.match(mgAnalyze, /verdict\.mjs --repo \. --base "\$BASE_SHA" --head "\$HEAD_SHA" .*--target-rules target-rules\.json --required-context "\$context" --protection-mode platform --required-integration-id "\$\(jq -r \.mergeGate\.appId governance\/gates\/gates\.json\)" --expected-base-tip "\$\(head -c 40 base-tip\.txt\)" --out verdict\.json/);
   assert.match(mgAnalyze, /gh api "repos\/\$REPO\/git\/ref\/heads\/\$branch" --jq \.object\.sha > base-tip\.txt 2>\/dev\/null \|\| : > base-tip\.txt/);
   assert.match(mgAnalyze, /context=\$\(jq -r \.mergeGate\.checkName governance\/gates\/gates\.json\)/);
   const l3 = wf("l3-consumer.yml");
@@ -381,13 +410,19 @@ test("workflows: merge-gate and l3-consumer pass the target tip, the target rule
   const l3Gov = l3.slice(l3.indexOf("\n  acceptance-governance:\n"));
   assert.match(l3Analyze, /base=\$\(git -C objects rev-parse refs\/candidate\/base\)/);
   assert.ok(!/git -C objects merge-base refs\/candidate\/base/.test(l3Analyze));
+  // finalize runs for every terminal review result (Codex re-review of f990a27: each branch is checked)
+  const fin = mg.slice(mg.indexOf("\n  finalize:\n"));
+  for (const result of ["success", "failure", "cancelled"]) assert.ok(fin.includes(`needs.human-review.result == '${result}'`), result);
+  assert.match(fin, /if: \$\{\{ !cancelled\(\) && /);
   assert.match(l3Analyze, /BASE: \$\{\{ needs\.l3\.outputs\.base \}\}/);
   assert.match(l3Analyze, /gh api "repos\/\$REPO\/rules\/branches\/\$branch" > target-rules\.json 2>\/dev\/null \|\| echo null > target-rules\.json/);
-  assert.match(l3Analyze, /--closure-workflow "\$CALLER" .*--target-rules target-rules\.json --required-context "\$CONTEXT" --protection-mode consumer --codeowners-errors codeowners-errors\.json --out verdict\.json/);
+  assert.match(l3Analyze, /--closure-workflow "\$CALLER" .*--target-rules target-rules\.json --required-context "\$CONTEXT" --protection-mode consumer --codeowners-errors codeowners-errors\.json --expected-base-tip "\$tip" --out verdict\.json/);
+  assert.match(l3Analyze, /tip=\$\(gh api "repos\/\$REPO\/git\/ref\/heads\/\$branch" --jq \.object\.sha 2>\/dev\/null\) \|\| tip=""/);
   assert.match(l3Analyze, /CONTEXT: \$\{\{ steps\.run\.outputs\.context \}\}/);
   // the exact decision-job name of THIS run, derived from this analyze job's own name
   assert.ok(l3Analyze.includes(`select(.name == "acceptance-analyze" or (.name | endswith(" / acceptance-analyze")))] | if length == 1 then (.[0].name | sub("acceptance-analyze$"; "acceptance-governance")) else empty end') || context=""`));
-  assert.match(l3Analyze, /gh api "repos\/\$REPO\/codeowners\/errors\?ref=\$branch" > codeowners-errors\.json 2>\/dev\/null \|\| echo null > codeowners-errors\.json/);
+  // GitHub's CODEOWNERS validation of the evaluated base SHA (one snapshot), not of the moving branch name
+  assert.match(l3Analyze, /base=\$\(git -C objects rev-parse refs\/candidate\/base\)[\s\S]*gh api "repos\/\$REPO\/codeowners\/errors\?ref=\$base" > codeowners-errors\.json 2>\/dev\/null \|\| echo null > codeowners-errors\.json/);
   // a base-ref override naming another branch than the PR's target is refused
   assert.match(l3, /if \[ -n "\$EVENT_BASE" \] && \[ -n "\$BASE_REF" \] && \[ "\$BASE_REF" != "\$EVENT_BASE" \]; then echo "::error::base-ref/);
   // the documented caller example grants what the acceptance jobs read with

@@ -512,6 +512,8 @@ test("R-4 (Codex review of 8248c5b): one unambiguous bound record; malformed bin
     // a valid token next to a malformed binding in the same Environment's records
     [[rec(MG_TOKEN), rec("AI-NATIVE-APPROVE repo=jlbellonGmail/ai-native run=42", { state: "rejected" })], /malformed/],
     [[rec(`${MG_TOKEN} AI-NATIVE-APPROVE garbage`)], /malformed/],
+    // an "earlier attempt" token whose head or verdict is malformed is not history (Codex re-review of f990a27)
+    [[rec(MG_TOKEN.replace("attempt=1", "attempt=0")), rec(MG_TOKEN)], /malformed/],
     // two records carry the token (two approvals, or an approval and a rejection): ambiguous
     [[rec(MG_TOKEN), rec(MG_TOKEN)], /2 records .* carry this verdict's token: the approval is ambiguous/],
     [[rec(MG_TOKEN), rec(MG_TOKEN, { state: "rejected" })], /ambiguous/],
@@ -525,6 +527,9 @@ test("R-4 (Codex review of 8248c5b): one unambiguous bound record; malformed bin
   // a full re-run (attempt 2): the attempt-1 approval is history, the attempt-2 token approves
   const t2 = MG_TOKEN.replace("attempt=1", "attempt=2");
   const second = ev([rec(MG_TOKEN), rec(t2)], { attempt: "2", verdictRun: { id: "42", attempt: "2" } });
+  const badHistory = ev([rec(MG_TOKEN.replace(/head=\S+/, "head=nothex")), rec(t2)], { attempt: "2", verdictRun: { id: "42", attempt: "2" } });
+  assert.equal(badHistory.ok, false);
+  assert.match(badHistory.reason, /malformed/);
   assert.equal(second.ok, true, second.reason);
   assert.equal(second.record.token, t2);
   // the evidence names the authorised approver, even when a record of ANOTHER Environment carries the same token first

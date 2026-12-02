@@ -215,7 +215,7 @@ export function analyze({ repo, base, head, closureDir = null, run = null, closu
     if (!contains) reasons.push("the candidate does not contain the current tip of the target branch: update the branch so the verdict judges the policy the merge will produce (R-2)");
     // the CODEOWNERS GitHub uses is the first found in its lookup order
     const owners = CODEOWNERS_PATHS.map((p) => ({ path: p, text: gitBlob(repo, base, p).text })).find((x) => typeof x.text === "string") ?? null;
-    const t = targetProtection({ rules: protection.rules ?? null, requiredContext: protection.requiredContext, mode: protection.mode, callerPath: closureWorkflow, codeowners: owners, codeownersErrors: protection.codeownersErrors ?? null });
+    const t = targetProtection({ rules: protection.rules ?? null, requiredContext: protection.requiredContext, mode: protection.mode, callerPath: closureWorkflow, codeowners: owners, codeownersErrors: protection.codeownersErrors ?? null, appId: protection.appId ?? null });
     reasons.push(...t.reasons);
   }
   // NUL-delimited: line output quotes non-ASCII paths, and anchored patterns would miss them
@@ -332,7 +332,9 @@ if (process.argv[1] && resolve(fileURLToPath(import.meta.url)) === resolve(proce
       requiredContext: v("--required-context") ?? "",
       mode: v("--protection-mode") ?? "",
       codeownersErrors: json("--codeowners-errors"),
-      ...(a.includes("--expected-base-tip") ? { expectedBaseTip: /^[0-9a-f]{40}$/.test(v("--expected-base-tip") ?? "") ? v("--expected-base-tip") : null } : {}),
+      // mandatory: the live tip read by the workflow (absent or malformed -> null -> BLOCKED)
+      expectedBaseTip: /^[0-9a-f]{40}$/.test(v("--expected-base-tip") ?? "") ? v("--expected-base-tip") : null,
+      appId: /^[1-9][0-9]{0,12}$/.test(v("--required-integration-id") ?? "") ? Number(v("--required-integration-id")) : null,
     }
     : { missing: true };
   const verdict = analyze({ repo: resolve(v("--repo") ?? "."), base: v("--base"), head: v("--head"), closureDir: v("--closure") ? resolve(v("--closure")) : null, run, closureLog, closureWorkflow, protection });

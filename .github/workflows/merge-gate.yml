@@ -140,7 +140,7 @@ jobs:
           set -euo pipefail
           log_arg=(); [ -f closure.log ] && log_arg=(--closure-log closure.log)
           context=$(jq -r .mergeGate.checkName governance/gates/gates.json)
-          node runtime/acceptance/verdict.mjs --repo . --base "$BASE_SHA" --head "$HEAD_SHA" --closure closure --run "$RUN_JSON" "${log_arg[@]}" --target-rules target-rules.json --required-context "$context" --protection-mode platform --expected-base-tip "$(head -c 40 base-tip.txt)" --out verdict.json || rc=$?; echo "analyzer exit ${rc:-0}: a non-PASS verdict is carried in verdict.json and decided by merge-gate"
+          node runtime/acceptance/verdict.mjs --repo . --base "$BASE_SHA" --head "$HEAD_SHA" --closure closure --run "$RUN_JSON" "${log_arg[@]}" --target-rules target-rules.json --required-context "$context" --protection-mode platform --required-integration-id "$(jq -r .mergeGate.appId governance/gates/gates.json)" --expected-base-tip "$(head -c 40 base-tip.txt)" --out verdict.json || rc=$?; echo "analyzer exit ${rc:-0}: a non-PASS verdict is carried in verdict.json and decided by merge-gate"
           jq -e '.schemaVersion == 1 and .headSha == env.HEAD_SHA' verdict.json >/dev/null || { echo '{"schemaVersion":1,"headSha":null,"status":"BLOCKED","reasons":["analyzer produced no verdict"],"findings":[]}' > verdict.json; }
           jq -r '"acceptance verdict: \(.status)", (.reasons[]? | "- \(.)")' verdict.json
 

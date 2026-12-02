@@ -8,7 +8,8 @@
   },
   "mergeGate": {
     "checkName": "ai-native/merge-gate",
-    "callerWorkflow": ".github/workflows/merge-gate.yml"
+    "callerWorkflow": ".github/workflows/merge-gate.yml",
+    "appId": 5170488
   },
   "acceptanceGovernance": {
     "description": "v4.1.0 (spec 002 RF-25/RF-31/RF-35): the trusted acceptance verdict is part of the merge-gate decision. Produced by the merge-gate.yml job acceptance-analyze (BASE code, no secrets, candidate read as Git objects, CI closure artifact of the registered workflow); published by the existing trust App holder; NEEDS_HUMAN resolves only through the ai-native-human-review Environment approval by a governance.humanMergers login.",

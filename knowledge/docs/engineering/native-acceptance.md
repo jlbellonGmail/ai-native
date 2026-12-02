@@ -78,7 +78,8 @@ A consumer without a validation contract gets `BLOCKED` with an actionable diagn
   two records carrying the token; a verdict from another attempt (partial re-run). A token of an earlier attempt of
   the same run is ignored, so after a full re-run the new token can be approved
   (`runtime/acceptance/approval-binding.mjs`). The evidence names the approver of that record. A rejected, failed
-  or timed-out review is published as BLOCKED, never left pending. This binds what was approved, not who could
+  or timed-out review is published as BLOCKED. A cancelled run, or a failed publication, can leave the check pending:
+  never success, so the merge stays blocked until a new run. This binds what was approved, not who could
   approve: while the agent session holds the human's GitHub credentials (U0 pending), it could post a matching
   approval.
 - **Target branch preconditions (R-2, R-3).** The analyze job reads the target branch rules from the API (never
@@ -86,8 +87,8 @@ A consumer without a validation contract gets `BLOCKED` with an actionable diagn
   It is BLOCKED unless:
   * the head contains the tip;
   * the gate's exact check name is required, from its expected source, by a rule with "Require branches to be up
-    to date before merging" (`strict`). For the factory that is `ai-native/merge-gate` from a pinned App, never
-    "any source" or GitHub Actions. For a consumer it is this run's own `<caller job> / acceptance-governance` from
+    to date before merging" (`strict`). For the factory that is `ai-native/merge-gate` from the trust App id pinned
+    in the BASE `gates.json` (`mergeGate.appId`), never "any source", another App or GitHub Actions. For a consumer it is this run's own `<caller job> / acceptance-governance` from
     GitHub Actions; another caller job's check does not count.
 
   An unreadable answer, missing analyzer inputs or an unknown mode is BLOCKED. A consumer `base-ref` that differs
@@ -98,7 +99,7 @@ A consumer without a validation contract gets `BLOCKED` with an actionable diagn
     `dismiss_stale_reviews_on_push`, so an owner's approval of one caller edit does not survive a rewrite;
   * a CODEOWNERS file at the target tip that gives owners to the caller workflow and to every CODEOWNERS location
     (`.github/`, root, `docs/`), so an unowned higher-priority file cannot be added unreviewed;
-  * no error in GitHub's own CODEOWNERS validation (an owner without write access is one);
+  * no error in GitHub's own CODEOWNERS validation of the evaluated tip (an owner without write access is one);
   * an approver who is a required User reviewer of the Environment as the repository settings report it, not only
     a login of the caller's `acceptance-reviewers` input.
 
@@ -118,9 +119,11 @@ A consumer without a validation contract gets `BLOCKED` with an actionable diagn
   * a file added under a case directory.
 
   A new feature's new case files are not a finding: they are reachable only through a changed surface file or a
-  changed runner, which are findings themselves. Discovery that cannot be completed is `CASE_SURFACE_UNRESOLVED`,
-  never "no change". Examples are bare test discovery, an executable outside the repository with no file argument,
-  a computed import, and the 2,000-file bound. The early `ci.yml` HITL derivation reports both findings too.
+  changed runner, which are findings themselves. Paths are resolved from both the runner cwd and the repository root
+  (the runner uses the root for an executable and for container argv). Discovery that cannot be completed is
+  `CASE_SURFACE_UNRESOLVED`, never "no change". Examples are bare test discovery, an executable outside the
+  repository with no file argument, a computed import (an expression or a template with a substitution), an
+  unreadable or oversized source, and the 2,000-file bound. The early `ci.yml` HITL derivation reports both findings too.
 - **Consumers.** The reusable `l3-consumer.yml`, from the platform commit pinned by the consumer's BASE lock, runs
   `acceptance-closure` (its own job, fresh head checkout), `acceptance-analyze` (no product test, candidate as Git
   objects), `acceptance-human` (consumer-owned Environment, input `acceptance-environment`) and

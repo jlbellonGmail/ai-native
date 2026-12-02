@@ -344,8 +344,6 @@ jobs:
           # R-2/R-3 (v4.1.0): the target branch rules, read here (never from the PR); unreadable -> null -> BLOCKED
           branch=$(jq -rn --arg b "$BASE" '$b|@uri')
           gh api "repos/$REPO/rules/branches/$branch" > target-rules.json 2>/dev/null || echo null > target-rules.json
-          # R-3: GitHub's own validation of the CODEOWNERS at the target (an owner without write access is an error)
-          gh api "repos/$REPO/codeowners/errors?ref=$branch" > codeowners-errors.json 2>/dev/null || echo null > codeowners-errors.json
 
       - name: Analyze (trusted platform code, candidate as data)
         id: verdict
@@ -356,13 +354,20 @@ jobs:
           CALLER: ${{ steps.run.outputs.path }}
           CONTEXT: ${{ steps.run.outputs.context }}
           REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ needs.l3.outputs.base }}
         run: |
           set -euo pipefail
           # R-2: the policy is the target branch TIP's, and the head must contain it (checked by the analyzer); R-3: the
           # consumer's target must require code-owner review with BASE CODEOWNERS owning the caller workflow
           base=$(git -C objects rev-parse refs/candidate/base)
+          # the live tip (must still be the evaluated base) and GitHub's CODEOWNERS validation OF THAT SHA (R-2, R-3):
+          # one snapshot; unreadable -> empty / null -> BLOCKED
+          branch=$(jq -rn --arg b "$BASE" '$b|@uri')
+          tip=$(gh api "repos/$REPO/git/ref/heads/$branch" --jq .object.sha 2>/dev/null) || tip=""
+          gh api "repos/$REPO/codeowners/errors?ref=$base" > codeowners-errors.json 2>/dev/null || echo null > codeowners-errors.json
           log_arg=(); [ -f closure.log ] && log_arg=(--closure-log closure.log)
-          node platform/runtime/acceptance/verdict.mjs --repo objects --base "$base" --head "$HEAD_SHA" --closure closure --run "$RUN_JSON" --closure-workflow "$CALLER" "${log_arg[@]}" --target-rules target-rules.json --required-context "$CONTEXT" --protection-mode consumer --codeowners-errors codeowners-errors.json --out verdict.json || rc=$?; echo "analyzer exit ${rc:-0}: a non-PASS verdict is carried in verdict.json and fails acceptance-governance"
+          node platform/runtime/acceptance/verdict.mjs --repo objects --base "$base" --head "$HEAD_SHA" --closure closure --run "$RUN_JSON" --closure-workflow "$CALLER" "${log_arg[@]}" --target-rules target-rules.json --required-context "$CONTEXT" --protection-mode consumer --codeowners-errors codeowners-errors.json --expected-base-tip "$tip" --out verdict.json || rc=$?; echo "analyzer exit ${rc:-0}: a non-PASS verdict is carried in verdict.json and fails acceptance-governance"
           jq -e '.schemaVersion == 1 and .headSha == env.HEAD_SHA' verdict.json >/dev/null || echo '{"schemaVersion":1,"headSha":null,"status":"BLOCKED","reasons":["analyzer produced no verdict"],"findings":[]}' > verdict.json
           echo "status=$(jq -r .status verdict.json)" >> "$GITHUB_OUTPUT"
           sha=$(sha256sum verdict.json | cut -d' ' -f1)

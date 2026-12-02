@@ -62,7 +62,9 @@ export function bindApproval({ approvals, environment, expected, verdictRun, aut
       const text = m[0].trim();
       if (text === t.token) { mine = true; continue; }
       const f = TOKEN_RE.exec(text);
-      const earlier = f && f[1] === String(expected.repo) && f[2] === String(expected.runId) && /^[1-9][0-9]{0,5}$/.test(f[3]) && Number(f[3]) < Number(expected.attempt);
+      // history: a WELL-FORMED token of this repository and run, for an earlier attempt (every field validated)
+      const earlier = f && f[1] === String(expected.repo) && f[2] === String(expected.runId) && /^[1-9][0-9]{0,5}$/.test(f[3]) && Number(f[3]) < Number(expected.attempt)
+        && /^[0-9a-f]{40}$/.test(f[4]) && /^[0-9a-f]{64}$/.test(f[5]);
       if (!earlier) return { ok: false, reason: `an approval record of ${environment} in this run is bound to a different repository, run, attempt, head or verdict, or is malformed: ${text.slice(0, 220)}`, token: t.token };
     }
     if (mine) carrying.push(a);

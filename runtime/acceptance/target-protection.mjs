@@ -43,7 +43,10 @@ export function codeownersPattern(raw) {
     else if (c === "?") body += "[^/]";
     else body += c.replace(/[.+^${}()|[\]]/g, "\\$&");
   }
-  return new RegExp(`^${anchored ? "" : "(?:.*/)?"}${body}${dirOnly ? "/.*" : "(?:/.*)?"}$`);
+  // GitHub: a single-level wildcard in the last segment (`/docs/*`) matches the files directly there, not deeper
+  // ones; a literal last segment also matches everything below a directory of that name
+  const lastWild = /[*?]/.test(p.split("/").at(-1)) && !p.endsWith("**");
+  return new RegExp(`^${anchored ? "" : "(?:.*/)?"}${body}${dirOnly ? "/.*" : lastWild ? "" : "(?:/.*)?"}$`);
 }
 
 /** The owners of `path` under GitHub's rule (the LAST matching line wins; a line without owners unsets them). */
@@ -69,21 +72,24 @@ const ruleList = (rules) => (Array.isArray(rules) && rules.every(isObj) ? rules 
  * @param mode             "platform" (the gate runs from BASE, pull_request_target) | "consumer" (caller runs from head)
  * @param callerPath       consumer only: the caller workflow path of this run
  * @param codeowners       consumer only: { path, text } of the CODEOWNERS file GitHub uses at the target tip, or null
- * @param codeownersErrors consumer only: GET /repos/{o}/{r}/codeowners/errors?ref=<target> (object), or null
+ * @param codeownersErrors consumer only: GET /repos/{o}/{r}/codeowners/errors?ref=<target SHA> (object), or null
+ * @param appId            platform only: the trust App id from the BASE gate config (gates.json mergeGate.appId)
  * @returns {{ ok: boolean, reasons: string[] }}
  */
-export function targetProtection({ rules, requiredContext, mode, callerPath = null, codeowners = null, codeownersErrors = null }) {
+export function targetProtection({ rules, requiredContext, mode, callerPath = null, codeowners = null, codeownersErrors = null, appId = null }) {
   const reasons = [];
   if (mode !== "platform" && mode !== "consumer") return { ok: false, reasons: [`unknown protection mode '${String(mode).slice(0, 40)}': the target preconditions cannot be verified`] };
   const list = ruleList(rules);
   if (!list) return { ok: false, reasons: ["the target branch rules could not be read (or are not a rule list): the strict-check precondition cannot be verified (R-2)"] };
   if (typeof requiredContext !== "string" || !requiredContext || requiredContext.length > 200) return { ok: false, reasons: ["the gate's exact check name is unknown: the strict-check precondition cannot be verified (R-2)"] };
-  // the exact check name, from the expected source: the platform check from a pinned App (never "any source" and
-  // never GitHub Actions, which every workflow of the repository can post as); a consumer's job from GitHub Actions
-  const sourceOk = (id) => (mode === "platform" ? Number.isInteger(id) && id > 0 && id !== GITHUB_ACTIONS_APP_ID : id === GITHUB_ACTIONS_APP_ID);
+  if (mode === "platform" && !(Number.isInteger(appId) && appId > 0 && appId !== GITHUB_ACTIONS_APP_ID)) return { ok: false, reasons: ["the trust App id is not configured at BASE (gates.json mergeGate.appId): the source of the required check cannot be verified (R-2)"] };
+  // the exact check name, from the expected source: the platform check from THE trust App of the BASE config (never
+  // "any source", another App, or GitHub Actions, which every workflow of the repository can post as); a consumer's
+  // job from GitHub Actions
+  const sourceOk = (id) => (mode === "platform" ? id === appId : id === GITHUB_ACTIONS_APP_ID);
   const holding = list.filter((r) => r.type === "required_status_checks" && isObj(r.parameters) && Array.isArray(r.parameters.required_status_checks)
     && r.parameters.required_status_checks.some((c) => isObj(c) && c.context === requiredContext && sourceOk(c.integration_id)));
-  if (!holding.length) reasons.push(`the target branch does not require the check '${requiredContext}' from ${mode === "platform" ? "a pinned App" : "GitHub Actions"} (ruleset required_status_checks with that exact name and source) (R-2)`);
+  if (!holding.length) reasons.push(`the target branch does not require the check '${requiredContext}' from ${mode === "platform" ? `the trust App ${appId}` : "GitHub Actions"} (ruleset required_status_checks with that exact name and source) (R-2)`);
   else if (!holding.some((r) => r.parameters.strict_required_status_checks_policy === true)) reasons.push(`the target branch requires '${requiredContext}' without "Require branches to be up to date before merging" (strict): a verdict computed on an older base could be merged after the base moves (R-2)`);
   if (mode === "consumer") {
     if (typeof callerPath !== "string" || !/^\.github\/workflows\/[^/]+\.ya?ml$/.test(callerPath)) reasons.push("the caller workflow path of this run is unknown: its protection cannot be verified (R-3)");
