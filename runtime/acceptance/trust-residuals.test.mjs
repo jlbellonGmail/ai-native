@@ -508,7 +508,7 @@ test("workflows: merge-gate and l3-consumer pass the target tip, the target rule
   }
   // a git failure must stop the step: strict mode on, never switched off (Codex review of 50e870c)
   assert.match(stepOf("Read the locks and pick the trust root (base lock first, then the head lock)"), /\n        run: \|\n          set -euo pipefail\n/);
-  assert.doesNotMatch(stepOf("Read the locks and pick the trust root (base lock first, then the head lock)"), /set \+[a-z]*e|\|\| true|set -o noerrexit/);
+  assert.doesNotMatch(stepOf("Read the locks and pick the trust root (base lock first, then the head lock)"), /set \+[a-z]*e|set \+o\s+errexit|\+o\s+errexit|noerrexit|\|\| true/);
   assert.match(stepOf("Read the locks and pick the trust root (base lock first, then the head lock)"), /lock_entry=\$\(git -C consumer ls-tree "\$BASE_SHA" -- ai-native\.lock\.json\)\n          if \[ -n "\$lock_entry" \]; then\n            git -C consumer show "\$BASE_SHA:ai-native\.lock\.json"/);
   assert.match(stepOf("L3 consumer gate"), /--base "\$BASE_SHA" --require-base/);
   assert.match(l3, /git -C consumer show "\$BASE_SHA:ai-native\.lock\.json"/);
@@ -571,14 +571,14 @@ test("R-3 (Codex reviews of c9c829a and e2d35d3): every new workflow name is own
     assert.match(t.reasons.join("\n"), /no line with owners covers every file under \.github\/workflows\//, partial);
   }
   // a LATER line without owners for some names unsets them
-  for (const gap of ["/.github/workflows/z*.yml", ".github/workflows/z*", "z*.yaml", "evil.yml", "EVIL.YML", "/.github/*/x.yml", "**/z*.yml", "workflows/", "/.github/", "z*.yml not-an-owner"]) {
+  for (const gap of ["/.github/workflows/z*.yml", ".github/workflows/z*", "z*.yaml", "evil.yml", "EVIL.YML", "/.github/*/x.yml", "**/z*.yml", "workflows/", "/.github/", "z*.yml not-an-owner", "/.github/workflows/new\\.yml", "new\\.yml", "!x.yml"]) {
     const t = consumer(`${locations}/.github/workflows/ @acme/devs\n${gap}\n`);
     assert.equal(t.ok, false, gap);
     assert.match(t.reasons.join("\n"), /line without owners after the covering rule may match a workflow file/, gap);
   }
   // an owner-less line BEFORE the covering rule is overridden by it; owner-less lines that cannot reach a workflow
   for (const safe of ["/.github/workflows/z*.yml\n/.github/workflows/ @acme/devs\n", "/.github/workflows/ @acme/devs\n/docs/draft.md\n", "/.github/workflows/ @acme/devs\n/src/**\n",
-    "/.github/workflows/ @acme/devs\nnotes.txt\n", "/.github/workflows/ @acme/devs\n/.github/ISSUE_TEMPLATE/\n", "/.github/workflows/ @acme/devs\n/.github/workflows/sub/x.yml\n", "/.github/workflows/ @acme/devs\n!x.yml\n"]) {
+    "/.github/workflows/ @acme/devs\nnotes.txt\n", "/.github/workflows/ @acme/devs\n/.github/ISSUE_TEMPLATE/\n", "/.github/workflows/ @acme/devs\n/.github/workflows/sub/x.yml\n"]) {
     assert.deepEqual(consumer(`${locations}${safe}`), { ok: true, reasons: [] }, safe);
   }
   // the closed list of covering forms really matches any direct child under codeownersPattern (names of any shape)
@@ -598,6 +598,8 @@ test("R-3 (Codex reviews of c9c829a and e2d35d3): every new workflow name is own
   assert.equal(mayMatchWorkflow("*"), true);
   assert.equal(mayMatchWorkflow("/.github/workflows"), true);
   assert.equal(mayMatchWorkflow("/docs/*"), false);
+  // patterns the matcher refuses may still match under GitHub's rules (escapes): fail closed (Codex review of e3badef)
+  assert.equal(mayMatchWorkflow("/.github/workflows/new\\.yml"), true);
 });
 
 test("R-3 in the analyzer (Codex review of c9c829a): a DIRECTORY at a higher-priority CODEOWNERS path is not the file in use", () => {
@@ -637,6 +639,9 @@ test("R-3 in the analyzer (Codex review of e2d35d3): a symlink or submodule at a
       const v = analyze({ repo: dir, base: tip, head: tip, closureWorkflow: CALLER, protection: { rules: strictRules(CTX), requiredContext: CTX, mode: "consumer", codeownersErrors: NO_ERRORS, expectedBaseTip: tip } });
       assert.equal(v.status, "BLOCKED", kind);
       assert.match(v.reasons.join("\n"), /CODEOWNERS location \.github\/CODEOWNERS at the target tip is a symlink or submodule/, kind);
+      // CODEOWNERS is a consumer precondition only: the platform mode is not blocked by it (Codex review of e3badef)
+      const platform = analyze({ repo: dir, base: tip, head: tip, closureWorkflow: CALLER, protection: { rules: strictRules("ai-native/merge-gate"), requiredContext: "ai-native/merge-gate", mode: "platform", appId: APP, expectedBaseTip: tip } });
+      assert.deepEqual(platform.reasons.filter((r) => /R-[23]/.test(r)), [], kind);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   }
 });

@@ -227,7 +227,8 @@ export function analyze({ repo, base, head, closureDir = null, run = null, closu
       entries = new Map(execFileSync("git", ["ls-tree", "-z", base, "--", ...CODEOWNERS_PATHS], { cwd: repo, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] })
         .split("\0").filter(Boolean).map((e) => /^(\d+) (\w+) [0-9a-f]+\t(.*)$/s.exec(e)).filter(Boolean).map((m) => [m[3], { mode: m[1], type: m[2] }]));
     } catch { entries = null; }
-    if (entries === null) reasons.push("the CODEOWNERS locations at the target tip could not be listed (R-3)");
+    const consumerMode = protection.mode === "consumer"; // CODEOWNERS is an R-3 (consumer) precondition only
+    if (entries === null && consumerMode) reasons.push("the CODEOWNERS locations at the target tip could not be listed (R-3)");
     let usedPath;
     let unsupported = false;
     for (const p of entries ? CODEOWNERS_PATHS : []) {
@@ -237,7 +238,7 @@ export function analyze({ repo, base, head, closureDir = null, run = null, closu
       unsupported = !(e.type === "blob" && (e.mode === "100644" || e.mode === "100755"));
       break;
     }
-    if (unsupported) reasons.push(`the CODEOWNERS location ${usedPath} at the target tip is a symlink or submodule: the file GitHub uses cannot be verified (R-3)`);
+    if (unsupported && consumerMode) reasons.push(`the CODEOWNERS location ${usedPath} at the target tip is a symlink or submodule: the file GitHub uses cannot be verified (R-3)`);
     const owners = usedPath ? { path: usedPath, text: unsupported ? null : gitBlob(repo, base, usedPath).text ?? null } : null;
     const t = targetProtection({ rules: protection.rules ?? null, requiredContext: protection.requiredContext, mode: protection.mode, callerPath: closureWorkflow, codeowners: owners, codeownersErrors: protection.codeownersErrors ?? null, appId: protection.appId ?? null, workflowFiles: filesUnder(repo, base, ".github/workflows") });
     reasons.push(...t.reasons);

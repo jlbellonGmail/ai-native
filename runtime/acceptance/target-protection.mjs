@@ -114,7 +114,9 @@ export function coversAllWorkflows(raw) {
  * reach such a file counts as a match.
  */
 export function mayMatchWorkflow(raw) {
-  if (!codeownersPattern(raw)) return false; // never matches anything (refused pattern)
+  // a pattern this matcher refuses (an escape `\`, a leading `!`) may still match under GitHub's rules: fail closed
+  // (Codex review of e3badef: `/.github/workflows/new\.yml` without owners escaped detection)
+  if (!codeownersPattern(raw)) return true;
   const { anchored, segs } = segmentsOf(raw);
   const wild = (s) => /[*?]/.test(s);
   const yaml = (s) => /\.ya?ml$/i.test(s);
