@@ -135,7 +135,8 @@ export function mayMatchWorkflow(raw) {
  * parser cannot be proven for arbitrary text (Codex reviews of e3badef and 5e7f0d2: an escape, a U+2028 inside an
  * inline comment, repeated slashes), so the consumer precondition is a CLOSED grammar instead: printable ASCII, tab
  * and space only; a pattern with no escape `\`, no character range `[ ]` and no leading `!` (GitHub documents all
- * three as unsupported in CODEOWNERS) and no repeated `/`. Anything else is BLOCKED, never interpreted.
+ * three as unsupported in CODEOWNERS), no repeated `/`, and `**` only as a whole segment. Anything else is BLOCKED and
+ * the file is not interpreted at all.
  */
 export function nonCanonicalLine(text) {
   const lines = String(text ?? "").split("\n");
@@ -148,6 +149,9 @@ export function nonCanonicalLine(text) {
     if (/[\\[\]]/.test(pattern)) return { line: i + 1, reason: "an escape or a character range in the pattern" };
     if (pattern.startsWith("!")) return { line: i + 1, reason: "a negated pattern" };
     if (pattern.includes("//")) return { line: i + 1, reason: "a repeated '/' in the pattern" };
+    // `**` is modelled only as a whole segment; inside a segment GitHub keeps it within that segment, while the local
+    // matcher would let it cross `/` (Codex review of 0bfcf3e: `/**CODEOWNERS` looked like it owned .github/CODEOWNERS)
+    if (pattern.split("/").some((seg) => seg.includes("**") && seg !== "**")) return { line: i + 1, reason: "a '**' inside a path segment" };
   }
   return null;
 }
@@ -197,9 +201,11 @@ export function targetProtection({ rules, requiredContext, mode, callerPath = nu
     else if (!good.some((r) => r.parameters.dismiss_stale_reviews_on_push === true)) reasons.push("the code-owner review is not dismissed on a new push (dismiss_stale_reviews_on_push=false): an owner's approval of one caller edit would still count after the caller is rewritten (R-3)");
     if (codeowners && CODEOWNERS_PATHS.includes(codeowners.path) && typeof codeowners.text !== "string") reasons.push(`the CODEOWNERS file GitHub uses at the target tip (${codeowners.path}) could not be read: its coverage cannot be verified (R-3)`);
     else if (!codeowners || typeof codeowners.text !== "string" || !CODEOWNERS_PATHS.includes(codeowners.path)) reasons.push(`no CODEOWNERS file at the target branch tip (${CODEOWNERS_PATHS.join(", ")}) (R-3)`);
-    else {
+    else if (nonCanonicalLine(codeowners.text)) {
+      // never interpreted: a line outside the subset could mean something else to GitHub (Codex review of 0bfcf3e)
       const odd = nonCanonicalLine(codeowners.text);
-      if (odd) reasons.push(`CODEOWNERS (${codeowners.path}) at the target tip has ${odd.reason} on line ${odd.line}: outside the canonical subset this gate verifies (printable ASCII; no escape, range, negation or repeated '/'), so its ownership cannot be verified (R-3)`);
+      reasons.push(`CODEOWNERS (${codeowners.path}) at the target tip has ${odd.reason} on line ${odd.line}: outside the canonical subset this gate verifies (printable ASCII; no escape, range, negation or repeated '/'; '**' only as a whole segment), so its ownership cannot be verified (R-3)`);
+    } else {
       if (callerPath && !codeownersFor(codeowners.text, callerPath).length) reasons.push(`CODEOWNERS (${codeowners.path}) at the target tip assigns no owner to ${callerPath} (R-3)`);
       // every location, not only the file in use: an unowned higher-priority location could be added unreviewed
       for (const p of CODEOWNERS_PATHS) if (!codeownersFor(codeowners.text, p).length) reasons.push(`CODEOWNERS (${codeowners.path}) at the target tip assigns no owner to ${p} (R-3)`);

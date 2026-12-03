@@ -107,7 +107,8 @@ A consumer without a validation contract gets `BLOCKED` with an actionable diagn
     may match a `.yml`/`.yaml` file there (checked conservatively: any wildcard that can reach one counts, and so
     does any pattern the local matcher does not interpret). The file must also stay in a canonical subset the
     gate can verify: printable ASCII, tab and space only; no escape `\`, character range `[ ]` or leading `!`
-    (GitHub documents all three as unsupported) and no repeated `/`. Any other line is BLOCKED, never interpreted,
+    (GitHub documents all three as unsupported), no repeated `/`, and `**` only as a whole segment. A file with any
+    other line is BLOCKED and not interpreted at all,
     because parity with GitHub's parser cannot be proven for arbitrary text. Under
     the last-match rule the owner of any such file is then that line or a later one with owners. And to every
     CODEOWNERS location (`.github/`, root, `docs/`), so an unowned higher-priority file cannot be added unreviewed.

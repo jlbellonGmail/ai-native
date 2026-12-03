@@ -508,7 +508,7 @@ test("workflows: merge-gate and l3-consumer pass the target tip, the target rule
   }
   // a git failure must stop the step: strict mode on, never switched off (Codex review of 50e870c)
   assert.match(stepOf("Read the locks and pick the trust root (base lock first, then the head lock)"), /\n        run: \|\n          set -euo pipefail\n/);
-  assert.doesNotMatch(stepOf("Read the locks and pick the trust root (base lock first, then the head lock)"), /set \+[a-z]*e|\+o\s+["']?errexit|noerrexit|\|\| true/);
+  assert.doesNotMatch(stepOf("Read the locks and pick the trust root (base lock first, then the head lock)"), /errexit|\bset\s+\S*\+|\|\| true/);
   assert.match(stepOf("Read the locks and pick the trust root (base lock first, then the head lock)"), /lock_entry=\$\(git -C consumer ls-tree "\$BASE_SHA" -- ai-native\.lock\.json\)\n          if \[ -n "\$lock_entry" \]; then\n            git -C consumer show "\$BASE_SHA:ai-native\.lock\.json"/);
   assert.match(stepOf("L3 consumer gate"), /--base "\$BASE_SHA" --require-base/);
   assert.match(l3, /git -C consumer show "\$BASE_SHA:ai-native\.lock\.json"/);
@@ -571,7 +571,7 @@ test("R-3 (Codex reviews of c9c829a and e2d35d3): every new workflow name is own
     assert.match(t.reasons.join("\n"), /no line with owners covers every file under \.github\/workflows\//, partial);
   }
   // a LATER line without owners for some names unsets them
-  for (const gap of ["/.github/workflows/z*.yml", ".github/workflows/z*", "z*.yaml", "evil.yml", "EVIL.YML", "/.github/*/x.yml", "**/z*.yml", "workflows/", "/.github/", "z*.yml not-an-owner", "/.github/workflows/new\\.yml", "new\\.yml", "!x.yml"]) {
+  for (const gap of ["/.github/workflows/z*.yml", ".github/workflows/z*", "z*.yaml", "evil.yml", "EVIL.YML", "/.github/*/x.yml", "**/z*.yml", "workflows/", "/.github/", "z*.yml not-an-owner"]) {
     const t = consumer(`${locations}/.github/workflows/ @acme/devs\n${gap}\n`);
     assert.equal(t.ok, false, gap);
     assert.match(t.reasons.join("\n"), /line without owners after the covering rule may match a workflow file/, gap);
@@ -661,10 +661,22 @@ test("R-3 (Codex review of 5e7f0d2): CODEOWNERS outside the canonical subset is 
     ["//.github/workflows/ @acme/devs", /repeated '\/'/],
     ["/.github//workflows/ @acme/devs", /repeated '\/'/],
     ["z*.yml\v@acme/devs", /outside printable ASCII/],
+    // `**` inside a segment stays in that segment for GitHub but crossed `/` locally (Codex review of 0bfcf3e)
+    ["/**CODEOWNERS @acme/devs", /'\*\*' inside a path segment/],
+    ["docs/**.md @acme/devs", /'\*\*' inside a path segment/],
+    ["/.github/***/x.yml", /'\*\*' inside a path segment/],
+    // escapes and negations: blocked by the subset alone, the file is not interpreted
+    ["/.github/workflows/new\\.yml", /escape or a character range/],
+    ["!x.yml", /negated pattern/],
   ]) {
     const t = consumer(`${good}${line}\n`);
     assert.equal(t.ok, false, JSON.stringify(line));
     assert.match(t.reasons.join("\n"), re, JSON.stringify(line));
     assert.match(t.reasons.join("\n"), /on line 6: outside the canonical subset/, JSON.stringify(line));
   }
+  // the attack of the review: a root CODEOWNERS owning the workflows and, apparently, .github/CODEOWNERS
+  const attack = targetProtection({ rules: strictRules(CTX), requiredContext: CTX, mode: "consumer", callerPath: CALLER, codeowners: { path: "CODEOWNERS", text: "/**CODEOWNERS @acme/devs\n/.github/workflows/ @acme/devs\n/docs/ @acme/devs\n" }, codeownersErrors: NO_ERRORS, workflowFiles: WORKFLOWS });
+  assert.equal(attack.ok, false);
+  // a non-canonical file is not interpreted: the only CODEOWNERS reason is the canonical one
+  assert.deepEqual(attack.reasons.filter((r) => /CODEOWNERS \(/.test(r)).map((r) => /outside the canonical subset/.test(r)), [true]);
 });
