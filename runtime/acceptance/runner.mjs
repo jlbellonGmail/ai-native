@@ -79,7 +79,7 @@ function killTree(child) {
  * @param {string} [o.minTier]  case minimum isolation tier
  * @param {object} [o.hostEnv]  env source (default process.env); only allowlisted names are copied
  */
-export async function runRunner({ root, runner, outDir, request = {}, minTier = "restricted", hostEnv = process.env, probe = probeTier, spawnImpl = spawn }) {
+export async function runRunner({ root, runner, outDir, request = {}, minTier = "restricted", hostEnv = process.env, probe = probeTier, spawnImpl = spawn, pin = null }) {
   // RF-10: nothing the contract does not declare may be requested; no fallback command exists
   for (const k of Object.keys(request)) {
     if (JSON.stringify(request[k]) !== JSON.stringify(runner[k])) return blocked(`request for undeclared ${k} refused`);
@@ -119,6 +119,13 @@ export async function runRunner({ root, runner, outDir, request = {}, minTier = 
   const env = {};
   for (const name of runner.env) if (hostEnv[name] !== undefined) env[name] = hostEnv[name];
   env.ACCEPTANCE_OUT_DIR = realOut;
+  // R-1: a BASE-pinned run preloads the platform case loader into every node process it starts (NODE_OPTIONS is
+  // inherited by children); the producer's values replace anything the allowlist copied
+  if (pin) {
+    if (runner.executable !== "node" || runner.isolation === "container") return blocked("BASE pinning supports node runners at the restricted or node-permission tier only");
+    env.NODE_OPTIONS = `--import=${pin.loaderUrl}`;
+    env.AI_NATIVE_PIN_CONFIG = pin.config;
+  }
 
   let command = exe;
   // `{resultFile}`: the one platform token, the runner-owned structured result file (never inside the repository)
@@ -134,6 +141,7 @@ export async function runRunner({ root, runner, outDir, request = {}, minTier = 
     // the script itself must be readable: first non-flag argv token
     const script = runner.argv.find((a) => !a.startsWith("-"));
     if (script) reads.push(resolve(cwd, script));
+    if (pin) reads.push(pin.loaderPath, pin.config);
     const flags = ["--permission", ...reads.map((p) => `--allow-fs-read=${p}`), `--allow-fs-write=${realOut}`, `--allow-fs-read=${realOut}`];
     args = [...flags, ...args];
     isolated = true;

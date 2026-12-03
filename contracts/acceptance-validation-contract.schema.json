@@ -34,7 +34,18 @@
         "additionalProperties": false
       }
     },
-    "nonSutPaths": { "type": "array", "items": { "type": "string" } }
+    "nonSutPaths": { "type": "array", "items": { "type": "string" } },
+    "casePinning": {
+      "description": "R-1 (v4.1.0): the cases of features established at BASE run from BASE bytes. root = the case directory, manifest = <root>/manifest.json (every file under root with its sha256, and the SUT modules pinned files may load), loader = the platform loader identity the producer preloads.",
+      "type": "object",
+      "required": ["root", "manifest", "loader"],
+      "properties": {
+        "root": { "type": "string" },
+        "manifest": { "type": "string" },
+        "loader": { "type": "string" }
+      },
+      "additionalProperties": false
+    }
   },
   "additionalProperties": false
 }

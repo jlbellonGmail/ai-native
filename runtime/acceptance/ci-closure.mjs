@@ -12,6 +12,8 @@ import { DEFAULT_MANIFEST_PATH, runFeatureAcceptance } from "./feature.mjs";
 import { buildGraph } from "./graph.mjs";
 import { analyzeImpact, gitRefResolver } from "./impact.mjs";
 import { featuresCoveringChanges } from "./evidence.mjs";
+import { materializePinned, pinnedClosureAt, runPinnedFeature } from "./case-pinning.mjs";
+import { runRunner } from "./runner.mjs";
 
 export function changedFeatureSlugs(project, base) {
   const changed = execFileSync("git", ["diff", "--name-only", "--no-renames", "-z", `${base}...HEAD`], { cwd: project, encoding: "utf8" }).split("\0").filter(Boolean);
@@ -81,7 +83,7 @@ export function impactSelection(project, base) {
 
 export const ANCHOR = "ACCEPTANCE_RAW_DIGEST";
 /** One job-log line per runner output, written synchronously when the run ends: digest, status, exit code and tier. */
-export const anchorLine = ({ slug, runnerId, outputDigest, status = null, exitCode = null, tier = null }) => `${ANCHOR} ${JSON.stringify({ slug, runnerId, digest: outputDigest, status, exitCode, tier })}`;
+export const anchorLine = ({ slug, runnerId, outputDigest, status = null, exitCode = null, tier = null, pinned = undefined }) => `${ANCHOR} ${JSON.stringify({ slug, runnerId, digest: outputDigest, status, exitCode, tier, ...(pinned ? { pinned } : {}) })}`;
 
 export async function closureRun({ project, base, outDir, log = (line) => process.stdout.write(`${line}
 `) }) {
@@ -92,12 +94,28 @@ export async function closureRun({ project, base, outDir, log = (line) => proces
   const impact = impactSelection(project, base);
   // changed features plus affected consumers, each run once
   const selected = [...new Set([...changedFeatureSlugs(project, base), ...impact.slugs])].sort();
-  for (const slug of selected) {
+  // R-1: a feature whose plan exists at BASE runs the BASE cases from BASE bytes when the BASE contract pins them;
+  // the others run the candidate's own cases (the trusted analyzer makes that a human finding, never a PASS)
+  const baseSha = execFileSync("git", ["rev-parse", "--verify", `${base}^{commit}`], { cwd: project, encoding: "utf8" }).trim();
+  const pinnedBase = pinnedClosureAt(project, baseSha);
+  const atBase = (slug) => { try { execFileSync("git", ["cat-file", "-e", `${baseSha}:specs/${slug}/acceptance/plan.json`], { cwd: project, stdio: "ignore" }); return true; } catch { return false; } };
+  const pinnedSlugs = pinnedBase.status === "PINNED" ? selected.filter(atBase) : [];
+  for (const slug of selected.filter((x) => !pinnedSlugs.includes(x))) {
     const st = await runFeatureAcceptance(project, slug, { base, rawDir: join(outDir, slug), onRaw: (x) => anchor({ slug, ...x }) });
-    features.push({ slug, classification: st.classification, localStatus: st.status });
+    features.push({ slug, classification: st.classification, localStatus: st.status, pinned: false });
+  }
+  if (pinnedSlugs.length) {
+    // the candidate's tree is disposable here: its case root and the pinned runners' configuration become BASE bytes
+    const configFiles = (Array.isArray(pinnedBase.contract.runners) ? pinnedBase.contract.runners : []).flatMap((r) => (Array.isArray(r?.configFiles) ? r.configFiles : []));
+    const mat = materializePinned(project, pinnedBase, baseSha, configFiles);
+    for (const slug of pinnedSlugs) {
+      if (!mat.ok) { features.push({ slug, classification: "REQUIRED", localStatus: "BLOCKED", pinned: true, reasons: mat.reasons }); continue; }
+      const r = await runPinnedFeature({ project, slug, sha: baseSha, closure: pinnedBase, configDiffers: mat.configDiffers, rawDir: join(outDir, slug), onRaw: (x) => anchor({ slug, ...x }), run: runRunner });
+      features.push({ slug, classification: "REQUIRED", localStatus: r.runners.every((m) => m.status === "RAN" && m.exitCode === 0) ? "RAN" : "NOT_CLEAN", pinned: true });
+    }
   }
   mkdirSync(outDir, { recursive: true });
-  writeFileSync(join(outDir, "closure.json"), `${JSON.stringify({ schemaVersion: 1, headSha: head, base, features, impact }, null, 2)}\n`);
+  writeFileSync(join(outDir, "closure.json"), `${JSON.stringify({ schemaVersion: 1, headSha: head, base, baseSha, pinning: pinnedBase.status, features, impact }, null, 2)}\n`);
   return { headSha: head, features, impact, selected, anchors };
 }
 

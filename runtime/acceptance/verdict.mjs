@@ -17,7 +17,7 @@ import { parseStructured, evaluateObserved, caseStatus } from "./results-parser.
 import { consolidate } from "./result.mjs";
 import { buildGraph } from "./graph.mjs";
 import { analyzeImpact, gitRefResolver } from "./impact.mjs";
-import { caseSurfaceReport, caseFindings } from "./case-surface.mjs";
+import { caseDefinitionFindings, loaderDigest, pinnedClosureAt, pinnedMetaProblem } from "./case-pinning.mjs";
 import { CODEOWNERS_PATHS, targetProtection } from "./target-protection.mjs";
 
 const MAX_BYTES = 1024 * 1024;
@@ -51,21 +51,10 @@ function gitBytes(repo, sha, path) {
 const objectId = (repo, sha, path) => {
   try { return execFileSync("git", ["rev-parse", "--verify", "--quiet", `${sha}:${path}`], { cwd: repo, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim(); } catch { return null; }
 };
-const objectKind = (repo, sha, path) => {
-  try {
-    const t = execFileSync("git", ["cat-file", "-t", `${sha}:${path}`], { cwd: repo, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
-    return t === "blob" ? "file" : t === "tree" ? "dir" : null;
-  } catch { return null; }
-};
 // null (not []) when the listing fails: the surface reports it as unresolved
 const filesUnder = (repo, sha, dir) => {
   try { return execFileSync("git", ["ls-tree", "-r", "-z", "--name-only", sha, "--", dir], { cwd: repo, encoding: "utf8", maxBuffer: 16 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] }).split("\0").filter(Boolean); } catch { return null; }
 };
-/** R-1: the case implementation surface report of the validation contract at one revision, read as Git objects. */
-export function caseSurfaceAt(repo, sha, contract) {
-  return caseSurfaceReport({ contract, kind: (p) => objectKind(repo, sha, p), read: (p) => gitBlob(repo, sha, p).text ?? null, list: (d) => filesUnder(repo, sha, d) });
-}
-
 // the code that PRODUCES the closure artifact: the CI workflow plus the transitive relative imports of the closure
 // entry point, read from Git objects of one revision (never executed)
 export const CLOSURE_ENTRY = "runtime/acceptance/ci-closure.mjs";
@@ -121,7 +110,7 @@ const readBounded = (file, max) => {
  */
 export function parseAnchors(logText) {
   const map = new Map();
-  for (const m of String(logText ?? "").matchAll(/ACCEPTANCE_RAW_DIGEST (\{[^\r\n]{0,400}\})/g)) {
+  for (const m of String(logText ?? "").matchAll(/ACCEPTANCE_RAW_DIGEST (\{[^\r\n]{0,900}\})/g)) {
     let a;
     try { a = JSON.parse(m[1]); } catch { continue; }
     if (typeof a?.slug !== "string" || typeof a?.runnerId !== "string") continue;
@@ -131,7 +120,7 @@ export function parseAnchors(logText) {
   return map;
 }
 
-export function deriveClosure({ repo, head, slugs, closureDir, run, closureLog = null, closureWorkflow = CLOSURE_WORKFLOW }) {
+export function deriveClosure({ repo, base = null, head, slugs, closureDir, run, closureLog = null, closureWorkflow = CLOSURE_WORKFLOW }) {
   const reasons = [];
   if (closureLog === null) return { status: "BLOCKED", reasons: ["no producing-job log to anchor the raw outputs"], features: [] };
   const anchors = parseAnchors(closureLog);
@@ -141,21 +130,35 @@ export function deriveClosure({ repo, head, slugs, closureDir, run, closureLog =
   const read = (p) => gitBlob(repo, head, p);
   const contract = asJson(read(CONTRACT));
   const cutoff = asJson(read(CUTOFF));
+  // R-1: the cases of a feature whose plan exists at BASE are the BASE cases, run from BASE bytes (case-pinning.mjs)
+  const pinnedBase = base ? pinnedClosureAt(repo, base) : { status: "ABSENT", reasons: [] };
+  const baseCutoff = base ? asJson(gitBlob(repo, base, CUTOFF)) : null;
+  const ownLoader = loaderDigest();
   const features = [];
   for (const slug of slugs) {
     if (!SLUG.test(slug)) { reasons.push("invalid feature slug"); continue; }
     const spec = read(`specs/${slug}/spec.md`);
     const cls = classifyFeature({ slug, specText: spec.text ?? "", legacySlugs: Array.isArray(cutoff?.slugs) ? cutoff.slugs : [] });
     if (cls.kind !== "REQUIRED") { features.push({ slug, classification: cls.kind, status: cls.kind === "LEGACY" ? "NOT_APPLICABLE" : "BLOCKED", reasons: cls.reasons }); continue; }
-    const plan = asJson(read(`specs/${slug}/acceptance/plan.json`));
-    const vc = contract && !contract.__invalid ? validateContract(contract) : { ok: false, errors: ["no valid validation contract at the head SHA"], runners: new Map() };
-    if (!plan || plan.__invalid || !vc.ok) { features.push({ slug, classification: "REQUIRED", status: "BLOCKED", reasons: [...vc.errors.slice(0, 5), ...(!plan || plan.__invalid ? ["no valid acceptance plan at the head SHA"] : [])] }); continue; }
+    const established = base !== null && gitBlob(repo, base, `specs/${slug}/acceptance/plan.json`).text !== undefined;
+    if (established && pinnedBase.status === "INVALID") { features.push({ slug, classification: "REQUIRED", status: "BLOCKED", pinned: true, reasons: pinnedBase.reasons.slice(0, 5).map((r) => `BASE case pinning: ${r}`) }); continue; }
+    const pinned = established && pinnedBase.status === "PINNED";
+    const src = pinned ? base : head;
+    const plan = asJson(gitBlob(repo, src, `specs/${slug}/acceptance/plan.json`));
+    const ruleContract = pinned ? pinnedBase.contract : contract;
+    const vc = ruleContract && !ruleContract.__invalid ? validateContract(ruleContract) : { ok: false, errors: [`no valid validation contract at the ${pinned ? "BASE" : "head"} SHA`], runners: new Map() };
+    const where = pinned ? "BASE" : "head";
+    if (!plan || plan.__invalid || !vc.ok) { features.push({ slug, classification: "REQUIRED", status: "BLOCKED", pinned, reasons: [...vc.errors.slice(0, 5), ...(!plan || plan.__invalid ? [`no valid acceptance plan at the ${where} SHA`] : [])] }); continue; }
+    // a pinned feature is judged on the BASE spec it was established with (the candidate's spec is SUT data)
+    const specCls = pinned ? classifyFeature({ slug, specText: gitBlob(repo, base, `specs/${slug}/spec.md`).text ?? "", legacySlugs: Array.isArray(baseCutoff?.slugs) ? baseCutoff.slugs : [] }) : cls;
+    if (specCls.kind !== "REQUIRED") { features.push({ slug, classification: "REQUIRED", status: "BLOCKED", pinned, reasons: [`the BASE spec of ${slug} is not a REQUIRED feature: ${specCls.reasons?.[0] ?? specCls.kind}`] }); continue; }
     // the plan is judged HERE (AC coverage, matrix, datasets by bytes), not trusted from the candidate job (N5)
-    const pv = validatePlan(plan, { spec: cls.parsed, runners: vc.runners, readFile: (rel) => gitBytes(repo, head, rel) });
-    if (!pv.ok) { features.push({ slug, classification: "REQUIRED", status: "BLOCKED", reasons: pv.errors.slice(0, 10).map((e) => `plan: ${e}`) }); continue; }
+    const pv = validatePlan(plan, { spec: specCls.parsed, runners: vc.runners, readFile: (rel) => gitBytes(repo, src, rel) });
+    if (!pv.ok) { features.push({ slug, classification: "REQUIRED", status: "BLOCKED", pinned, reasons: pv.errors.slice(0, 10).map((e) => `plan: ${e}`) }); continue; }
     const mandatory = (plan.cases ?? []).filter((c) => c.mandatory);
     const results = [];
     const tiersOf = [];
+    let loaderChanged = false;
     // 002 RF-32 at merge: a seeded-failure run is history the CI closure of one commit cannot verify (the local
     // ledger is circuit evidence only), so every criterion needs a rejection-expecting mandatory case here
     for (const cr of plan.criteria ?? []) {
@@ -174,6 +177,13 @@ export function deriveClosure({ repo, head, slugs, closureDir, run, closureLog =
       if (m.outputDigest !== (raw ? `sha256:${sha256(raw)}` : null)) { for (const id of ids) results.push({ id, status: "BLOCKED", reason: "raw output does not match its recorded digest" }); continue; }
       const an = anchors.get(`${slug}/${runnerId}`) ?? [];
       if (an.length !== 1 || (an[0].digest ?? null) !== m.outputDigest) { for (const id of ids) results.push({ id, status: "BLOCKED", reason: `raw output is not anchored exactly once in the producing job log (${an.length} anchor(s))` }); continue; }
+      // R-1: a pinned feature's output counts only when it came from the BASE bytes of this BASE, through the platform
+      // loader, with no loader violation (a run of the candidate's own cases is not this feature's evidence)
+      if (pinned) {
+        const problem = pinnedMetaProblem(m, an[0], { base, manifestDigest: pinnedBase.manifestDigest });
+        if (problem) { for (const id of ids) results.push({ id, status: "BLOCKED", reason: problem }); continue; }
+        if (m.pinned.loader !== ownLoader) loaderChanged = true;
+      }
       if (m.status !== "RAN") { for (const id of ids) results.push({ id, status: "BLOCKED", reason: `runner did not run: ${(m.reasons ?? [])[0] ?? m.status}` }); continue; }
       // the recorded tier must be the contract's, and at or above every case's minimum (RF-33)
       if (m.tier !== runner.isolation) { for (const id of ids) results.push({ id, status: "BLOCKED", reason: "recorded isolation tier differs from the validation contract" }); continue; }
@@ -186,11 +196,13 @@ export function deriveClosure({ repo, head, slugs, closureDir, run, closureLog =
       if (a0.status !== m.status || a0.exitCode !== (m.exitCode ?? null) || a0.tier !== m.tier) { for (const id of ids) results.push({ id, status: "BLOCKED", reason: "runner metadata in the artifact differs from the record anchored in the producing job log" }); continue; }
       tiersOf.push(`${runnerId}:${m.tier}`);
       const parsed = parseStructured(runner.format, raw);
-      const ev = evaluateObserved({ expectedIds: ids, observed: parsed.cases, parseErrors: parsed.errors, minObserved: contract.minObservedCases, exitCode: Number.isInteger(m.exitCode) ? m.exitCode : 1 });
+      const ev = evaluateObserved({ expectedIds: ids, observed: parsed.cases, parseErrors: parsed.errors, minObserved: ruleContract.minObservedCases, exitCode: Number.isInteger(m.exitCode) ? m.exitCode : 1 });
       for (const id of ids) results.push({ id, status: caseStatus(ev, id), reason: ev.reasons[0] });
     }
+    // the pinned run used the BASE configuration files of its runners: a candidate that changes them is told so
+    const configDiffers = pinned ? [...new Set([...vc.runners.values()].filter((r) => mandatory.some((c) => c.runner === r.id)).flatMap((r) => r.configFiles ?? []))].filter((p) => objectId(repo, base, p) !== objectId(repo, head, p)).sort() : [];
     const c = consolidate(results);
-    features.push({ slug, classification: "REQUIRED", status: c.status, reasons: c.reasons.slice(0, 10), tiers: tiersOf });
+    features.push({ slug, classification: "REQUIRED", status: c.status, reasons: c.reasons.slice(0, 10), tiers: tiersOf, pinned, ...(loaderChanged ? { loaderChanged } : {}), ...(configDiffers.length ? { configDiffers } : {}) });
   }
   const worst = features.some((f) => f.status === "FAIL") ? "FAIL" : features.some((f) => f.status !== "PASS" && f.status !== "NOT_APPLICABLE") ? "BLOCKED" : "PASS";
   return { status: reasons.length ? "BLOCKED" : worst, reasons, features, runId: run.id, runAttempt: run.attempt ?? null };
@@ -267,16 +279,10 @@ export function analyze({ repo, base, head, closureDir = null, run = null, closu
   featureSlugs.sort();
   if (h0.contract?.__invalid || h0.cutoff?.__invalid) reasons.push("candidate acceptance governance data is not valid JSON");
   findings.push(...detectDowngrades({ ...b0, plan: null, specText: null }, { ...h0, plan: null, specText: null }).findings);
-  // R-1: the code that implements the cases is candidate-writable. Any change to the case implementation surface of
-  // the BASE or the candidate contract is a governance finding: a weakened or deleted assertion never passes silently
-  const bc = b0.contract && !b0.contract.__invalid ? b0.contract : null;
-  const hc = h0.contract && !h0.contract.__invalid ? h0.contract : null;
-  findings.push(...caseFindings({
-    baseReport: caseSurfaceAt(repo, base, bc),
-    headReport: caseSurfaceAt(repo, head, hc),
-    same: (p) => objectId(repo, base, p) === objectId(repo, head, p),
-    atBase: (p) => objectId(repo, base, p) !== null,
-  }));
+  // R-1: the case definitions (pinned root, its manifest, the pinning, the plan of a BASE-pinned feature) of the BASE
+  // and the candidate. The verdict runs the BASE bytes, so a candidate edit cannot change this verdict; it becomes the
+  // BASE of the next one, so it is a governance finding (a path test over declared roots, not a discovery)
+  findings.push(...caseDefinitionFindings({ changed, baseContract: b0.contract, headContract: h0.contract, establishedAtBase: b0.establishedSlugs }));
   for (const slug of slugs) {
     const pb = read(base, `specs/${slug}/acceptance/plan.json`);
     const ph = read(head, `specs/${slug}/acceptance/plan.json`);
@@ -324,8 +330,14 @@ export function analyze({ repo, base, head, closureDir = null, run = null, closu
   // CLOSURE_PRODUCER_CHANGED, which only the human Environment approval clears. BLOCKED here had no human path.
   for (const p of producer) findings.push({ kind: "CLOSURE_PRODUCER_CHANGED", detail: `${p} differs from BASE: the closure artifact was produced by candidate code` });
   const closure = closureDir && existsSync(closureDir)
-    ? deriveClosure({ repo, head, slugs: featureSlugs, closureDir, run, closureLog, closureWorkflow })
+    ? deriveClosure({ repo, base, head, slugs: featureSlugs, closureDir, run, closureLog, closureWorkflow })
     : { status: featureSlugs.length ? "BLOCKED" : "PASS", reasons: featureSlugs.length ? ["no CI closure artifact for this head SHA"] : [], features: [] };
+  // R-1: a feature whose cases are not BASE-pinned was judged by the candidate's own cases: never a silent PASS
+  for (const f of closure.features ?? []) {
+    if (f.classification === "REQUIRED" && f.pinned === false) findings.push({ kind: "CASES_NOT_PINNED", slug: f.slug, detail: `the cases of ${f.slug} are not pinned by the BASE contract: they are the candidate's own (land them first through a reviewed prerequisite change)` });
+    if (f.loaderChanged) findings.push({ kind: "PINNED_LOADER_CHANGED", slug: f.slug, detail: "the pinned run used a case loader other than the analyzer's own (the candidate changes the platform loader)" });
+    for (const c of f.configDiffers ?? []) findings.push({ kind: "PINNED_CONFIG_DIFFERS", slug: f.slug, detail: `${c}: the pinned run used the BASE bytes; the candidate changes them` });
+  }
   let status;
   if (reasons.length || closure.status === "BLOCKED") status = "BLOCKED";
   else if (closure.status === "FAIL") status = "FAIL";

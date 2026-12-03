@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { checkHumanGate } from "../policy/hitl.mjs";
-import { makeConsumer, git, put, SLUG } from "./acceptance.fixture.mjs";
+import { makeConsumer, git, put, SLUG, CONTRACT } from "./acceptance.fixture.mjs";
 
 const changed = (dir) => [...new Set([...git(dir, "diff", "--name-only", "main").split("\n"), ...git(dir, "ls-files", "--others", "--exclude-standard").split("\n")].filter(Boolean))];
 
@@ -63,22 +63,22 @@ test("Codex review 2026-12-02: a finding of a feature with no unit of its own (p
   assert.deepEqual(own.units.map((u) => [u.unit, (u.acceptanceFindings ?? []).length]), [["specs/feature-a/spec.md", 0], ["specs/feature-b/spec.md", 1]]);
 });
 
-test("R-1 parity: weakening a case in the working tree forces the human gate in the early HITL derivation too", () => {
-  const dir = makeConsumer();
+test("R-1 parity: editing a BASE-pinned case file forces the human gate in the early HITL derivation too", () => {
+  const dir = makeConsumer({ contract: { ...CONTRACT, casePinning: { root: "tests", manifest: "tests/manifest.json", loader: "ai-native-case-loader/1" } } });
   try {
+    put(dir, "tests/manifest.json", "{}\n");
     git(dir, "add", "-A");
     git(dir, "commit", "-qm", "feature");
     git(dir, "branch", "-f", "main", "HEAD");
-    // no spec, plan or contract change: only the assertion of an existing case is weakened
+    // no spec, plan or contract change: only the assertion of an existing (pinned) case is weakened
     const file = join(dir, "tests/slugify.acceptance.mjs");
     put(dir, "tests/slugify.acceptance.mjs", readFileSync(file, "utf8").replace('slugify("  --Hello--  ") === "hello"', "true"));
     const r = checkHumanGate({ project: dir, changedPaths: changed(dir), base: "main", allowNone: true, controlPlanePatterns: [] });
-    assert.ok(r.units.some((u) => u.gate === "required" && (u.acceptanceFindings ?? []).some((f) => f.kind === "CASE_IMPLEMENTATION_CHANGED" && f.detail.startsWith("tests/slugify.acceptance.mjs"))), JSON.stringify(r.units));
+    assert.ok(r.units.some((u) => u.gate === "required" && (u.acceptanceFindings ?? []).some((f) => f.kind === "CASE_DEFINITION_CHANGED" && f.detail.startsWith("tests/slugify.acceptance.mjs"))), JSON.stringify(r.units));
     // a product-only change is not such a finding
-    put(dir, "tests/slugify.acceptance.mjs", git(dir, "show", "main:tests/slugify.acceptance.mjs") + "\n");
     git(dir, "checkout", "-q", "--", "tests/slugify.acceptance.mjs");
     put(dir, "src/slugify.mjs", readFileSync(join(dir, "src/slugify.mjs"), "utf8") + "// refactor\n");
     const p = checkHumanGate({ project: dir, changedPaths: changed(dir), base: "main", allowNone: true, controlPlanePatterns: [] });
-    assert.ok(p.units.every((u) => !(u.acceptanceFindings ?? []).some((f) => f.kind === "CASE_IMPLEMENTATION_CHANGED")), JSON.stringify(p.units));
+    assert.ok(p.units.every((u) => !(u.acceptanceFindings ?? []).some((f) => f.kind === "CASE_DEFINITION_CHANGED")), JSON.stringify(p.units));
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

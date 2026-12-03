@@ -87,5 +87,10 @@
     "knowledge/docs/**",
     "docs/**",
     "README.md"
-  ]
+  ],
+  "casePinning": {
+    "root": "acceptance/cases",
+    "manifest": "acceptance/cases/manifest.json",
+    "loader": "ai-native-case-loader/1"
+  }
 }

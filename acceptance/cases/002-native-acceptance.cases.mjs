@@ -17,7 +17,7 @@ import { parseSpecAcceptance } from "../../runtime/acceptance/spec-acceptance.mj
 import { runFeatureAcceptance, featureAcceptanceStatus, crossObligations } from "../../runtime/acceptance/feature.mjs";
 import { analyze, CLOSURE_WORKFLOW } from "../../runtime/acceptance/verdict.mjs";
 import { closureRun } from "../../runtime/acceptance/ci-closure.mjs";
-import { makeConsumer, buildPlan, CONTRACT, SPEC, SLUG, git } from "../../runtime/acceptance/acceptance.fixture.mjs";
+import { makeConsumer, buildPlan, CONTRACT, SPEC, SLUG, git } from "./support/consumer-fixture.mjs";
 import { runCases } from "./harness.mjs";
 
 const RUNNER = { id: "r", executable: "node", argv: ["t/ok.mjs"], cwd: ".", format: "tap13", timeoutMs: 20000, isolation: "restricted", env: ["SystemRoot"] };

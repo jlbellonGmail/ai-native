@@ -1,5 +1,5 @@
-// Residuals R-1..R-3 of v4.1.0 (PR #190 body; V4.1.0-STATE.md), closed in the trusted verdict path:
-//   R-1 the candidate edits the code of its own cases (assertions, harness, fixtures)  -> CASE_IMPLEMENTATION_CHANGED
+// Residuals R-2 and R-3 of v4.1.0 (PR #190 body; V4.1.0-STATE.md), closed in the trusted verdict path (R-1 is closed
+// structurally by BASE-pinned cases: runtime/acceptance/case-pinning.test.mjs):
 //   R-2 the verdict judges an older BASE than the merge produces, or the check is not strict -> BLOCKED
 //   R-3 a consumer whose caller workflow, Environment and reviewers are candidate-editable -> BLOCKED
 // Adversarial: each attack below would PASS without the control and must not PASS with it.
@@ -10,7 +10,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { analyze } from "./verdict.mjs";
 import { closureRun } from "./ci-closure.mjs";
-import { caseSurface, caseSurfaceReport, caseFindings, caseImplementationFindings, repoPath, MAX_FILES, hasComputedImport } from "./case-surface.mjs";
 import { codeownersFor, codeownersPattern, targetProtection, mayMatchWorkflow, coversAllWorkflows, workflowOwnershipGap, nonCanonicalLine } from "./target-protection.mjs";
 import { makeConsumer, git, put, BUGGY_SRC, GOOD_SRC, CONTRACT } from "./acceptance.fixture.mjs";
 
@@ -48,205 +47,11 @@ const dropCache = (cache) => { for (const c of cache.values()) rmSync(c.out, { r
 const kinds = (v) => v.findings.map((f) => f.kind);
 // the fixture runner is at the restricted tier, so every closure also carries CLOSURE_NOT_ISOLATED (a human finding
 // unrelated to these attacks); "clean" = no reason and no finding other than that one
-const clean = (v) => v.status === "NEEDS_HUMAN" && v.reasons.length === 0 && kinds(v).every((k) => k === "CLOSURE_NOT_ISOLATED");
+// and, since R-1 is structural, CASES_NOT_PINNED: these R-2/R-3 fixtures do not pin cases at BASE (case-pinning.test.mjs
+// covers pinned features), so their feature is judged by its own cases and is a human finding
+const clean = (v) => v.status === "NEEDS_HUMAN" && v.reasons.length === 0 && kinds(v).every((k) => k === "CLOSURE_NOT_ISOLATED" || k === "CASES_NOT_PINNED");
 
 // ---- R-1 -----------------------------------------------------------------------------------------------------------
-
-test("R-1 surface: argv files and directories, test-support imports; the system under test and escapes are not in it", () => {
-  const files = {
-    "tests/a.cases.mjs": 'import { h } from "./harness.mjs";\nimport x from "../src/x.mjs";\nimport "../lib/util.fixture.mjs";\nconst y = await import("../lib/fixtures/data.mjs");\nconst z = require("../../../etc/passwd");\n',
-    "tests/harness.mjs": 'export const h = 1; import "./more.mjs";',
-    "tests/more.mjs": "",
-    "lib/util.fixture.mjs": 'import "./plain.mjs"; import "./shared.test.mjs";',
-    "lib/plain.mjs": "", "lib/shared.test.mjs": "", "lib/fixtures/data.mjs": "", "src/x.mjs": 'import "./y.fixture.mjs";',
-    "py/tests/test_a.py": "", "py/tests/conftest.py": "",
-  };
-  const kind = (p) => (p in files ? "file" : Object.keys(files).some((f) => f.startsWith(`${p}/`)) ? "dir" : null);
-  const surface = caseSurface({
-    contract: { runners: [
-      { argv: ["--test", "tests/a.cases.mjs"], cwd: "." },
-      { argv: ["-m", "pytest", "tests", "-q"], cwd: "py" },
-      { argv: ["../outside.mjs", "/abs.mjs", "C:/win.mjs", "a\\b.mjs"], cwd: "." },
-    ] },
-    kind, read: (p) => files[p] ?? null, list: (d) => Object.keys(files).filter((f) => f.startsWith(`${d}/`)),
-  });
-  assert.deepEqual(surface, ["lib/fixtures/data.mjs", "lib/shared.test.mjs", "lib/util.fixture.mjs", "py/tests/conftest.py", "py/tests/test_a.py", "tests/a.cases.mjs", "tests/harness.mjs", "tests/more.mjs"]);
-  // a fixture imported only from the SUT is not reached: the SUT is judged by the cases, not part of them
-  assert.ok(!surface.includes("src/y.fixture.mjs"));
-  assert.equal(repoPath("tests", "../../x"), null);
-  assert.equal(repoPath("", "a/./b/../c.mjs"), "a/c.mjs");
-  // an entry at the repository root does not turn every import into test support
-  assert.deepEqual(caseSurface({ contract: { runners: [{ argv: ["t.mjs"] }] }, kind: (p) => (p === "t.mjs" ? "file" : null), read: () => 'import "./src/app.mjs";', list: () => [] }), ["t.mjs"]);
-  assert.deepEqual(caseSurface({ contract: null, kind, read: () => null, list: () => [] }), []);
-});
-
-test("R-1: a candidate that breaks the product and weakens the case that catches it is never a silent PASS", async () => {
-  const dir = established();
-  try {
-    put(dir, "src/slugify.mjs", BUGGY_SRC);
-    const tests = readFileSync(join(dir, "tests/slugify.acceptance.mjs"), "utf8");
-    // the defect breaks two cases; the candidate rewrites both to always pass
-    const weakened = tests
-      .replace('t("slug-trims-edges", () => slugify("  --Hello--  ") === "hello");', 't("slug-trims-edges", () => true);')
-      .replace('t("slug-rejects-unsluggable", () => { try { slugify("!!!"); return false; } catch (e) { return e instanceof RangeError; } });', 't("slug-rejects-unsluggable", () => true);');
-    assert.notEqual(weakened, tests);
-    put(dir, "tests/slugify.acceptance.mjs", weakened);
-    commit(dir, "fast path");
-    const v = await verdictOf(dir);
-    // the weakened case passes in the closure: only the R-1 finding stands between this change and a PASS
-    assert.equal(v.closure.status, "PASS", JSON.stringify(v.closure));
-    assert.equal(v.status, "NEEDS_HUMAN");
-    // CASE_IMPLEMENTATION_CHANGED is the only finding that names the edit; at the container tier (no
-    // CLOSURE_NOT_ISOLATED) it is the only thing between this change and a PASS
-    assert.deepEqual(kinds(v).filter((k) => k !== "CLOSURE_NOT_ISOLATED"), ["CASE_IMPLEMENTATION_CHANGED"]);
-    assert.match(v.findings.find((f) => f.kind === "CASE_IMPLEMENTATION_CHANGED").detail, /^tests\/slugify\.acceptance\.mjs implements acceptance cases/);
-    // the same SUT defect with the original cases FAILs: the case was real
-    put(dir, "tests/slugify.acceptance.mjs", tests);
-    commit(dir, "restore the case");
-    const honest = await verdictOf(dir);
-    assert.equal(honest.status, "FAIL", JSON.stringify(honest.closure));
-  } finally { rmSync(dir, { recursive: true, force: true }); }
-});
-
-test("R-1: deleting, moving or adding case code, or editing a test fixture, is a finding; a product-only change is not", async () => {
-  const dir = established();
-  try {
-    const base = git(dir, "rev-parse", "main");
-    // a product-only change (the SUT the unchanged cases judge): no R-1 finding, PASS
-    put(dir, "src/slugify.mjs", `${GOOD_SRC}\n// refactor\n`);
-    commit(dir, "refactor");
-    const product = await verdictOf(dir);
-    assert.ok(clean(product), JSON.stringify(product));
-    // the case file is deleted
-    unlinkSync(join(dir, "tests/slugify.acceptance.mjs"));
-    commit(dir, "drop cases");
-    const gone = analyze({ repo: dir, base, head: git(dir, "rev-parse", "HEAD") });
-    assert.ok(gone.findings.some((f) => f.kind === "CASE_IMPLEMENTATION_CHANGED" && f.detail.startsWith("tests/slugify.acceptance.mjs")), JSON.stringify(gone.findings));
-    assert.notEqual(gone.status, "PASS");
-    git(dir, "reset", "-q", "--hard", base);
-    // the cases move to a new file named by a changed argv: the argv change and the deleted file are findings
-    put(dir, "tests/other.acceptance.mjs", readFileSync(join(dir, "tests/slugify.acceptance.mjs"), "utf8").replace(/=== "hello"\)/, "!== undefined)"));
-    unlinkSync(join(dir, "tests/slugify.acceptance.mjs"));
-    put(dir, "acceptance/validation-contract.json", JSON.stringify({ ...CONTRACT, runners: [{ ...CONTRACT.runners[0], argv: ["tests/other.acceptance.mjs"] }] }, null, 2));
-    commit(dir, "move cases");
-    const moved = analyze({ repo: dir, base, head: git(dir, "rev-parse", "HEAD") });
-    for (const k of ["RUNNER_ARGV_CHANGED", "CASE_IMPLEMENTATION_CHANGED"]) assert.ok(kinds(moved).includes(k), k);
-    assert.ok(moved.findings.some((f) => f.detail.startsWith("tests/slugify.acceptance.mjs")));
-    git(dir, "reset", "-q", "--hard", base);
-    // a fixture the cases import (test support by name) is part of the surface
-    put(dir, "tests/slugify.acceptance.mjs", `import "./data.fixture.mjs";\n${readFileSync(join(dir, "tests/slugify.acceptance.mjs"), "utf8")}`);
-    put(dir, "tests/data.fixture.mjs", "export const rows = [];\n");
-    commit(dir, "fixture");
-    git(dir, "checkout", "-q", "main");
-    git(dir, "merge", "-q", "--ff-only", "candidate");
-    git(dir, "checkout", "-q", "candidate");
-    put(dir, "tests/data.fixture.mjs", "export const rows = ['weakened'];\n");
-    commit(dir, "edit fixture");
-    const fixture = analyze({ repo: dir, base: git(dir, "rev-parse", "main"), head: git(dir, "rev-parse", "HEAD") });
-    assert.deepEqual(fixture.findings.map((f) => f.detail.split(" ")[0]), ["tests/data.fixture.mjs"]);
-  } finally { rmSync(dir, { recursive: true, force: true }); }
-});
-
-test("R-1 surface (Codex review of 8248c5b): executables, directory imports, hidden or computed imports and Python modules", () => {
-  const make = (files) => ({
-    kind: (p) => (p in files ? "file" : Object.keys(files).some((f) => f.startsWith(`${p}/`)) ? "dir" : null),
-    read: (p) => files[p] ?? null,
-    list: (d) => Object.keys(files).filter((f) => f.startsWith(`${d}/`)),
-  });
-  // a repository executable runs the cases: it is case code
-  let r = caseSurfaceReport({ contract: { runners: [{ id: "r", executable: "tools/run-cases.mjs", argv: [] }] }, ...make({ "tools/run-cases.mjs": "" }) });
-  assert.deepEqual(r.files, ["tools/run-cases.mjs"]);
-  assert.deepEqual(r.unresolved, []);
-  // bare test discovery: nothing to compare with BASE, so the surface is unresolved (a finding, never "no change")
-  r = caseSurfaceReport({ contract: { runners: [{ id: "disc", executable: "node", argv: ["--test"] }] }, ...make({}) });
-  assert.match(r.unresolved.join("\n"), /runner disc: no case file or directory resolves/);
-  // a test file under a directory entry imports a fixture outside it; an import split by a comment; a template literal
-  const files = {
-    "tests/a.test.mjs": 'import { rows } from /* shared */ "../support/rows.fixture.mjs";\nconst h = await import(`./helper.mjs`);\n',
-    "tests/helper.mjs": "", "support/rows.fixture.mjs": 'export const rows = []; import "../src/app.mjs";', "src/app.mjs": "",
-  };
-  r = caseSurfaceReport({ contract: { runners: [{ id: "d", executable: "node", argv: ["--test", "tests"] }] }, ...make(files) });
-  assert.deepEqual(r.files, ["support/rows.fixture.mjs", "tests/a.test.mjs", "tests/helper.mjs"]);
-  assert.deepEqual(r.dirs, ["tests"]);
-  assert.deepEqual(r.unresolved, []);
-  // a computed import cannot be followed
-  r = caseSurfaceReport({ contract: { runners: [{ id: "c", executable: "node", argv: ["t/x.cases.mjs"] }] }, ...make({ "t/x.cases.mjs": "const m = await import(name);" }) });
-  assert.match(r.unresolved.join("\n"), /t\/x\.cases\.mjs: an import or require with a computed argument/);
-  // the file bound stops discovery: unresolved, not silently partial
-  const many = Object.fromEntries(Array.from({ length: MAX_FILES + 5 }, (_, i) => [`tests/t${i}.test.mjs`, ""]));
-  r = caseSurfaceReport({ contract: { runners: [{ id: "m", executable: "node", argv: ["--test", "tests"] }] }, ...make({ ...many, "tests/a.test.mjs": 'import "./b.test.mjs";' }) });
-  assert.match(r.unresolved.join("\n"), /exceeds 2000 files/);
-  // Python: test modules reach their helpers by module name (absolute from the runner cwd, or relative)
-  const py = {
-    "py/tests/test_a.py": "from tests.helpers import make\nfrom .conftest import fx\nimport app.core\n", "py/tests/helpers.py": "",
-    "py/tests/conftest.py": "", "py/tests/__init__.py": "", "py/app/core.py": "",
-  };
-  r = caseSurfaceReport({ contract: { runners: [{ id: "p", executable: "python", argv: ["-m", "pytest", "tests"], cwd: "py" }] }, ...make(py) });
-  assert.deepEqual(r.files, ["py/tests/__init__.py", "py/tests/conftest.py", "py/tests/helpers.py", "py/tests/test_a.py"]);
-  assert.ok(!r.files.includes("py/app/core.py"), "the SUT reached by name is not case code");
-  // Codex re-review of f990a27: a template import with a substitution is computed; an unreadable source is unresolved
-  r = caseSurfaceReport({ contract: { runners: [{ id: "t", executable: "node", argv: ["t/x.cases.mjs"] }] }, ...make({ "t/x.cases.mjs": "const m = await import(`./parts/${name}.mjs`);" }) });
-  assert.match(r.unresolved.join("\n"), /computed argument/);
-  r = caseSurfaceReport({ contract: { runners: [{ id: "u", executable: "node", argv: ["t/x.cases.mjs"] }] }, ...make({ "t/x.cases.mjs": "" }), read: () => null });
-  assert.match(r.unresolved.join("\n"), /t\/x\.cases\.mjs: the source could not be read/);
-  // the runner resolves a repository executable from the root, not from cwd
-  r = caseSurfaceReport({ contract: { runners: [{ id: "e", executable: "tools/run.mjs", argv: ["cases/a.cases.mjs"], cwd: "pkg" }] }, ...make({ "tools/run.mjs": "", "pkg/cases/a.cases.mjs": "" }) });
-  assert.deepEqual(r.files, ["pkg/cases/a.cases.mjs", "tools/run.mjs"]);
-  // Python: a helper OUTSIDE the entry directory, reached by module name from the runner cwd, and `from . import x`
-  const py2 = { "py/tests/test_b.py": "from fixtures.data import rows\nfrom . import helper\n", "py/tests/helper.py": "", "py/fixtures/data.py": "" };
-  r = caseSurfaceReport({ contract: { runners: [{ id: "p2", executable: "python", argv: ["-m", "pytest", "tests/test_b.py"], cwd: "py" }] }, ...make(py2) });
-  assert.deepEqual(r.files, ["py/fixtures/data.py", "py/tests/helper.py", "py/tests/test_b.py"]);
-  // Codex review of 83d9f62: Python `from .fixtures import *` and a parenthesised list on the next line still name
-  // the package; importlib / __import__ is computed
-  const py3 = {
-    "py/tests/test_c.py": "from .fixtures import *\nfrom .support import (\n    make,\n    other as o,\n)\nimport importlib\nmod = importlib.import_module(name)\n",
-    "py/tests/fixtures/__init__.py": "", "py/tests/support.py": "",
-  };
-  r = caseSurfaceReport({ contract: { runners: [{ id: "p3", executable: "python", argv: ["-m", "pytest", "tests/test_c.py"], cwd: "py" }] }, ...make(py3) });
-  assert.deepEqual(r.files, ["py/tests/fixtures/__init__.py", "py/tests/support.py", "py/tests/test_c.py"]);
-  assert.match(r.unresolved.join("\n"), /importlib or __import__ call/);
-  // JavaScript calls: one plain literal is followable; an expression, a comment-separated computed call is not
-  for (const src of ['await import("./a" + x)', "require /* c */ (name)", "import(\n  // why\n  name)", 'require("./a".concat(x))', "import(`./${x}`)"]) {
-    assert.equal(hasComputedImport(src), true, src);
-  }
-  for (const src of ['await import("./a.mjs")', "await import(/* lazy */ './b.mjs', { with: { type: 'json' } })", 'require.resolve("./x")', "import.meta.url", 'import x from "./y.mjs"', "obj.require(name)", "import(`./plain.mjs`)"]) {
-    assert.equal(hasComputedImport(src), false, src);
-  }
-  // exact runner resolution: host argv from the cwd only (an unrelated top-level tests/ is not case code), container
-  // argv from the repository root
-  const tiers = { "pkg/tests/a.test.mjs": "", "tests/unrelated.test.mjs": "" };
-  r = caseSurfaceReport({ contract: { runners: [{ id: "h", executable: "node", argv: ["--test", "tests"], cwd: "pkg", isolation: "restricted" }] }, ...make(tiers) });
-  assert.deepEqual(r.files, ["pkg/tests/a.test.mjs"]);
-  r = caseSurfaceReport({ contract: { runners: [{ id: "k", executable: "node", argv: ["--test", "tests"], cwd: "pkg", isolation: "container" }] }, ...make(tiers) });
-  assert.deepEqual(r.files, ["tests/unrelated.test.mjs"]);
-  // a directory listing that fails, or that is over the bound, is unresolved (never an empty directory)
-  r = caseSurfaceReport({ contract: { runners: [{ id: "l", executable: "node", argv: ["--test", "tests"] }] }, ...make({ "tests/a.test.mjs": "" }), list: () => null });
-  assert.match(r.unresolved.join("\n"), /tests: the case directory could not be listed/);
-  r = caseSurfaceReport({ contract: { runners: [{ id: "b", executable: "node", argv: ["--test", "tests"] }] }, ...make({ "tests/a.test.mjs": "" }), list: () => Array.from({ length: MAX_FILES + 1 }, (_, i) => `tests/t${i}.mjs`) });
-  assert.match(r.unresolved.join("\n"), /exceeds 2000 files/);
-  // Codex review of f536e04: Node's module.require is the loader; a comment inside a parenthesised Python list cannot
-  // hide the next name; a star import from a package is unresolved; a container's Python root is the repository root;
-  // overlapping directory entries are counted once
-  assert.equal(hasComputedImport("module.require(name)"), true);
-  assert.equal(hasComputedImport("module . require('./x.mjs')"), false);
-  const py4 = {
-    "py/tests/test_d.py": "from . import (\n    alpha,  # first\n    beta,\n)\nfrom .pkg import *\n",
-    "py/tests/alpha.py": "", "py/tests/beta.py": "", "py/tests/pkg/__init__.py": "",
-  };
-  r = caseSurfaceReport({ contract: { runners: [{ id: "p4", executable: "python", argv: ["-m", "pytest", "tests/test_d.py"], cwd: "py" }] }, ...make(py4) });
-  assert.ok(r.files.includes("py/tests/alpha.py") && r.files.includes("py/tests/beta.py"), JSON.stringify(r.files));
-  assert.match(r.unresolved.join("\n"), /import \*` loads the package's __all__ submodules/);
-  const pyc = { "tests/test_e.py": "from fixtures.data import rows\n", "fixtures/data.py": "", "py/fixtures/data.py": "" };
-  r = caseSurfaceReport({ contract: { runners: [{ id: "pc", executable: "python", argv: ["-m", "pytest", "tests/test_e.py"], cwd: "py", isolation: "container" }] }, ...make(pyc) });
-  assert.deepEqual(r.files, ["fixtures/data.py", "tests/test_e.py"]);
-  const big = Object.fromEntries(Array.from({ length: 1200 }, (_, i) => [`tests/t${i}.test.mjs`, ""]));
-  r = caseSurfaceReport({ contract: { runners: [{ id: "o1", executable: "node", argv: ["--test", "tests"] }, { id: "o2", executable: "node", argv: ["--test", "tests"] }] }, ...make(big) });
-  assert.deepEqual(r.unresolved, []);
-  assert.equal(r.files.length, 1200);
-  // the finding form: an unresolved surface on either side is CASE_SURFACE_UNRESOLVED
-  const f = caseFindings({ baseReport: { files: [], dirs: [], unresolved: [] }, headReport: { files: [], dirs: [], unresolved: ["runner x: no case file"] }, same: () => true, atBase: () => true });
-  assert.deepEqual(f.map((x) => x.kind), ["CASE_SURFACE_UNRESOLVED"]);
-});
 
 // ---- R-2 / R-3 -----------------------------------------------------------------------------------------------------
 
@@ -527,31 +332,6 @@ test("workflows: merge-gate and l3-consumer pass the target tip, the target rule
   assert.match(l3Gov, /ENVIRONMENT: \$\{\{ inputs\.acceptance-environment \}\}\n        run: \|\n          set -euo pipefail\n          gh api "repos\/\$REPO\/actions\/runs\/\$RUN_ID\/approvals"/);
   assert.match(l3Gov, /gh api "repos\/\$REPO\/environments\/\$env_name" > environment\.json 2>\/dev\/null \|\| echo null > environment\.json/);
   assert.match(l3Gov, /--environment-config environment\.json --repo "\$REPO" --run-id "\$GITHUB_RUN_ID" --attempt "\$GITHUB_RUN_ATTEMPT"$/m);
-});
-
-test("R-1 rule: changed or deleted BASE case files and additions under a case directory are findings; a new feature's new files are not", () => {
-  const base = new Set(["tests/a.cases.mjs", "py/tests/test_a.py"]);
-  const changed = new Set(["tests/a.cases.mjs", "py/tests/conftest.py", "tests/new.cases.mjs", "lib/new.fixture.mjs"]);
-  const f = caseImplementationFindings({
-    baseSurface: ["tests/a.cases.mjs", "py/tests/test_a.py"],
-    headSurface: ["tests/a.cases.mjs", "py/tests/test_a.py", "py/tests/conftest.py", "tests/new.cases.mjs", "lib/new.fixture.mjs"],
-    same: (p) => !changed.has(p), atBase: (p) => base.has(p), dirs: ["py/tests"],
-  });
-  assert.deepEqual(f.map((x) => x.detail.split(" ")[0]), ["py/tests/conftest.py", "tests/a.cases.mjs"]);
-  assert.match(f[0].detail, /added under a case directory/);
-  // deleted at the head: still a finding (it existed at BASE)
-  assert.equal(caseImplementationFindings({ baseSurface: ["t.mjs"], headSurface: [], same: () => false, atBase: () => true }).length, 1);
-});
-
-test("R-1 rule (GI pilot on 95b9cd1): a case directory created by the change is a new feature, not an addition to existing cases", () => {
-  const none = { files: [], dirs: [], unresolved: [] };
-  // BASE has no tests/pilot/ at all; the change adds it with its cases (the GI pilot's overlay)
-  const head = { files: ["tests/pilot/conftest.py", "tests/pilot/test_a.py"], dirs: ["tests/pilot"], unresolved: [] };
-  assert.deepEqual(caseFindings({ baseReport: none, headReport: head, same: () => false, atBase: () => false }), []);
-  // the same directory already at BASE: a new conftest.py there IS a finding (it changes how the existing cases run)
-  const base = { files: ["tests/pilot/test_a.py"], dirs: ["tests/pilot"], unresolved: [] };
-  const added = caseFindings({ baseReport: base, headReport: head, same: (p) => p === "tests/pilot/test_a.py", atBase: (p) => p === "tests/pilot/test_a.py" });
-  assert.deepEqual(added.map((f) => f.detail.split(" ")[0]), ["tests/pilot/conftest.py"]);
 });
 
 // ---- Codex review of c9c829a ---------------------------------------------------------------------------------------

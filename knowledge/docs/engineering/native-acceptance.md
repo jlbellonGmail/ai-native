@@ -120,32 +120,51 @@ A consumer without a validation contract gets `BLOCKED` with an actionable diagn
     a login of the caller's `acceptance-reviewers` input.
 
   A caller-only edit is `CLOSURE_PRODUCER_CHANGED` even when no feature closes.
-- **Case implementation (R-1).** The case implementation surface (`runtime/acceptance/case-surface.mjs`) has four
-  parts, for the BASE and the candidate contract:
-  * a runner executable that is a repository path;
-  * the runner argv files and directories, and every file under such a directory;
-  * the test-support files those reach. In JavaScript that is every relative string literal (a superset of
-    imports, so a comment between tokens hides nothing); in Python it is the modules that resolve to a repository
-    file;
-  * which reached files count as test support: same directory as an entry, `*.test.*`, `*.spec.*`, `*.fixture.*`,
-    `*.cases.*`, `harness.*`, `conftest.py`, `test_*.py`, `tests/`, `test/`, `__tests__/`, `fixtures/`.
+- **Cases pinned by BASE (R-1).** The candidate is the system under test; the cases that judge it are the BASE's.
+  The BASE validation contract fixes the case root, its manifest and the loader:
 
-  `CASE_IMPLEMENTATION_CHANGED` (NEEDS_HUMAN) is raised for:
-  * a surface file that existed at BASE and was changed or deleted;
-  * a file added under a case directory that already exists at BASE (a directory the change creates holds a new
-    feature's cases).
+  ```json
+  "casePinning": { "root": "acceptance/cases", "manifest": "acceptance/cases/manifest.json", "loader": "ai-native-case-loader/1" }
+  ```
 
-  A new feature's new case files are not a finding: they are reachable only through a changed surface file or a
-  changed runner, which are findings themselves. Paths are resolved as the runner does: an executable from the
-  repository root, host argv from the runner cwd, container argv from the root. Discovery that cannot be completed is
-  `CASE_SURFACE_UNRESOLVED`, never "no change". Examples are bare test discovery, an executable outside the
-  repository with no file argument, a computed import (an expression or a template with a substitution), an
-  unreadable or oversized source, a failed directory listing, a Python star import from a package, and the
-  2,000-file bound.
+  The manifest (`node runtime/acceptance/case-pinning.mjs --write .`, reviewed and committed; `--check` verifies it)
+  lists every file under the root with its sha256, and the SUT modules pinned files may load (`sut`). In the CI
+  closure, a feature whose plan exists at BASE is run as follows (`runtime/acceptance/case-pinning.mjs`):
+  * the BASE tree under the root must hold exactly the manifest's files, as regular blobs, with exactly its digests
+    (otherwise the feature is BLOCKED: there is no fall back to the candidate's cases);
+  * the candidate's root is replaced by those BASE bytes, read from Git objects (its edits, deletions and added files
+    under the root have no effect), and the BASE bytes of the pinned runners' `configFiles` are written too; a
+    symlinked parent of the root is refused;
+  * the BASE plan's mandatory cases run with the BASE contract's runners, with the platform loader
+    (`runtime/acceptance/case-loader.mjs`) preloaded through `NODE_OPTIONS` into every node process of the run.
 
-  **R-1 remains BLOCKED as a guarantee.** Static discovery of what a test loads cannot be proven complete for
-  arbitrary code; four Codex reviews each found a further loading form. The surface makes every known form a human
-  finding, but it is a mitigation, not a proof that a weakened assertion can never close silently. The early `ci.yml` HITL derivation reports both findings too.
+  The loader enforces, for every module node loads (static, dynamic, ESM, CommonJS):
+  * a file under the root is loaded only with its BASE digest, so a SUT that rewrites a pinned file during the run is
+    caught when the file loads;
+  * a pinned file may load only node builtins, other manifest files, or modules the BASE manifest declares in `sut`.
+    A helper outside the root, a redirected or computed specifier that resolves elsewhere, a `data:`/`http:` module
+    or a package is a violation;
+  * a node process entry is a pinned file, a declared SUT module, or a file in the temp directory (generated
+    fixtures).
+
+  A violation throws and is recorded; the producer marks the runner BLOCKED. A pinning contract also refuses a runner
+  whose argv names a script outside the root. The trusted analyzer accepts a pinned feature's output only with:
+  * pinning metadata of this BASE SHA, of the BASE manifest digest and of the platform loader;
+  * zero violations and at least one loader start;
+  * the same fields anchored in the producing job log.
+
+  Anything else is BLOCKED. Governance findings (NEEDS_HUMAN):
+  * `CASES_NOT_PINNED`: a REQUIRED feature with no plan at BASE, or a BASE without `casePinning`. Its cases are
+    the candidate's own, so it never closes silently. A new feature's cases are first landed through a reviewed
+    prerequisite change (they become BASE), then the implementation is judged by them.
+  * `CASE_DEFINITION_CHANGED`: a changed path under the pinned root (manifest included), a changed `casePinning`, or
+    a changed plan of a BASE-pinned feature. This verdict ran the BASE bytes; the change becomes the next BASE.
+  * `PINNED_LOADER_CHANGED`: the run declared a loader other than the analyzer's own.
+  * `PINNED_CONFIG_DIFFERS`: the candidate changes a configuration file the pinned run took from BASE.
+
+  The early `ci.yml` HITL derivation reports `CASE_DEFINITION_CHANGED` too. Pinning applies to node runners at the
+  `restricted` and `node-permission` tiers; a pinned feature with another runner (python, container) is BLOCKED,
+  never run unpinned.
 - **Consumers.** The reusable `l3-consumer.yml`, from the platform commit pinned by the consumer's BASE lock, runs
   `acceptance-closure` (its own job, fresh head checkout), `acceptance-analyze` (no product test, candidate as Git
   objects), `acceptance-human` (consumer-owned Environment, input `acceptance-environment`) and
@@ -231,10 +250,13 @@ A consumer without a validation contract gets `BLOCKED` with an actionable diagn
   deriveClosure); so is a full revert of v4.1.0, which also removes the `acceptance-closure` job. Recovery is a
   forward fix that keeps specs 001-003, the contract, the plans and the closure job (fifth review R5-1, R5-7).
 - A case's own code decides its own result: the platform verifies that the declared cases ran, were observed,
-  can fail (a rejection-expecting case per criterion) and were not swapped, and that their code did not change
-  without a human decision (R-1), but it cannot prove that a test asserts what its name says. That remains the
-  review's job. Code under test that runs in the case's process can still write to the runner's output; only the
-  `container` tier and the human review of the diff address that.
+  can fail (a rejection-expecting case per criterion) and, for a BASE-pinned feature, ran the BASE bytes of the whole
+  test side (R-1), but it cannot prove that a test asserts what its name says. That remains the review of the case
+  change (`CASE_DEFINITION_CHANGED`, `CASES_NOT_PINNED`). Code under test runs in the case's process: it can still
+  patch objects in memory (an assertion module, the runner's output) or rewrite a pinned data file that is read
+  rather than loaded. Pinning stops the PR from editing its cases; it does not isolate the SUT from the case process.
+  No isolation tier separates the SUT from the case process that imports it: the review of the product diff is the
+  control for in-process tampering (a real limit, stated in STATE).
 - `restricted` is labelled not isolated; `node-permission` only where the runtime supports it; `container` needs a
   container runtime and is BLOCKED without one (no fallback). `loopback` service networks are refused.
 - The local acceptance ledger is a keyless hash chain: anything with the developer's OS rights can append a

@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { validate } from "../lib/schema-lite.mjs";
 import { normalizeRepoPath } from "./manifest.mjs";
+import { pinningErrors } from "./case-pinning.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const loadSchema = (f) => JSON.parse(readFileSync(join(here, "..", "..", "contracts", f), "utf8"));
@@ -155,6 +156,19 @@ export function validateContract(contract) {
     }
   }
   for (const e of nonSutPathErrors(contract.nonSutPaths ?? [])) errors.push(e);
+  // R-1: a pinning contract runs only scripts that are pinned themselves (a script outside the root would be test
+  // logic the BASE manifest does not pin)
+  const pe = pinningErrors(contract.casePinning);
+  errors.push(...pe);
+  if (contract.casePinning !== undefined && !pe.length) {
+    const root = contract.casePinning.root;
+    for (const r of contract.runners) {
+      for (const a of r.argv.filter((x) => !x.startsWith("-") && !x.includes("{resultFile}"))) {
+        const rel = r.cwd === "." ? normalizeRepoPath(a) : normalizeRepoPath(`${r.cwd}/${a}`);
+        if (rel === null || !rel.startsWith(`${root}/`)) errors.push(`runner ${r.id}: argv path '${a.slice(0, 60)}' is outside the pinned case root ${root}/`);
+      }
+    }
+  }
   return { ok: errors.length === 0, errors: [...new Set(errors)].sort(), runners };
 }
 

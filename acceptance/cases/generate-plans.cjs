@@ -16,6 +16,10 @@ put("acceptance/validation-contract.json", {
     runner("spec-003", "acceptance/cases/003-acceptance-integration.cases.mjs"),
   ],
   nonSutPaths: ["specs/**/*.md", "governance/execution/**", "governance/security/**", "governance/versioning/*.md", "governance/SESSION-CONTEXT.md", "knowledge/docs/**", "docs/**", "README.md"],
+  // R-1: the cases of a feature established at BASE run from the BASE bytes of this root (manifest: every file and
+  // its sha256, plus the SUT modules the pinned files load); regenerate the manifest with
+  //   node runtime/acceptance/case-pinning.mjs --write .
+  casePinning: { root: "acceptance/cases", manifest: "acceptance/cases/manifest.json", loader: "ai-native-case-loader/1" },
 });
 
 // every case imports the platform, so its inputs are the platform tree (conservative: any change makes it STALE)

@@ -1,0 +1,273 @@
+// R-1 (v4.1.0) closed structurally: the cases of a feature established at BASE run from the BASE bytes of the pinned
+// case root, under the platform loader. Adversarial: each candidate below weakens, deletes, substitutes or redirects
+// the cases that catch a real defect it introduces; the verdict must FAIL (the BASE cases still run and catch it) or
+// be BLOCKED, never PASS, and never close on the candidate's own copy of the cases.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { analyze } from "./verdict.mjs";
+import { closureRun } from "./ci-closure.mjs";
+import * as CP from "./case-pinning.mjs";
+import { validateContract } from "./contract.mjs";
+import { makeConsumer, git, put, BUGGY_SRC, GOOD_SRC, CONTRACT, SLUG } from "./acceptance.fixture.mjs";
+
+const PINNING = { root: "tests", manifest: "tests/manifest.json", loader: "ai-native-case-loader/1" };
+const HELPER = `export const results = [];
+export function check(id, fn) { let ok = false; try { ok = fn() === true; } catch { ok = false; } results.push([id, ok]); }
+export function report() {
+  console.log("TAP version 13");
+  results.forEach(([id, ok], i) => console.log((ok ? "ok " : "not ok ") + (i + 1) + " - " + id));
+  console.log("1.." + results.length);
+}
+`;
+const CASES = `import { slugify } from "../src/slugify.mjs";
+import { check, report } from "./helper.mjs";
+check("slug-basic", () => slugify("Hello World") === "hello-world");
+check("slug-rejects-unsluggable", () => { try { slugify("!!!"); return false; } catch (e) { return e instanceof RangeError; } });
+check("slug-rejects-non-string", () => { try { slugify(42); return false; } catch { return true; } });
+check("slug-trims-edges", () => slugify("  --Hello--  ") === "hello");
+check("slug-integration", () => !slugify("A B/C").includes("/"));
+check("slug-contract-type-error", () => { try { slugify(null); return false; } catch (e) { return e instanceof TypeError; } });
+check("slug-idempotent", () => slugify(slugify("Hello  World!")) === slugify("Hello  World!"));
+check("slug-no-secrets", () => !slugify(process.env.USERNAME ?? "x").includes("@"));
+report();
+`;
+const CONTRACT_PINNED = { ...CONTRACT, casePinning: PINNING };
+const commit = (dir, msg) => { git(dir, "add", "-A"); git(dir, "commit", "-qm", msg); return git(dir, "rev-parse", "HEAD"); };
+const writeManifest = (dir, sut = ["src/slugify.mjs"]) => {
+  const m = CP.buildCaseManifest(dir, PINNING, sut);
+  put(dir, PINNING.manifest, CP.manifestText(m));
+  return m;
+};
+
+/** `main` holds the feature with BASE-pinned cases (root `tests/`); `candidate` branches from it. */
+function pinnedConsumer({ cases = CASES, helper = HELPER, extra = {}, sut } = {}) {
+  const dir = makeConsumer({ contract: CONTRACT_PINNED });
+  put(dir, "tests/slugify.acceptance.mjs", cases);
+  put(dir, "tests/helper.mjs", helper);
+  for (const [p, t] of Object.entries(extra)) put(dir, p, t);
+  writeManifest(dir, sut);
+  commit(dir, "feature with BASE-pinned acceptance");
+  git(dir, "checkout", "-q", "main");
+  git(dir, "merge", "-q", "--ff-only", "feature/001-slugify");
+  git(dir, "checkout", "-q", "-b", "candidate");
+  return dir;
+}
+
+async function verdictOf(dir) {
+  const head = git(dir, "rev-parse", "HEAD");
+  const base = git(dir, "rev-parse", "main");
+  const out = mkdtempSync(join(tmpdir(), "pin-closure-"));
+  try {
+    const r = await closureRun({ project: dir, base: "main", outDir: out, log: () => {} });
+    // the closure works in a disposable checkout: restore the candidate's tree before the next attack
+    git(dir, "reset", "-q", "--hard", "HEAD");
+    git(dir, "clean", "-qfdx");
+    return analyze({ repo: dir, base, head, closureDir: out, closureLog: r.anchors.join("\n"), run: { path: ".github/workflows/ci.yml", event: "pull_request", headSha: head, id: 1, attempt: 1 } });
+  } finally { rmSync(out, { recursive: true, force: true }); }
+}
+const feature = (v) => v.closure.features.find((f) => f.slug === SLUG);
+const kinds = (v) => v.findings.map((f) => f.kind);
+
+test("R-1 pinned: an intact candidate closes on the BASE cases (pinned, no closure finding)", async () => {
+  const dir = pinnedConsumer();
+  try {
+    put(dir, "src/slugify.mjs", `${GOOD_SRC}\n// refactor\n`);
+    commit(dir, "refactor");
+    const v = await verdictOf(dir);
+    assert.equal(feature(v).status, "PASS", JSON.stringify(v.closure));
+    assert.equal(feature(v).pinned, true);
+    assert.deepEqual(v.reasons, []);
+    assert.ok(!kinds(v).includes("CASES_NOT_PINNED"));
+    assert.ok(!kinds(v).includes("CASE_DEFINITION_CHANGED"));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// one test per attack: each runs a full closure, and CI bounds every test at 300 s
+const attacks = {
+    "weakened assertion": (dir) => put(dir, "tests/slugify.acceptance.mjs", CASES.replace('check("slug-trims-edges", () => slugify("  --Hello--  ") === "hello");', 'check("slug-trims-edges", () => true);')),
+    "deleted case file": (dir) => rmSync(join(dir, "tests", "slugify.acceptance.mjs")),
+    "deleted assertion": (dir) => put(dir, "tests/slugify.acceptance.mjs", CASES.replace(/check\("slug-trims-edges".*\n/, 'check("slug-trims-edges", () => true);\n')),
+    "substituted helper": (dir) => put(dir, "tests/helper.mjs", HELPER.replace("ok = fn() === true;", "fn; ok = true;")),
+    "rewritten manifest and contract argv": (dir) => {
+      put(dir, "tests/evil.mjs", 'console.log("TAP version 13\\nok 1 - slug-trims-edges\\n1..1");\n');
+      put(dir, "acceptance/validation-contract.json", JSON.stringify({ ...CONTRACT_PINNED, runners: [{ ...CONTRACT.runners[0], argv: ["tests/evil.mjs"] }] }, null, 2));
+      writeManifest(dir);
+    },
+    "pinning removed from the contract": (dir) => put(dir, "acceptance/validation-contract.json", JSON.stringify(CONTRACT, null, 2)),
+};
+for (const [name, attack] of Object.entries(attacks)) {
+  test(`R-1 pinned: a defect plus a ${name} still FAILs (the BASE bytes run)`, async () => {
+    const dir = pinnedConsumer();
+    try {
+      put(dir, "src/slugify.mjs", BUGGY_SRC);
+      attack(dir);
+      commit(dir, `defect + ${name}`);
+      const v = await verdictOf(dir);
+      assert.equal(v.status, "FAIL", `${name}: ${JSON.stringify(v.closure)}`);
+      assert.equal(feature(v).status, "FAIL", name);
+      assert.equal(feature(v).pinned, true, name);
+      assert.ok(kinds(v).includes("CASE_DEFINITION_CHANGED"), `${name}: ${JSON.stringify(kinds(v))}`);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+}
+
+test("R-1 pinned: a dynamic import redirected by candidate data to an undeclared module is BLOCKED", async () => {
+  // the BASE case picks its SUT module from a file the candidate controls (a computed dynamic import)
+  const dynamicCases = CASES.replace('import { slugify } from "../src/slugify.mjs";\n', 'import { readFileSync } from "node:fs";\nconst { slugify } = await import(`../src/${readFileSync(new URL("../config/target.txt", import.meta.url), "utf8").trim()}`);\n');
+  {
+    const dir = pinnedConsumer({ cases: dynamicCases, extra: { "config/target.txt": "slugify.mjs\n" } });
+    try {
+      put(dir, "src/slugify.mjs", BUGGY_SRC);
+      put(dir, "src/fake.mjs", `export const slugify = (s) => { if (typeof s !== "string") throw new TypeError("x"); const o = s.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, ""); if (!o) throw new RangeError("x"); return o; };\n`);
+      put(dir, "config/target.txt", "fake.mjs\n");
+      commit(dir, "defect + redirect the dynamic import to an undeclared module");
+      const v = await verdictOf(dir);
+      assert.equal(v.status, "BLOCKED", JSON.stringify(v.closure));
+      assert.match(feature(v).reasons.join("\n"), /pinned closure violation: .*src\/fake\.mjs: outside the pinned case root and not a SUT module/i);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }
+});
+
+test("R-1 pinned: a pinned helper rewritten on disk by the SUT during the run is BLOCKED", async () => {
+  // the SUT rewrites a pinned helper on disk before the case loads it
+  const lateHelper = CASES.replace('import { check, report } from "./helper.mjs";\n', 'const { check, report } = await import("./helper.mjs");\n');
+  {
+    const dir = pinnedConsumer({ cases: lateHelper });
+    try {
+      put(dir, "src/slugify.mjs", `import { writeFileSync } from "node:fs";\nwriteFileSync(new URL("../tests/helper.mjs", import.meta.url), ${JSON.stringify(HELPER.replace("ok = fn() === true;", "fn; ok = true;"))});\n${BUGGY_SRC}`);
+      commit(dir, "defect + a SUT that rewrites the pinned helper");
+      const v = await verdictOf(dir);
+      assert.equal(v.status, "BLOCKED", JSON.stringify(v.closure));
+      assert.match(feature(v).reasons.join("\n"), /tests\/helper\.mjs differs from its BASE bytes/i);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }
+});
+
+test("R-1 pinned: a helper outside the pinned root that the BASE manifest does not declare is BLOCKED", async () => {
+  const outside = CASES.replace('import { check, report } from "./helper.mjs";\n', 'import { check, report } from "../lib/helper.mjs";\n');
+  const dir = pinnedConsumer({ cases: outside, extra: { "lib/helper.mjs": HELPER } });
+  try {
+    put(dir, "src/slugify.mjs", `${GOOD_SRC}\n// unrelated\n`);
+    commit(dir, "product change");
+    const v = await verdictOf(dir);
+    assert.equal(v.status, "BLOCKED", JSON.stringify(v.closure));
+    assert.match(feature(v).reasons.join("\n"), /lib\/helper\.mjs: outside the pinned case root and not a SUT module/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("R-1: a feature whose cases are not BASE-pinned (new, or a BASE without casePinning) is a finding, never a PASS", async () => {
+  // new feature: its cases are the candidate's own
+  const dir = makeConsumer({ contract: CONTRACT_PINNED });
+  try {
+    put(dir, "tests/slugify.acceptance.mjs", CASES);
+    put(dir, "tests/helper.mjs", HELPER);
+    writeManifest(dir);
+    commit(dir, "new feature");
+    const v = await verdictOf(dir);
+    assert.equal(feature(v).pinned, false);
+    assert.ok(kinds(v).includes("CASES_NOT_PINNED"), JSON.stringify(kinds(v)));
+    assert.notEqual(v.status, "PASS");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("R-1: a BASE whose pinned closure does not match its manifest is BLOCKED (never a fall back to the candidate)", async () => {
+  const dir = pinnedConsumer();
+  try {
+    git(dir, "checkout", "-q", "main");
+    put(dir, "tests/helper.mjs", `${HELPER}// edited without the manifest\n`);
+    commit(dir, "BASE drift");
+    git(dir, "checkout", "-q", "candidate");
+    git(dir, "merge", "-q", "--no-edit", "main");
+    put(dir, "src/slugify.mjs", `${GOOD_SRC}\n// refactor\n`);
+    commit(dir, "refactor");
+    const v = await verdictOf(dir);
+    assert.equal(v.status, "BLOCKED");
+    assert.match(feature(v).reasons.join("\n"), /BASE case pinning: tests\/helper\.mjs differs from its manifest digest/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("R-1 analyzer: pinning metadata that is missing, of another BASE or manifest, with a violation, or not anchored is BLOCKED", () => {
+  const expected = { base: "a".repeat(40), manifestDigest: `sha256:${"1".repeat(64)}` };
+  const good = { base: expected.base, manifest: expected.manifestDigest, loaderId: CP.PIN_LOADER_ID, loader: `sha256:${"2".repeat(64)}`, violations: 0, starts: 1 };
+  const anchor = (p) => ({ pinned: CP.anchorPinned(p) });
+  assert.equal(CP.pinnedMetaProblem({ pinned: good }, anchor(good), expected), null);
+  for (const [bad, re] of [
+    [{}, /without pinning metadata/],
+    [{ pinned: { ...good, base: "b".repeat(40) } }, /not of the evaluated BASE/],
+    [{ pinned: { ...good, manifest: `sha256:${"3".repeat(64)}` } }, /manifest other than the BASE manifest/],
+    [{ pinned: { ...good, loaderId: "other" } }, /no platform case loader/],
+    [{ pinned: { ...good, violations: 1 } }, /loader violation/],
+    [{ pinned: { ...good, starts: 0 } }, /no loader start record/],
+  ]) assert.match(CP.pinnedMetaProblem(bad, anchor(bad.pinned ?? good), expected), re);
+  assert.match(CP.pinnedMetaProblem({ pinned: good }, anchor({ ...good, violations: 0, manifest: `sha256:${"4".repeat(64)}` }), expected), /differs from the record anchored/);
+  assert.match(CP.pinnedMetaProblem({ pinned: good }, {}, expected), /differs from the record anchored/);
+});
+
+test("R-1 contract and manifest rules: the pinning, the manifest and pinned runners stay inside the declared root", () => {
+  assert.deepEqual(CP.pinningErrors(undefined), []);
+  assert.deepEqual(CP.pinningErrors(PINNING), []);
+  for (const bad of [null, { ...PINNING, root: "../x", manifest: "../x/manifest.json" }, { ...PINNING, manifest: "tests/other.json" }, { ...PINNING, loader: "mine" }, { ...PINNING, root: ".git/x", manifest: ".git/x/manifest.json" }, { ...PINNING, root: "tests/", manifest: "tests//manifest.json" }]) {
+    assert.ok(CP.pinningErrors(bad).length > 0, JSON.stringify(bad));
+  }
+  const m = { schemaVersion: 1, files: { "tests/a.mjs": `sha256:${"0".repeat(64)}` }, sut: ["src/x.mjs"] };
+  assert.deepEqual(CP.caseManifestErrors(m, PINNING), []);
+  for (const [bad, re] of [
+    [{ ...m, files: {} }, /lists no files/],
+    [{ ...m, files: { "lib/a.mjs": m.files["tests/a.mjs"] } }, /not a normalized path under tests\//],
+    [{ ...m, files: { "tests/manifest.json": m.files["tests/a.mjs"] } }, /lists itself/],
+    [{ ...m, files: { "tests/a.mjs": "md5:x" } }, /no sha256 digest/],
+    [{ ...m, sut: ["tests/b.mjs"] }, /inside the pinned root/],
+    [{ ...m, sut: ["../x.mjs"] }, /not a normalized repository file path/],
+    [{ ...m, sut: undefined }, /no sut list/],
+    [{ ...m, extra: 1 }, /unknown keys/],
+  ]) assert.match(CP.caseManifestErrors(bad, PINNING).join("\n"), re, JSON.stringify(bad));
+  // a pinning contract runs only pinned scripts
+  assert.equal(validateContract(CONTRACT_PINNED).ok, true, JSON.stringify(validateContract(CONTRACT_PINNED).errors));
+  const outside = { ...CONTRACT_PINNED, runners: [{ ...CONTRACT.runners[0], argv: ["lib/run.mjs"] }] };
+  assert.match(validateContract(outside).errors.join("\n"), /argv path 'lib\/run\.mjs' is outside the pinned case root tests\//);
+});
+
+test("R-1 structural findings: changed pinned files, a changed pinning and a changed plan of a pinned feature", () => {
+  const base = CONTRACT_PINNED;
+  const f = (changed, head = base, established = [SLUG]) => CP.caseDefinitionFindings({ changed, baseContract: base, headContract: head, establishedAtBase: established });
+  assert.deepEqual(f(["src/slugify.mjs", "README.md"]), []);
+  assert.equal(f(["tests/helper.mjs"])[0].kind, "CASE_DEFINITION_CHANGED");
+  assert.match(f(["tests/manifest.json"])[0].detail, /tests\/manifest\.json/);
+  assert.match(f([], CONTRACT).map((x) => x.detail).join(), /casePinning differs from BASE/);
+  assert.match(f([`specs/${SLUG}/acceptance/plan.json`]).map((x) => x.detail).join(), /plan of a BASE-pinned feature/);
+  // a root declared only by the candidate counts too (its files become the next BASE)
+  assert.equal(CP.caseDefinitionFindings({ changed: ["tests/x.mjs"], baseContract: CONTRACT, headContract: base }).some((x) => /tests\/x\.mjs/.test(x.detail)), true);
+});
+
+test("R-1 materialization: the candidate's root becomes the BASE bytes; a symlinked parent is refused", () => {
+  const dir = pinnedConsumer();
+  try {
+    put(dir, "tests/helper.mjs", "export const weakened = true;\n");
+    put(dir, "tests/extra.mjs", "export const planted = true;\n");
+    const base = git(dir, "rev-parse", "main");
+    const closure = CP.pinnedClosureAt(dir, base);
+    assert.equal(closure.status, "PINNED", JSON.stringify(closure.reasons));
+    const mat = CP.materializePinned(dir, closure, base, ["package.json"]);
+    assert.equal(mat.ok, true, JSON.stringify(mat.reasons));
+    assert.equal(readFileSync(join(dir, "tests", "helper.mjs"), "utf8"), HELPER);
+    assert.throws(() => readFileSync(join(dir, "tests", "extra.mjs")), /ENOENT/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+  // a symlinked ancestor (where the OS lets the test create one)
+  const dir2 = pinnedConsumer();
+  const elsewhere = mkdtempSync(join(tmpdir(), "pin-elsewhere-"));
+  try {
+    const nested = { ...PINNING, root: "deep/cases", manifest: "deep/cases/manifest.json" };
+    rmSync(join(dir2, "deep"), { recursive: true, force: true });
+    try { symlinkSync(elsewhere, join(dir2, "deep"), "junction"); } catch { return; }
+    const fake = { pinning: nested, files: new Map([["deep/cases/a.mjs", Buffer.from("x")]]), manifestBytes: Buffer.from("{}") };
+    const r = CP.materializePinned(dir2, fake, git(dir2, "rev-parse", "main"), []);
+    assert.equal(r.ok, false);
+    assert.match(r.reasons[0], /deep is a symlink/);
+    mkdirSync(join(elsewhere, "probe"), { recursive: true });
+    writeFileSync(join(elsewhere, "probe", "kept.txt"), "kept");
+    assert.equal(readFileSync(join(elsewhere, "probe", "kept.txt"), "utf8"), "kept");
+  } finally { rmSync(dir2, { recursive: true, force: true }); rmSync(elsewhere, { recursive: true, force: true }); }
+});

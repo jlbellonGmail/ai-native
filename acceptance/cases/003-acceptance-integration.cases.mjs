@@ -11,7 +11,7 @@ import { acceptanceFindingsAgainstBase } from "../../runtime/policy/hitl.mjs";
 import { deriveReviewOutcome } from "../../runtime/circuit/independent-review.mjs";
 import { admitSource, loadUpgradeMatrix } from "../../runtime/bootstrap/upgrade-matrix.mjs";
 import { sha256Hex } from "../../runtime/acceptance/impact.mjs";
-import { makeConsumer, put, git, buildPlan, SLUG, GOOD_SRC } from "../../runtime/acceptance/acceptance.fixture.mjs";
+import { makeConsumer, put, git, buildPlan, SLUG, GOOD_SRC } from "./support/consumer-fixture.mjs";
 import { runCases } from "./harness.mjs";
 
 const ROOT = fileURLToPath(new URL("../../", import.meta.url));
@@ -161,18 +161,18 @@ await runCases([
     assert.match(pilot.PG_IMAGE, /^postgres:16-alpine@sha256:[0-9a-f]{64}$/);
   }],
   // third review R6: AC-5 preservation, rollback and idempotence for every admitted source, through the real upgrade
-  // engine (the lifecycle suite's per-source tests, run here and read from their TAP output)
+  // engine (the lifecycle suite's per-source tests, pinned in acceptance/cases/support/, run here and read from their TAP output)
   ["I-16", () => {
-    const r = spawnSync(process.execPath, ["--test", "--test-reporter=tap", "--test-name-pattern=v4\\.1\\.0: owned files preserved|v4\\.0\\.0 -> v4\\.1\\.0 is rejected", "runtime/cli/ai-native-lifecycle.test.mjs"], { cwd: ROOT, encoding: "utf8", timeout: 600000, maxBuffer: 32 * 1024 * 1024 });
+    const r = spawnSync(process.execPath, ["--test", "--test-reporter=tap", "--test-name-pattern=v4\\.1\\.0: owned files preserved|v4\\.0\\.0 -> v4\\.1\\.0 is rejected", "acceptance/cases/support/upgrade-lifecycle.suite.mjs"], { cwd: ROOT, encoding: "utf8", timeout: 600000, maxBuffer: 32 * 1024 * 1024 });
     assert.equal(r.status, 0, String(r.stdout).slice(-800));
     for (const source of ["v4.0.1", "v4.0.2", "v3.4.2", "v3.4.3"]) assert.match(r.stdout, new RegExp(`^ok \\d+ - UPGRADE ${source.replaceAll(".", "\\.")} -> v4\\.1\\.0: owned files preserved, drift kept and reported, failure rolls back, second run idempotent`, "m"), source);
     assert.match(r.stdout, /^ok \d+ - UPGRADE v4\.0\.0 -> v4\.1\.0 is rejected before any file, index or cache write/m);
     assert.doesNotMatch(r.stdout, /^not ok /m);
   }],
   // RF-22 / AC-7 (audit F-006): `ai-native rollback` through the real bootstrap engine (the bootstrap suite's RF-22
-  // tests, run here and read from their TAP output)
+  // tests, pinned in acceptance/cases/support/, run here and read from their TAP output)
   ["I-17", () => {
-    const r = spawnSync(process.execPath, ["--test", "--test-reporter=tap", "--test-name-pattern=^RF-22: (rollback after an upgrade keeps|canonical\\(\\) of a lock|canonical\\(\\) keeps every property)", "runtime/bootstrap/bootstrap.test.mjs"], { cwd: ROOT, encoding: "utf8", timeout: 300000, maxBuffer: 32 * 1024 * 1024 });
+    const r = spawnSync(process.execPath, ["--test", "--test-reporter=tap", "--test-name-pattern=^RF-22: (rollback after an upgrade keeps|canonical\\(\\) of a lock|canonical\\(\\) keeps every property)", "acceptance/cases/support/rf22-rollback.suite.mjs"], { cwd: ROOT, encoding: "utf8", timeout: 300000, maxBuffer: 32 * 1024 * 1024 });
     assert.equal(r.status, 0, String(r.stdout).slice(-800));
     assert.match(r.stdout, /^ok \d+ - RF-22: rollback after an upgrade keeps productDir, governance and every non-platform lock field$/m);
     assert.match(r.stdout, /^ok \d+ - RF-22: canonical\(\) of a lock without productDir\/governance is byte-identical to the previous serialization$/m);
@@ -180,7 +180,7 @@ await runCases([
     assert.doesNotMatch(r.stdout, /^not ok /m);
   }],
   ["I-18", () => {
-    const r = spawnSync(process.execPath, ["--test", "--test-reporter=tap", "--test-name-pattern=^RF-22: rollback refuses a lock outside the schema", "runtime/bootstrap/bootstrap.test.mjs"], { cwd: ROOT, encoding: "utf8", timeout: 300000, maxBuffer: 32 * 1024 * 1024 });
+    const r = spawnSync(process.execPath, ["--test", "--test-reporter=tap", "--test-name-pattern=^RF-22: rollback refuses a lock outside the schema", "acceptance/cases/support/rf22-rollback.suite.mjs"], { cwd: ROOT, encoding: "utf8", timeout: 300000, maxBuffer: 32 * 1024 * 1024 });
     assert.equal(r.status, 0, String(r.stdout).slice(-800));
     assert.match(r.stdout, /^ok \d+ - RF-22: rollback refuses a lock outside the schema without touching the lock or the cache state$/m);
     assert.doesNotMatch(r.stdout, /^not ok /m);
