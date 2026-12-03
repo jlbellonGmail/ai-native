@@ -99,12 +99,16 @@ A consumer without a validation contract gets `BLOCKED` with an actionable diagn
   * a `pull_request` rule with `require_code_owner_review`, at least one approval and
     `dismiss_stale_reviews_on_push`, so an owner's approval of one caller edit does not survive a rewrite;
   * a CODEOWNERS file at the target tip that gives owners to the caller workflow, to every other workflow and to a
-    new file under `.github/workflows/` of either extension (`.yml`, `.yaml`; an unowned workflow could post the same
-    required check name), with no owner-less line that may match a file there (checked conservatively: any wildcard
-    that can reach one counts, wherever the line is), and to every
+    new file under `.github/workflows/` whatever its name (an unowned workflow could post the same required check
+    name). New names are checked structurally, not by sample names: a line WITH owners must cover every file in
+    that directory, in one of a closed list of forms (`/.github/workflows/`, `/.github/workflows/*`, `/.github/`,
+    `*`, `**` and equivalents; per-extension rules such as `*.yml` do not count), and no LATER line without owners
+    may match a `.yml`/`.yaml` file there (checked conservatively: any wildcard that can reach one counts). Under
+    the last-match rule the owner of any such file is then that line or a later one with owners. And to every
     CODEOWNERS location (`.github/`, root, `docs/`), so an unowned higher-priority file cannot be added unreviewed.
     The file in use is the first regular file of one successful tree listing (a directory at a higher-priority
-    path is not one); a failed listing or an unreadable file is BLOCKED;
+    path is skipped); a failed listing, an unreadable file, or a symlink or submodule at the first existing
+    location is BLOCKED (never parsed, never a fall-through to a lower-priority file);
   * no error in GitHub's own CODEOWNERS validation of the evaluated tip (an owner without write access is one);
   * an approver who is a required User reviewer of the Environment as the repository settings report it, not only
     a login of the caller's `acceptance-reviewers` input.

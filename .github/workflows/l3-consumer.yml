@@ -132,7 +132,9 @@ jobs:
           test -f consumer/ai-native.lock.json || { echo "::error::ai-native.lock.json not found: this repository is not adopted"; exit 1; }
           # absence is checked explicitly: any other git failure must stop the job, not silently pick the PR-controlled lock
           [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::no base snapshot"; exit 1; }
-          if git -C consumer cat-file -e "$BASE_SHA:ai-native.lock.json" 2>/dev/null; then
+          # absence comes from a listing of the base snapshot: a git failure stops the job (set -e), never a fallback
+          lock_entry=$(git -C consumer ls-tree "$BASE_SHA" -- ai-native.lock.json)
+          if [ -n "$lock_entry" ]; then
             git -C consumer show "$BASE_SHA:ai-native.lock.json" > "$RUNNER_TEMP/base.lock.json"
           else
             rm -f "$RUNNER_TEMP/base.lock.json"
