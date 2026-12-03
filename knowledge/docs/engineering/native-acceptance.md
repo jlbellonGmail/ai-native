@@ -99,8 +99,8 @@ A consumer without a validation contract gets `BLOCKED` with an actionable diagn
   * a `pull_request` rule with `require_code_owner_review`, at least one approval and
     `dismiss_stale_reviews_on_push`, so an owner's approval of one caller edit does not survive a rewrite;
   * a CODEOWNERS file at the target tip that gives owners to the caller workflow, to every other workflow and to a
-    new file under `.github/workflows/` whatever its name (an unowned workflow could post the same required check
-    name). New names are checked structurally, not by sample names: a line WITH owners must cover every file in
+    new runnable workflow file (`.yml`/`.yaml`) directly under `.github/workflows/`, whatever its name (an unowned
+    workflow could post the same required check name). New names are checked structurally, not by sample names: a line WITH owners must cover every file in
     that directory, in one of a closed list of forms (`/.github/workflows/`, `/.github/workflows/*`, `/.github/`,
     `*`, `**` and equivalents; per-extension rules such as `*.yml`, and directory-only wildcard forms such as
     `/.github/workflows/*/`, which match subdirectories, do not count), and no LATER line without owners

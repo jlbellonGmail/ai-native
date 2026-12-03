@@ -508,7 +508,7 @@ test("workflows: merge-gate and l3-consumer pass the target tip, the target rule
   }
   // a git failure must stop the step: strict mode on, never switched off (Codex review of 50e870c)
   assert.match(stepOf("Read the locks and pick the trust root (base lock first, then the head lock)"), /\n        run: \|\n          set -euo pipefail\n/);
-  assert.doesNotMatch(stepOf("Read the locks and pick the trust root (base lock first, then the head lock)"), /errexit|\bset\s+\S*\+|\|\| true/);
+  assert.doesNotMatch(stepOf("Read the locks and pick the trust root (base lock first, then the head lock)"), /errexit|\bset\b[^\n]*\+|\|\| true/);
   assert.match(stepOf("Read the locks and pick the trust root (base lock first, then the head lock)"), /lock_entry=\$\(git -C consumer ls-tree "\$BASE_SHA" -- ai-native\.lock\.json\)\n          if \[ -n "\$lock_entry" \]; then\n            git -C consumer show "\$BASE_SHA:ai-native\.lock\.json"/);
   assert.match(stepOf("L3 consumer gate"), /--base "\$BASE_SHA" --require-base/);
   assert.match(l3, /git -C consumer show "\$BASE_SHA:ai-native\.lock\.json"/);
@@ -679,4 +679,9 @@ test("R-3 (Codex review of 5e7f0d2): CODEOWNERS outside the canonical subset is 
   assert.equal(attack.ok, false);
   // a non-canonical file is not interpreted: the only CODEOWNERS reason is the canonical one
   assert.deepEqual(attack.reasons.filter((r) => /CODEOWNERS \(/.test(r)).map((r) => /outside the canonical subset/.test(r)), [true]);
+  // and where continued matching WOULD add reasons (no owner for the caller, the workflows or the locations), there
+  // are none: the file is not interpreted at all (Codex review of b1beaa9)
+  const alone = targetProtection({ rules: strictRules(CTX), requiredContext: CTX, mode: "consumer", callerPath: CALLER, codeowners: { path: "CODEOWNERS", text: "/**CODEOWNERS @acme/devs\n" }, codeownersErrors: NO_ERRORS, workflowFiles: WORKFLOWS });
+  assert.equal(alone.ok, false);
+  assert.deepEqual(alone.reasons, [alone.reasons.find((r) => /outside the canonical subset/.test(r))]);
 });
