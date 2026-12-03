@@ -185,7 +185,7 @@ test("l3-consumer.yml trust root: platform repo fixed, base lock first, history 
   assert.match(yml, /merge-base --is-ancestor "\$COMMIT" "origin\/\$default"/, "the platform commit must be on the default branch");
   assert.match(yml, /--require-base/);
   assert.doesNotMatch(yml, /\|\| true/, "no step may swallow a failure");
-  assert.doesNotMatch(yml, /set \+[a-z]*e|\+o\s+errexit|noerrexit/, "no step may switch strict mode off (Codex review of e3badef)");
+  assert.doesNotMatch(yml, /set \+[a-z]*e|\+o\s+["']?errexit|noerrexit/, "no step may switch strict mode off (Codex review of e3badef)");
   assert.match(yml, /persist-credentials: false/);
   assert.doesNotMatch(yml, /pull_request_target/);
   assert.match(yml, /permissions:\n  contents: read/);

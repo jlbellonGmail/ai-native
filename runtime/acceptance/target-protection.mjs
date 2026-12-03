@@ -130,6 +130,28 @@ export function mayMatchWorkflow(raw) {
   return true; // `.github` or `.github/workflows` itself: everything below
 }
 
+/**
+ * The first CODEOWNERS line outside the canonical subset this gate can verify, or null. Parity with GitHub's own
+ * parser cannot be proven for arbitrary text (Codex reviews of e3badef and 5e7f0d2: an escape, a U+2028 inside an
+ * inline comment, repeated slashes), so the consumer precondition is a CLOSED grammar instead: printable ASCII, tab
+ * and space only; a pattern with no escape `\`, no character range `[ ]` and no leading `!` (GitHub documents all
+ * three as unsupported in CODEOWNERS) and no repeated `/`. Anything else is BLOCKED, never interpreted.
+ */
+export function nonCanonicalLine(text) {
+  const lines = String(text ?? "").split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].endsWith("\r") ? lines[i].slice(0, -1) : lines[i];
+    if (/[^\t\x20-\x7e]/.test(line)) return { line: i + 1, reason: "a character outside printable ASCII, tab and space" };
+    const t = line.replace(/(^|[\t ])#.*$/, "").trim();
+    if (!t) continue;
+    const pattern = t.split(/[\t ]+/)[0];
+    if (/[\\[\]]/.test(pattern)) return { line: i + 1, reason: "an escape or a character range in the pattern" };
+    if (pattern.startsWith("!")) return { line: i + 1, reason: "a negated pattern" };
+    if (pattern.includes("//")) return { line: i + 1, reason: "a repeated '/' in the pattern" };
+  }
+  return null;
+}
+
 /** CODEOWNERS lines in order: { pattern, owned } (owned = at least one valid owner token). */
 export function codeownersLines(text) {
   const out = [];
@@ -176,6 +198,8 @@ export function targetProtection({ rules, requiredContext, mode, callerPath = nu
     if (codeowners && CODEOWNERS_PATHS.includes(codeowners.path) && typeof codeowners.text !== "string") reasons.push(`the CODEOWNERS file GitHub uses at the target tip (${codeowners.path}) could not be read: its coverage cannot be verified (R-3)`);
     else if (!codeowners || typeof codeowners.text !== "string" || !CODEOWNERS_PATHS.includes(codeowners.path)) reasons.push(`no CODEOWNERS file at the target branch tip (${CODEOWNERS_PATHS.join(", ")}) (R-3)`);
     else {
+      const odd = nonCanonicalLine(codeowners.text);
+      if (odd) reasons.push(`CODEOWNERS (${codeowners.path}) at the target tip has ${odd.reason} on line ${odd.line}: outside the canonical subset this gate verifies (printable ASCII; no escape, range, negation or repeated '/'), so its ownership cannot be verified (R-3)`);
       if (callerPath && !codeownersFor(codeowners.text, callerPath).length) reasons.push(`CODEOWNERS (${codeowners.path}) at the target tip assigns no owner to ${callerPath} (R-3)`);
       // every location, not only the file in use: an unowned higher-priority location could be added unreviewed
       for (const p of CODEOWNERS_PATHS) if (!codeownersFor(codeowners.text, p).length) reasons.push(`CODEOWNERS (${codeowners.path}) at the target tip assigns no owner to ${p} (R-3)`);

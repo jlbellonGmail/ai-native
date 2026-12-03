@@ -105,7 +105,10 @@ A consumer without a validation contract gets `BLOCKED` with an actionable diagn
     `*`, `**` and equivalents; per-extension rules such as `*.yml`, and directory-only wildcard forms such as
     `/.github/workflows/*/`, which match subdirectories, do not count), and no LATER line without owners
     may match a `.yml`/`.yaml` file there (checked conservatively: any wildcard that can reach one counts, and so
-    does any pattern the local matcher does not interpret, such as an escape `\` or a leading `!`). Under
+    does any pattern the local matcher does not interpret). The file must also stay in a canonical subset the
+    gate can verify: printable ASCII, tab and space only; no escape `\`, character range `[ ]` or leading `!`
+    (GitHub documents all three as unsupported) and no repeated `/`. Any other line is BLOCKED, never interpreted,
+    because parity with GitHub's parser cannot be proven for arbitrary text. Under
     the last-match rule the owner of any such file is then that line or a later one with owners. And to every
     CODEOWNERS location (`.github/`, root, `docs/`), so an unowned higher-priority file cannot be added unreviewed.
     The file in use is the first regular file of one successful tree listing (a directory at a higher-priority

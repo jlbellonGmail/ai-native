@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { analyze } from "./verdict.mjs";
 import { closureRun } from "./ci-closure.mjs";
 import { caseSurface, caseSurfaceReport, caseFindings, caseImplementationFindings, repoPath, MAX_FILES, hasComputedImport } from "./case-surface.mjs";
-import { codeownersFor, codeownersPattern, targetProtection, mayMatchWorkflow, coversAllWorkflows, workflowOwnershipGap } from "./target-protection.mjs";
+import { codeownersFor, codeownersPattern, targetProtection, mayMatchWorkflow, coversAllWorkflows, workflowOwnershipGap, nonCanonicalLine } from "./target-protection.mjs";
 import { makeConsumer, git, put, BUGGY_SRC, GOOD_SRC, CONTRACT } from "./acceptance.fixture.mjs";
 
 const CALLER = ".github/workflows/l3.yml";
@@ -508,7 +508,7 @@ test("workflows: merge-gate and l3-consumer pass the target tip, the target rule
   }
   // a git failure must stop the step: strict mode on, never switched off (Codex review of 50e870c)
   assert.match(stepOf("Read the locks and pick the trust root (base lock first, then the head lock)"), /\n        run: \|\n          set -euo pipefail\n/);
-  assert.doesNotMatch(stepOf("Read the locks and pick the trust root (base lock first, then the head lock)"), /set \+[a-z]*e|set \+o\s+errexit|\+o\s+errexit|noerrexit|\|\| true/);
+  assert.doesNotMatch(stepOf("Read the locks and pick the trust root (base lock first, then the head lock)"), /set \+[a-z]*e|\+o\s+["']?errexit|noerrexit|\|\| true/);
   assert.match(stepOf("Read the locks and pick the trust root (base lock first, then the head lock)"), /lock_entry=\$\(git -C consumer ls-tree "\$BASE_SHA" -- ai-native\.lock\.json\)\n          if \[ -n "\$lock_entry" \]; then\n            git -C consumer show "\$BASE_SHA:ai-native\.lock\.json"/);
   assert.match(stepOf("L3 consumer gate"), /--base "\$BASE_SHA" --require-base/);
   assert.match(l3, /git -C consumer show "\$BASE_SHA:ai-native\.lock\.json"/);
@@ -643,5 +643,28 @@ test("R-3 in the analyzer (Codex review of e2d35d3): a symlink or submodule at a
       const platform = analyze({ repo: dir, base: tip, head: tip, closureWorkflow: CALLER, protection: { rules: strictRules("ai-native/merge-gate"), requiredContext: "ai-native/merge-gate", mode: "platform", appId: APP, expectedBaseTip: tip } });
       assert.deepEqual(platform.reasons.filter((r) => /R-[23]/.test(r)), [], kind);
     } finally { rmSync(dir, { recursive: true, force: true }); }
+  }
+});
+
+test("R-3 (Codex review of 5e7f0d2): CODEOWNERS outside the canonical subset is BLOCKED, never interpreted", () => {
+  const consumer = (text) => targetProtection({ rules: strictRules(CTX), requiredContext: CTX, mode: "consumer", callerPath: CALLER, codeowners: { path: ".github/CODEOWNERS", text }, codeownersErrors: NO_ERRORS, workflowFiles: WORKFLOWS });
+  const good = "# owners\n/.github/CODEOWNERS @acme/devs\n/CODEOWNERS @acme/devs\n/docs/ @acme/devs\n/.github/workflows/ @acme/devs # CI\r\n";
+  assert.deepEqual(consumer(good), { ok: true, reasons: [] });
+  assert.equal(nonCanonicalLine(good), null);
+  for (const [line, re] of [
+    // a U+2028 inside an inline comment exposed an owner token to the local parser: the rule looked owned
+    ["z*.yml # note @acme/devs", /outside printable ASCII/],
+    ["z*.yml @acme/devs", /outside printable ASCII/],
+    ["/.github/workflows/new\\.yml", /escape or a character range/],
+    ["/.github/workflows/[a-z]*.yml", /escape or a character range/],
+    ["!/.github/workflows/x.yml", /negated pattern/],
+    ["//.github/workflows/ @acme/devs", /repeated '\/'/],
+    ["/.github//workflows/ @acme/devs", /repeated '\/'/],
+    ["z*.yml\v@acme/devs", /outside printable ASCII/],
+  ]) {
+    const t = consumer(`${good}${line}\n`);
+    assert.equal(t.ok, false, JSON.stringify(line));
+    assert.match(t.reasons.join("\n"), re, JSON.stringify(line));
+    assert.match(t.reasons.join("\n"), /on line 6: outside the canonical subset/, JSON.stringify(line));
   }
 });
