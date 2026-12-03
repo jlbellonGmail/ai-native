@@ -46,7 +46,7 @@ export function codeownersPattern(raw) {
   // GitHub: a single-level wildcard in the last segment (`/docs/*`) matches the files directly there, not deeper
   // ones; a literal last segment also matches everything below a directory of that name
   const lastWild = /[*?]/.test(p.split("/").at(-1)) && !p.endsWith("**");
-  return new RegExp(`^${anchored ? "" : "(?:.*/)?"}${body}${dirOnly ? "/.*" : lastWild ? "" : "(?:/.*)?"}$`);
+  return new RegExp(`^${anchored ? "" : "(?:.*/)?"}${body}${dirOnly ? "/.*" : lastWild ? "" : "(?:/.*)?"}$`, "s");
 }
 
 /** The owners of `path` under GitHub's rule (the LAST matching line wins; a line without owners unsets them). */
@@ -94,11 +94,17 @@ const segmentsOf = (raw) => {
 // each entry checked against codeownersPattern in the tests; anything else does not count as covering (fail closed)
 const COVER_UNANCHORED = new Set(["*", "**", ".github", "workflows"]);
 const COVER_ANCHORED = new Set([".github", ".github/workflows", ".github/workflows/*", ".github/workflows/**", ".github/**", "**", "**/*"]);
+// a trailing "/" makes a pattern match DIRECTORIES only: it covers the files of a directory only when that directory is
+// `.github` or `.github/workflows` itself, never for a wildcard last segment (`/.github/workflows/*/` matches the
+// subdirectories, not the workflow files: Codex review of 50e870c)
+const COVER_DIR_UNANCHORED = new Set([".github", "workflows"]);
+const COVER_DIR_ANCHORED = new Set([".github", ".github/workflows"]);
 
 /** Whether a CODEOWNERS pattern matches EVERY file directly under .github/workflows/ (closed list of forms). */
 export function coversAllWorkflows(raw) {
   if (!codeownersPattern(raw)) return false;
-  const { anchored, segs } = segmentsOf(raw);
+  const { anchored, dirOnly, segs } = segmentsOf(raw);
+  if (dirOnly) return anchored ? COVER_DIR_ANCHORED.has(segs.join("/")) : COVER_DIR_UNANCHORED.has(segs[0]);
   return anchored ? COVER_ANCHORED.has(segs.join("/")) : COVER_UNANCHORED.has(segs[0]);
 }
 

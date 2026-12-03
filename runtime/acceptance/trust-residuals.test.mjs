@@ -506,6 +506,9 @@ test("workflows: merge-gate and l3-consumer pass the target tip, the target rule
   for (const name of ["Read the locks and pick the trust root (base lock first, then the head lock)", "L3 consumer gate"]) {
     assert.match(stepOf(name), /\n          BASE_SHA: \$\{\{ steps\.base\.outputs\.base_sha \}\}\n/, name);
   }
+  // a git failure must stop the step: strict mode on, never switched off (Codex review of 50e870c)
+  assert.match(stepOf("Read the locks and pick the trust root (base lock first, then the head lock)"), /\n        run: \|\n          set -euo pipefail\n/);
+  assert.doesNotMatch(stepOf("Read the locks and pick the trust root (base lock first, then the head lock)"), /set \+[a-z]*e|\|\| true|set -o noerrexit/);
   assert.match(stepOf("Read the locks and pick the trust root (base lock first, then the head lock)"), /lock_entry=\$\(git -C consumer ls-tree "\$BASE_SHA" -- ai-native\.lock\.json\)\n          if \[ -n "\$lock_entry" \]; then\n            git -C consumer show "\$BASE_SHA:ai-native\.lock\.json"/);
   assert.match(stepOf("L3 consumer gate"), /--base "\$BASE_SHA" --require-base/);
   assert.match(l3, /git -C consumer show "\$BASE_SHA:ai-native\.lock\.json"/);
@@ -579,10 +582,16 @@ test("R-3 (Codex reviews of c9c829a and e2d35d3): every new workflow name is own
     assert.deepEqual(consumer(`${locations}${safe}`), { ok: true, reasons: [] }, safe);
   }
   // the closed list of covering forms really matches any direct child under codeownersPattern (names of any shape)
-  const names = ["a.yml", "Z.YAML", ".yml", "-x.yaml", "a b.yml", "\u0001.yml", "x", "ü.yml"];
+  const names = ["a.yml", "Z.YAML", ".yml", "-x.yaml", "a b.yml", "\u0001.yml", "x", "ü.yml", "a\nb.yml", "a\rb.yaml", "a b.yml", "a b.yaml"];
   for (const form of ["*", "**", ".github", "workflows", ".github/", "workflows/", "/.github", "/.github/workflows", "/.github/workflows/", "/.github/workflows/*", "/.github/workflows/**", "/.github/**", "/**", "**/*", ".github/workflows", ".github/workflows/*"]) {
     assert.equal(coversAllWorkflows(form), true, form);
     for (const n of names) assert.ok(codeownersPattern(form).test(`.github/workflows/${n}`), `${form} ${n}`);
+  }
+  // directory-only wildcard forms match subdirectories, not the workflow files (Codex review of 50e870c)
+  for (const form of ["/.github/workflows/*/", ".github/workflows/*/", "/.github/workflows/**/", "/.github/**/", "*/", "**/", "/*/", "/**/", "/**/*/"]) {
+    assert.equal(coversAllWorkflows(form), false, form);
+    const t = targetProtection({ rules: strictRules(CTX), requiredContext: CTX, mode: "consumer", callerPath: CALLER, codeowners: { path: ".github/CODEOWNERS", text: `${locations}/.github/workflows/l3.yml @acme/devs\n/.github/workflows/ci.yml @acme/devs\n${form} @acme/devs\n` }, codeownersErrors: NO_ERRORS, workflowFiles: WORKFLOWS });
+    assert.equal(t.ok, false, form);
   }
   for (const form of ["/*", "*.yml", "/.github/workflows/*.y*ml", "/.github/*", "?*", "/.github/workflows/?*", "docs/", "!x"]) assert.equal(coversAllWorkflows(form), false, form);
   assert.equal(workflowOwnershipGap(""), workflowOwnershipGap("# nothing\n"));
