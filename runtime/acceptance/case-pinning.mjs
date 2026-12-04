@@ -72,13 +72,23 @@ export function caseManifestErrors(m, pinning) {
       else if (s === pinning.root || under(pinning.root, s)) errors.push(`case manifest sut entry ${s} is inside the pinned root (pinned files are never SUT)`);
     }
   }
-  const extra = Object.keys(m).filter((k) => !["schemaVersion", "files", "sut"].includes(k));
+  // reads: the SUT artifact paths pinned code may read as data (a directory prefix ends with "/"); everything else of the
+  // candidate's tree it reads is a violation at run time (case-loader.mjs)
+  if (m.reads !== undefined) {
+    if (!Array.isArray(m.reads)) errors.push("the case manifest reads list is not an array");
+    else for (const r of m.reads) {
+      const bare = typeof r === "string" && r.endsWith("/") ? r.slice(0, -1) : r;
+      if (!cleanRepoPath(bare) || /[*?[\]]/.test(String(r))) errors.push(`case manifest reads entry '${String(r).slice(0, 80)}' is not a normalized repository path or directory prefix`);
+      else if (bare === pinning.root || under(pinning.root, bare) || under(bare, pinning.root)) errors.push(`case manifest reads entry ${r} overlaps the pinned root`);
+    }
+  }
+  const extra = Object.keys(m).filter((k) => !["schemaVersion", "files", "sut", "reads"].includes(k));
   if (extra.length) errors.push(`the case manifest has unknown keys: ${extra.join(", ")}`);
   return errors;
 }
 
 /** Builds the manifest of a working tree's case root (the generator; the result is reviewed and committed). */
-export function buildCaseManifest(project, pinning, sut) {
+export function buildCaseManifest(project, pinning, sut, reads = []) {
   const rootAbs = join(project, ...pinning.root.split("/"));
   const files = {};
   const walk = (abs, rel) => {
@@ -92,7 +102,7 @@ export function buildCaseManifest(project, pinning, sut) {
     }
   };
   walk(rootAbs, pinning.root);
-  return { schemaVersion: 1, files, sut: [...new Set(sut)].sort() };
+  return { schemaVersion: 1, files, sut: [...new Set(sut)].sort(), reads: [...new Set(reads)].sort() };
 }
 
 export const manifestText = (m) => `${JSON.stringify(m, null, 2)}\n`;
@@ -196,6 +206,7 @@ export function materializePinned(project, closure, sha, configFiles = []) {
   const same = (a, b) => (process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b);
   if (!same(realpathSync(rootAbs), resolve(rootAbs))) return { ok: false, reasons: ["the pinned case root resolves outside its repository location (symlinked parent)"], configDiffers: [] };
   const configDiffers = [];
+  const materialized = {};
   for (const p of [...new Set(configFiles)].sort()) {
     if (!cleanRepoPath(p)) return { ok: false, reasons: [`configuration file ${String(p).slice(0, 80)} is not a normalized repository path`], configDiffers };
     const abs = join(real, ...p.split("/"));
@@ -206,8 +217,9 @@ export function materializePinned(project, closure, sha, configFiles = []) {
     // absent at BASE: whatever the candidate put there is removed (a non-file entry too)
     if (b.absent) { if (cur !== null) configDiffers.push(p); rmSync(abs, { recursive: true, force: true }); continue; }
     if (cur === null || !cur.equals(b.bytes)) { configDiffers.push(p); rmSync(abs, { recursive: true, force: true }); write(p, b.bytes); }
+    materialized[p] = sha256(b.bytes);
   }
-  return { ok: true, reasons: [], configDiffers };
+  return { ok: true, reasons: [], configDiffers, materialized };
 }
 
 export const PINNABLE_TIERS = new Set(["restricted", "node-permission"]);
@@ -234,7 +246,7 @@ export function readPinReport(file) {
  * Writes `<rawDir>/<runner>.out|.json` like the unpinned closure, with `pinned` metadata, and reports each runner
  * through `onRaw` (the job-log anchor). `run` is the governed runner (runner.mjs runRunner).
  */
-export async function runPinnedFeature({ project, slug, sha, closure, configDiffers = [], rawDir, onRaw, run }) {
+export async function runPinnedFeature({ project, slug, sha, closure, configDiffers = [], materialized = {}, rawDir, onRaw, run }) {
   const planBlob = blobAt(project, sha, `specs/${slug}/acceptance/plan.json`);
   let plan = null;
   try { plan = planBlob.bytes ? JSON.parse(planBlob.bytes.toString("utf8")) : null; } catch { plan = null; }
@@ -254,7 +266,7 @@ export async function runPinnedFeature({ project, slug, sha, closure, configDiff
       const outDir = mkdtempSync(join(tmpdir(), `ai-pin-${runnerId}-`));
       const report = join(outDir, "pin-report.jsonl");
       const config = join(outDir, "pin-config.json");
-      writeFileSync(config, JSON.stringify({ repo: realpathSync(project), root: closure.pinning.root, files: Object.fromEntries([...closure.files].map(([p, b]) => [p, sha256(b)])), sut: closure.manifest.sut, report }));
+      writeFileSync(config, JSON.stringify({ repo: realpathSync(project), root: closure.pinning.root, files: Object.fromEntries([...closure.files].map(([p, b]) => [p, sha256(b)])), sut: closure.manifest.sut, reads: closure.manifest.reads ?? [], materialized, report }));
       const minTier = mandatory.filter((c) => c.runner === runnerId).map((c) => c.minTier ?? "restricted").includes("node-permission") ? "node-permission" : "restricted";
       const r = await run({ root: project, runner, outDir, minTier, pin: { loaderUrl: pathToFileURL(LOADER_FILE).href, loaderPath: LOADER_FILE, config } });
       const rep = readPinReport(report);
@@ -329,7 +341,7 @@ if (process.argv[1] && resolve(fileURLToPath(import.meta.url)) === resolve(proce
   const file = join(project, ...contract.casePinning.manifest.split("/"));
   const currentBytes = readRegular(file);
   const current = currentBytes ? JSON.parse(currentBytes.toString("utf8")) : { sut: [] };
-  const next = buildCaseManifest(project, contract.casePinning, current.sut ?? []);
+  const next = buildCaseManifest(project, contract.casePinning, current.sut ?? [], current.reads ?? []);
   const errors = caseManifestErrors(next, contract.casePinning);
   if (errors.length) { console.error(errors.join("\n")); process.exit(1); }
   if (mode === "--write") { writeFileSync(file, manifestText(next)); console.log(`${contract.casePinning.manifest}: ${Object.keys(next.files).length} files, ${next.sut.length} SUT modules`); }

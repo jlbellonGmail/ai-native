@@ -150,7 +150,14 @@ A consumer without a validation contract gets `BLOCKED` with an actionable diagn
   * a module is resolved only from an origin that was itself loaded (a `createRequire` origin naming a file that
     was never loaded is a violation);
   * a node process entry is a pinned file, a declared SUT module, or a file in the temp directory (generated
-    fixtures).
+    fixtures);
+  * run-time provenance: every module resolution, file read (`fs`, sync, callback and promise forms, directory listings
+    and stat/exists) and process spawn is attributed to the innermost user frame of the real call stack. When that
+    frame is a pinned file, the operation may touch only pinned files (digest-verified, also when read as data), the
+    BASE configuration and dataset files the producer materialized (digest-verified), declared SUT modules (loads) and
+    declared SUT artifact paths (`reads` in the manifest: directory prefixes or files), the temp directory, or paths
+    outside the repository. Any other file of the candidate's tree is a violation. A shell started by pinned code is a
+    violation (its commands cannot be attributed). This is observation of what actually runs, not static analysis.
 
   A violation throws and is recorded; the producer marks the runner BLOCKED. A pinning contract also refuses a runner
   whose argv names a script outside the root. The trusted analyzer accepts a pinned feature's output only with:
@@ -181,11 +188,11 @@ A consumer without a validation contract gets `BLOCKED` with an actionable diagn
     under test runs in the case process as the same OS user and can undo them at run time, patch objects in memory
     or rewrite files. That is active sabotage by the product code, outside what pinning can stop; the human review
     of the product diff (always required at these tiers) is the control;
-  * not guaranteed: data a pinned case reads with `fs` (not as a module) from outside the root is the PR's bytes
-    unless it is a declared plan dataset. Test-side data belongs under the root or in a dataset;
-  * not guaranteed: BASE case code that delegates module resolution to the product (`createRequire` rooted at a
-    loaded SUT module), or starts node through a shell with a replaced environment or symlink-preservation flags,
-    runs outside the loader's rules. Pinned cases should import their helpers directly and start node directly.
+  * guaranteed since 2026-12-04 (run-time provenance): pinned code that reads undeclared candidate data, loads a
+    candidate helper through any API (`createRequire` rooted at a SUT module included) or starts a shell is BLOCKED;
+  * the trust boundary is the BASE manifest: `sut` (modules) and `reads` (artifacts) name what of the candidate's tree
+    the tests may depend on, as the system under test. That declaration is reviewed when the cases become BASE. A
+    pinned case that asks a SUT function to read a file is testing the SUT's output, attributed to the SUT.
 
   Also enforced: pinned features run before any unpinned one, each from a fresh materialization; a pinning contract
   names its scripts (no bare `--test` discovery); the analyzer accepts pinned transcripts only for node runners at

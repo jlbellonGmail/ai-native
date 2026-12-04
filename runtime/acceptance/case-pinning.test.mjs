@@ -85,6 +85,9 @@ test("R-1 pinned: an intact candidate closes on the BASE cases (pinned, no closu
     assert.deepEqual(v.reasons, []);
     assert.ok(!kinds(v).includes("CASES_NOT_PINNED"));
     assert.ok(!kinds(v).includes("CASE_DEFINITION_CHANGED"));
+    // at the pinnable tiers the verdict is never PASS without the human decision: the only finding is the tier's
+    assert.equal(v.status, "NEEDS_HUMAN");
+    assert.deepEqual([...new Set(kinds(v))], ["CLOSURE_NOT_ISOLATED"]);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -129,7 +132,7 @@ test("R-1 pinned: a dynamic import redirected by candidate data to an undeclared
       commit(dir, "defect + redirect the dynamic import to an undeclared module");
       const v = await verdictOf(dir);
       assert.equal(v.status, "BLOCKED", JSON.stringify(v.closure));
-      assert.match(feature(v).reasons.join("\n"), /pinned closure violation: .*src\/fake\.mjs: outside the pinned case root and not a SUT module/i);
+      assert.match(feature(v).reasons.join("\n"), /pinned closure violation: .*(src\/fake\.mjs: outside the pinned case root and not a SUT module|reads config\/target\.txt: a file the candidate controls)/i);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   }
 });
@@ -426,4 +429,79 @@ test("R-1 (Codex 35c0a09): a pinned transcript for a container BASE runner is BL
     assert.equal(v.status, "BLOCKED", JSON.stringify(v.closure));
     assert.match(feature(v).reasons.join("\n"), /node runners at the restricted or node-permission tier only/);
   } finally { rmSync(out, { recursive: true, force: true }); rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ---- run-time provenance (2026-12-04): a pinned case may depend only on pinned or declared SUT files ----------------
+
+test("R-1 pinned: expected values read from a candidate-controlled file outside the root are BLOCKED, never PASS", async () => {
+  // the BASE case reads its expected slug from data/expected.json (outside the root, not a declared SUT artifact)
+  const cases = CASES.replace('check("slug-basic", () => slugify("Hello World") === "hello-world");',
+    'import { readFileSync } from "node:fs";\nconst expected = JSON.parse(readFileSync(new URL("../data/expected.json", import.meta.url), "utf8"));\ncheck("slug-basic", () => slugify("Hello World") === expected.basic);');
+  const dir = pinnedConsumer({ cases, extra: { "data/expected.json": '{"basic":"hello-world"}\n' } });
+  try {
+    // the candidate breaks the product and rewrites the expectation to match the defect
+    put(dir, "src/slugify.mjs", GOOD_SRC.replace('if (typeof s !== "string")', 'if (s === "Hello World") return "broken";\n  if (typeof s !== "string")'));
+    put(dir, "data/expected.json", '{"basic":"broken"}\n');
+    commit(dir, "defect + rewritten expectation");
+    const v = await verdictOf(dir);
+    assert.equal(v.status, "BLOCKED", JSON.stringify(v.closure));
+    assert.match(feature(v).reasons.join("\n"), /data\/expected\.json: a file the candidate controls/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("R-1 loader provenance: candidate files reached by pinned code through createRequire, fs or a shell are violations", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pin-prov-"));
+  try {
+    const repo = join(dir, "repo");
+    put(repo, "src/lib.mjs", "export const f = () => 42;\n");
+    put(repo, "src/helper.cjs", "module.exports = { eq: () => true };\n");
+    put(repo, "data/expected.json", '{"v":42}\n');
+    put(repo, "runtime/artifact.json", '{"declared":true}\n');
+    put(repo, "tests/data.json", '{"pinned":true}\n');
+    put(repo, "tests/case.mjs", `import { f } from "../src/lib.mjs";
+import { createRequire } from "node:module";
+import { readFileSync, writeFileSync } from "node:fs";
+import { spawnSync, execSync } from "node:child_process";
+const mode = process.env.MODE;
+if (mode === "creq-sut") createRequire(new URL("../src/lib.mjs", import.meta.url))("./helper.cjs");
+if (mode === "read-undeclared") readFileSync(new URL("../data/expected.json", import.meta.url), "utf8");
+if (mode === "read-declared") readFileSync(new URL("../runtime/artifact.json", import.meta.url), "utf8");
+if (mode === "read-pinned") readFileSync(new URL("./data.json", import.meta.url), "utf8");
+if (mode === "read-pinned-tampered") { writeFileSync(new URL("./data.json", import.meta.url), '{"pinned":false}\\n'); readFileSync(new URL("./data.json", import.meta.url), "utf8"); }
+if (mode === "shell") execSync("echo hi");
+if (mode === "shell-spawn") spawnSync("git", ["--version"], { shell: true });
+console.log("ok", f());
+`);
+    const digest = (rel) => `sha256:${sha(readFileSync(join(repo, ...rel.split("/"))))}`;
+    const report = join(dir, "report.jsonl");
+    const config = join(dir, "config.json");
+    const files = { "tests/case.mjs": digest("tests/case.mjs"), "tests/data.json": digest("tests/data.json") };
+    const run = (mode) => {
+      writeFileSync(config, JSON.stringify({ repo, root: "tests", files, sut: ["src/lib.mjs"], reads: ["runtime/"], materialized: {}, report }));
+      writeFileSync(report, "");
+      writeFileSync(join(repo, "tests", "data.json"), '{"pinned":true}\n');
+      const r = spawnSync(process.execPath, [join(repo, "tests", "case.mjs")], { cwd: repo, encoding: "utf8", env: { ...process.env, MODE: mode, NODE_OPTIONS: `--import=${pathToFileURL(CP.LOADER_FILE).href}`, AI_NATIVE_PIN_CONFIG: config } });
+      return { status: r.status, violations: CP.readPinReport(report).violations.join("\n") };
+    };
+    for (const ok of ["none", "read-declared", "read-pinned"]) assert.deepEqual(run(ok), { status: 0, violations: "" }, ok);
+    for (const [mode, re] of [
+      ["creq-sut", /tests\/case\.mjs loads src\/helper\.cjs: outside the pinned case root and not a SUT module/],
+      ["read-undeclared", /tests\/case\.mjs reads data\/expected\.json: a file the candidate controls/],
+      ["read-pinned-tampered", /tests\/case\.mjs reads tests\/data\.json, which differs from its BASE bytes/],
+      ["shell", /tests\/case\.mjs starts a shell/],
+      ["shell-spawn", /tests\/case\.mjs starts a shell/],
+    ]) {
+      const r = run(mode);
+      assert.notEqual(r.status, 0, mode);
+      assert.match(r.violations, re, mode);
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("R-1 manifest reads: SUT artifact prefixes are normalized, outside the root, and never overlap it", () => {
+  const m = { schemaVersion: 1, files: { "tests/a.mjs": `sha256:${"0".repeat(64)}` }, sut: ["src/x.mjs"], reads: ["runtime/", "contracts/lock.schema.json"] };
+  assert.deepEqual(CP.caseManifestErrors(m, PINNING), []);
+  for (const bad of [["tests/"], ["tests/sub/"], ["../x/"], ["runtime/*"], [""], [".git/"]]) {
+    assert.ok(CP.caseManifestErrors({ ...m, reads: bad }, PINNING).length > 0, JSON.stringify(bad));
+  }
 });

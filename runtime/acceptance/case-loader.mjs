@@ -10,6 +10,13 @@
 //     (fixtures generated at run time);
 //   * node child processes and worker threads keep the hook (NODE_OPTIONS and the pin configuration are re-injected
 //     when a caller replaces the environment or the worker execArgv).
+// Run-time provenance (no static analysis): every module resolution, file read and process spawn is attributed to the
+// innermost user frame of the real call stack that initiates it. When that frame is a pinned file (or the importing
+// module is), the operation may touch only: pinned files (digest-verified), the BASE configuration and dataset files
+// the producer materialized (digest-verified), declared SUT modules (loads) and declared SUT artifact paths (reads,
+// manifest `reads`), the temp directory, or paths outside the repository. Any other repository file is a file the
+// candidate controls: a violation (BLOCKED). A shell started by pinned code is a violation (its commands cannot be
+// attributed).
 // Repository paths are compared with their exact case against the manifest (Git paths); only the repository and temp
 // containment test folds case on Windows. A violation is appended to the run's report and the load throws: the
 // producer marks the runner BLOCKED. These are in-process controls: code under test that runs in the same process can
@@ -17,6 +24,7 @@
 // Without AI_NATIVE_PIN_CONFIG the loader refuses to run anything (fail closed).
 import { registerHooks, syncBuiltinESMExports, createRequire } from "node:module";
 import { appendFileSync, readFileSync, realpathSync } from "node:fs";
+const rawRead = readFileSync;
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { isAbsolute, relative, resolve, sep } from "node:path";
@@ -35,6 +43,8 @@ const temp = real(tmpdir());
 const root = String(cfg.root).replace(/\/+$/, "");
 const files = new Map(Object.entries(cfg.files ?? {}));
 const sut = new Set(cfg.sut ?? []);
+const readsDeclared = (cfg.reads ?? []).map(String);
+const materialized = new Map(Object.entries(cfg.materialized ?? {}));
 const report = cfg.report;
 // the loader itself is an origin (its own createRequire below); it is loaded before its hooks exist
 const loaded = new Set([import.meta.url]);
@@ -80,6 +90,32 @@ function checkEntry(url) {
   if (!sut.has(c.rel)) violation(`process entry ${c.rel} is neither a pinned case file nor a SUT entry the BASE manifest declares`);
 }
 
+const SELF = fileURLToPath(import.meta.url);
+/** The innermost user frame of the current call stack (file URL or path), skipping node internals and this loader. */
+function initiator() {
+  const prep = Error.prepareStackTrace;
+  const limit = Error.stackTraceLimit;
+  let calls = [];
+  try {
+    Error.stackTraceLimit = 80;
+    Error.prepareStackTrace = (_, cs) => cs;
+    const holder = {};
+    Error.captureStackTrace(holder, initiator);
+    calls = Array.isArray(holder.stack) ? holder.stack : [];
+  } finally { Error.prepareStackTrace = prep; Error.stackTraceLimit = limit; }
+  for (const c of calls) {
+    const f = c?.getFileName?.();
+    if (!f || f.startsWith("node:")) continue;
+    const abs = f.startsWith("file:") ? (() => { try { return fileURLToPath(f); } catch { return null; } })() : f;
+    if (!abs || fold(resolve(abs)) === fold(SELF)) continue;
+    return abs;
+  }
+  return null;
+}
+const urlOf = (abs) => `file:///${resolve(abs).split(sep).join("/").replace(/^\/+/, "")}`;
+const pinnedInitiator = () => { const f = initiator(); if (!f) return null; const c = classify(urlOf(f)); return c?.pinned ? c.rel : null; };
+const readAllowed = (rel) => readsDeclared.some((d) => (d.endsWith("/") ? rel.startsWith(d) : rel === d));
+
 registerHooks({
   resolve(specifier, context, next) {
     // node resolves a process or worker entry against the working directory (a directory URL): that is an entry
@@ -95,6 +131,7 @@ registerHooks({
     }
     if (parent === undefined) checkEntry(r.url);
     else if (parent?.pinned) checkTarget(r.url, parent.rel, specifier);
+    else { const by = pinnedInitiator(); if (by) checkTarget(r.url, by, specifier); } // e.g. createRequire(SUT origin) called by pinned code
     return r;
   },
   load(url, context, next) {
@@ -103,7 +140,7 @@ registerHooks({
     const expected = files.get(c.rel);
     if (!expected) violation(`${c.rel} is under the pinned case root but not in the BASE case manifest (exact path)`);
     let bytes;
-    try { bytes = readFileSync(fileURLToPath(url)); } catch { violation(`${c.rel} cannot be read`); }
+    try { bytes = rawRead(fileURLToPath(url)); } catch { violation(`${c.rel} cannot be read`); }
     if (sha256(bytes) !== expected) violation(`${c.rel} differs from its BASE bytes (digest mismatch)`);
     const r = next(url, context);
     // what node compiles must be the verified bytes: compare when it read the file itself, supply them otherwise
@@ -137,4 +174,64 @@ wt.Worker = class PinnedWorker extends BaseWorker {
     super(file, { ...opts, execArgv, ...(opts.env && typeof opts.env === "object" ? { env: { ...opts.env, ...PIN_ENV } } : {}) });
   }
 };
+// ---- file reads initiated by pinned code ----------------------------------------------------------------------------
+const fs = require("node:fs");
+const pathArg = (a) => {
+  if (typeof a === "string") return a;
+  if (a instanceof URL) { try { return fileURLToPath(a); } catch { return null; } }
+  if (Buffer.isBuffer(a)) return a.toString();
+  return null; // a file descriptor: its open was checked
+};
+function checkRead(arg, what, content = undefined) {
+  const by = pinnedInitiator();
+  if (!by) return;
+  const p = pathArg(arg);
+  if (p === null) return;
+  const c = classify(urlOf(resolve(p)));
+  if (!c || c.outside) return; // the temp directory and paths outside the repository are not candidate-controlled files
+  if (c.pinned) {
+    if (!files.has(c.rel) && c.rel !== root) violation(`${by} ${what} ${c.rel}, which the BASE case manifest does not list (exact path)`);
+    if (content !== undefined && files.has(c.rel) && sha256(content) !== files.get(c.rel)) violation(`${by} ${what} ${c.rel}, which differs from its BASE bytes`);
+    return;
+  }
+  if (materialized.has(c.rel)) {
+    if (content !== undefined && sha256(content) !== materialized.get(c.rel)) violation(`${by} ${what} ${c.rel}, which differs from its BASE bytes`);
+    return;
+  }
+  if (sut.has(c.rel) || readAllowed(c.rel)) return;
+  violation(`${by} ${what} ${c.rel}: a file the candidate controls, neither pinned nor a SUT artifact the BASE manifest declares`);
+}
+const bytesOf = (r) => (typeof r === "string" ? Buffer.from(r) : Buffer.isBuffer(r) ? r : null);
+const origReadFileSync = fs.readFileSync;
+fs.readFileSync = function pinnedReadFileSync(file, ...rest) {
+  const r = origReadFileSync.call(this, file, ...rest);
+  if (typeof file !== "number") checkRead(file, "reads", bytesOf(r) ?? undefined);
+  return r;
+};
+for (const name of ["readFile", "createReadStream", "readdir", "readdirSync", "opendir", "opendirSync", "existsSync", "statSync", "lstatSync", "stat", "lstat", "access", "accessSync", "open", "openSync"]) {
+  const orig = fs[name];
+  if (typeof orig !== "function") continue;
+  fs[name] = function pinnedFs(file, ...rest) { if (typeof file !== "number") checkRead(file, name === "readFile" || name === "createReadStream" || name.startsWith("open") ? "reads" : "inspects"); return orig.call(this, file, ...rest); };
+}
+for (const name of ["readFile", "readdir", "opendir", "stat", "lstat", "access", "open"]) {
+  const orig = fs.promises[name];
+  if (typeof orig !== "function") continue;
+  fs.promises[name] = function pinnedFsP(file, ...rest) { if (typeof file !== "number") checkRead(file, name === "readFile" || name === "open" ? "reads" : "inspects"); return orig.call(this, file, ...rest); };
+}
+
+// ---- shells started by pinned code ---------------------------------------------------------------------------------
+const SHELL = /(^|[\\/])(sh|bash|zsh|dash|fish|cmd|cmd\.exe|powershell|powershell\.exe|pwsh|pwsh\.exe)$/i;
+const refuseShell = (cmd, opts) => {
+  const by = pinnedInitiator();
+  if (!by) return;
+  if ((opts && typeof opts === "object" && opts.shell) || (typeof cmd === "string" && SHELL.test(cmd))) violation(`${by} starts a shell (${String(cmd).slice(0, 60)}): its commands cannot be attributed`);
+};
+for (const name of ["spawn", "spawnSync", "execFile", "execFileSync"]) {
+  const inner = cp[name];
+  cp[name] = function provenance(cmd, args, opts, ...rest) { refuseShell(cmd, Array.isArray(args) ? opts : args); return inner.call(this, cmd, args, opts, ...rest); };
+}
+for (const name of ["exec", "execSync"]) {
+  const inner = cp[name];
+  cp[name] = function provenanceExec(command, ...rest) { refuseShell(command, { shell: true }); return inner.call(this, command, ...rest); };
+}
 syncBuiltinESMExports();

@@ -127,7 +127,7 @@ export async function closureRun({ project, base, outDir, log = (line) => proces
     for (const slug of pinnedSlugs) {
       const mat = materializePinned(project, pinnedBase, baseSha, configFiles);
       if (!mat.ok) { features.push({ slug, classification: "REQUIRED", localStatus: "BLOCKED", pinned: true, reasons: mat.reasons }); continue; }
-      const r = await runPinnedFeature({ project, slug, sha: baseSha, closure: pinnedBase, configDiffers: mat.configDiffers, rawDir: join(outDir, slug), onRaw: (x) => anchor({ slug, ...x }), run: runRunner });
+      const r = await runPinnedFeature({ project, slug, sha: baseSha, closure: pinnedBase, configDiffers: mat.configDiffers, materialized: mat.materialized, rawDir: join(outDir, slug), onRaw: (x) => anchor({ slug, ...x }), run: runRunner });
       features.push({ slug, classification: "REQUIRED", localStatus: r.runners.every((m) => m.status === "RAN" && m.exitCode === 0) ? "RAN" : "NOT_CLEAN", pinned: true });
     }
   }

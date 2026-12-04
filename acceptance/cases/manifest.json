@@ -3,12 +3,19 @@
   "files": {
     "acceptance/cases/001-dependency-graph.cases.mjs": "sha256:a31a63a2af95b3dfb1ac20ac231ad0ed798a1fb1eb94683e6eb54e6713da2c0d",
     "acceptance/cases/002-native-acceptance.cases.mjs": "sha256:d816f98fb9b0a5662870be65d6195317c63f08b5ad4b71469c687d77582eb524",
-    "acceptance/cases/003-acceptance-integration.cases.mjs": "sha256:63280d84bc1420e2038b5a3e274d8ee59732f6c8c36ff435d5ef6e36004895d7",
+    "acceptance/cases/003-acceptance-integration.cases.mjs": "sha256:5c6de23e401935e636aea07327235b595adbe7ccadc9fee070254145552ba9cd",
     "acceptance/cases/generate-plans.cjs": "sha256:c073b34a1e2f2428d8d52113873f7624e41d6c3f92f8c87426b7bfcf20108a7e",
     "acceptance/cases/harness.mjs": "sha256:1635982542c392b213e478390e85613f980726b99cd64f03c5ba1f6b81780025",
     "acceptance/cases/support/consumer-fixture.mjs": "sha256:4615f08adfdd27846080d50739dc22f5d00470f58f5fbc134cb131b7e7aa14cc",
     "acceptance/cases/support/rf22-rollback.suite.mjs": "sha256:3a5c14a5bb3f1d3b14e53aff4e0371c9582374eedf40750c64dc13d545b064ec",
     "acceptance/cases/support/upgrade-lifecycle.suite.mjs": "sha256:b14454d1f1f866a34e7a73fa033b7adb90e155aa33f447e45cefda314215cbd5",
+    "acceptance/cases/support/upgrade-matrix/v3.2.0.json": "sha256:df4fcf3fefa92ee2d53dcd238822b42d27f64f4e3e1dea4bae1d1745f10c6b2e",
+    "acceptance/cases/support/upgrade-matrix/v3.4.1.json": "sha256:0fd733f63b7cc38a0e8d9bc55044a0759967bae3318e88dbc30b9051ed08aa5d",
+    "acceptance/cases/support/upgrade-matrix/v3.4.2.json": "sha256:8402248adb4eb2280077b8f761610560ad5a5c9efcdabd2f644fd26457513606",
+    "acceptance/cases/support/upgrade-matrix/v3.4.3.json": "sha256:dd6c459da90a1b126ae81eb3dfa3a0dd7a65b79dc561309ee18959e165b09a35",
+    "acceptance/cases/support/upgrade-matrix/v4.0.0.json": "sha256:8d6b513a55dc97aa72a48d2058388e586b1df39dc721df2a2a93f9f23d6d4c87",
+    "acceptance/cases/support/upgrade-matrix/v4.0.1.json": "sha256:6f5ee58237ce16d3065ed0ad221ed3a8be5eb5f25b94d94ba00d72225d3f597a",
+    "acceptance/cases/support/upgrade-matrix/v4.0.2.json": "sha256:b6e7c24a80fe1c470f48955890e2b858d3e5bf0117f83b1b3fc0750bf213d452",
     "acceptance/cases/support/working-tree-release.mjs": "sha256:9729eaf0175f657162c6899067e96cc812c2d16d8fa35c398ea73b2a1c390fe5"
   },
   "sut": [
@@ -37,5 +44,16 @@
     "runtime/cli/ai-native.mjs",
     "runtime/policy/hitl.mjs",
     "runtime/release/bundle.mjs"
+  ],
+  "reads": [
+    ".agents/skills/",
+    "audit/",
+    "contracts/",
+    "core/",
+    "evaluation/pilot-gi/",
+    "knowledge/sdd/",
+    "mcp/",
+    "profiles/",
+    "runtime/"
   ]
 }
