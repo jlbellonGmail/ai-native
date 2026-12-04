@@ -182,7 +182,15 @@ A consumer without a validation contract gets `BLOCKED` with an actionable diagn
     or rewrite files. That is active sabotage by the product code, outside what pinning can stop; the human review
     of the product diff (always required at these tiers) is the control;
   * not guaranteed: data a pinned case reads with `fs` (not as a module) from outside the root is the PR's bytes
-    unless it is a declared plan dataset. Test-side data belongs under the root or in a dataset.
+    unless it is a declared plan dataset. Test-side data belongs under the root or in a dataset;
+  * not guaranteed: BASE case code that delegates module resolution to the product (`createRequire` rooted at a
+    loaded SUT module), or starts node through a shell with a replaced environment or symlink-preservation flags,
+    runs outside the loader's rules. Pinned cases should import their helpers directly and start node directly.
+
+  Also enforced: pinned features run before any unpinned one, each from a fresh materialization; a pinning contract
+  names its scripts (no bare `--test` discovery); the analyzer accepts pinned transcripts only for node runners at
+  the pinnable tiers; BASE configuration and dataset entries must be regular files; deleting the spec or plan of an
+  established pinned feature is BLOCKED.
 - **Consumers.** The reusable `l3-consumer.yml`, from the platform commit pinned by the consumer's BASE lock, runs
   `acceptance-closure` (its own job, fresh head checkout), `acceptance-analyze` (no product test, candidate as Git
   objects), `acceptance-human` (consumer-owned Environment, input `acceptance-environment`) and

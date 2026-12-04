@@ -77,6 +77,16 @@ export function impactSelection(project, base) {
     const plan = readJsonIf(join(specs, d.name, "acceptance", "plan.json"));
     if (plan && !plan.__invalid && consumers.has(plan.moduleId)) { slugs.push(d.name); mapped.add(plan.moduleId); }
   }
+  // BASE plans count too, as in the analyzer: moving a moduleId to another plan cannot displace a BASE feature
+  try {
+    const mb = execFileSync("git", ["merge-base", base, "HEAD"], { cwd: project, encoding: "utf8" }).trim();
+    const files = execFileSync("git", ["ls-tree", "-r", "--name-only", mb, "--", "specs"], { cwd: project, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 }).split("\n").filter((p) => /^specs\/[^/]+\/acceptance\/plan\.json$/.test(p));
+    for (const f of files) {
+      let plan = null;
+      try { plan = JSON.parse(execFileSync("git", ["show", `${mb}:${f}`], { cwd: project, encoding: "utf8", maxBuffer: 1024 * 1024 })); } catch { plan = null; }
+      if (plan && consumers.has(plan.moduleId) && !slugs.includes(f.split("/")[1])) { slugs.push(f.split("/")[1]); mapped.add(plan.moduleId); }
+    }
+  } catch { /* no BASE plans */ }
   for (const c of consumers) if (!mapped.has(c)) blocked.push(`affected consumer module ${c} has no acceptance plan`);
   return { slugs: slugs.sort(), blocked, consumers: [...consumers].sort() };
 }
@@ -103,10 +113,6 @@ export async function closureRun({ project, base, outDir, log = (line) => proces
   // a BASE whose pinning is invalid never falls back to the candidate's own cases for an established feature
   const refused = pinnedBase.status === "INVALID" ? selected.filter(atBase) : [];
   for (const slug of refused) features.push({ slug, classification: "REQUIRED", localStatus: "BLOCKED", pinned: true, reasons: pinnedBase.reasons.slice(0, 5) });
-  for (const slug of selected.filter((x) => !pinnedSlugs.includes(x) && !refused.includes(x))) {
-    const st = await runFeatureAcceptance(project, slug, { base, rawDir: join(outDir, slug), onRaw: (x) => anchor({ slug, ...x }) });
-    features.push({ slug, classification: st.classification, localStatus: st.status, pinned: false });
-  }
   if (pinnedSlugs.length) {
     // the candidate's tree is disposable here: its case root and the pinned runners' configuration become BASE bytes
     const configFiles = (Array.isArray(pinnedBase.contract.runners) ? pinnedBase.contract.runners : []).flatMap((r) => (Array.isArray(r?.configFiles) ? r.configFiles : []));
@@ -116,12 +122,18 @@ export async function closureRun({ project, base, outDir, log = (line) => proces
       try { plan = JSON.parse(execFileSync("git", ["show", `${baseSha}:specs/${slug}/acceptance/plan.json`], { cwd: project, encoding: "utf8", maxBuffer: 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] })); } catch { plan = null; }
       for (const d of Array.isArray(plan?.datasets) ? plan.datasets : []) if (typeof d?.path === "string") configFiles.push(d.path);
     }
-    const mat = materializePinned(project, pinnedBase, baseSha, configFiles);
+    // pinned features run first, and each one from a fresh materialization: no earlier run (pinned or the candidate's
+    // own cases) can alter the BASE inputs of a later one (Codex review of 35c0a09)
     for (const slug of pinnedSlugs) {
+      const mat = materializePinned(project, pinnedBase, baseSha, configFiles);
       if (!mat.ok) { features.push({ slug, classification: "REQUIRED", localStatus: "BLOCKED", pinned: true, reasons: mat.reasons }); continue; }
       const r = await runPinnedFeature({ project, slug, sha: baseSha, closure: pinnedBase, configDiffers: mat.configDiffers, rawDir: join(outDir, slug), onRaw: (x) => anchor({ slug, ...x }), run: runRunner });
       features.push({ slug, classification: "REQUIRED", localStatus: r.runners.every((m) => m.status === "RAN" && m.exitCode === 0) ? "RAN" : "NOT_CLEAN", pinned: true });
     }
+  }
+  for (const slug of selected.filter((x) => !pinnedSlugs.includes(x) && !refused.includes(x))) {
+    const st = await runFeatureAcceptance(project, slug, { base, rawDir: join(outDir, slug), onRaw: (x) => anchor({ slug, ...x }) });
+    features.push({ slug, classification: st.classification, localStatus: st.status, pinned: false });
   }
   mkdirSync(outDir, { recursive: true });
   writeFileSync(join(outDir, "closure.json"), `${JSON.stringify({ schemaVersion: 1, headSha: head, base, baseSha, pinning: pinnedBase.status, features, impact }, null, 2)}\n`);

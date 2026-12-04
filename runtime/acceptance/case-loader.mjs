@@ -36,7 +36,8 @@ const root = String(cfg.root).replace(/\/+$/, "");
 const files = new Map(Object.entries(cfg.files ?? {}));
 const sut = new Set(cfg.sut ?? []);
 const report = cfg.report;
-const loaded = new Set();
+// the loader itself is an origin (its own createRequire below); it is loaded before its hooks exist
+const loaded = new Set([import.meta.url]);
 
 const record = (event, detail = {}) => appendFileSync(report, `${JSON.stringify({ event, pid: process.pid, ...detail })}\n`);
 record("start");
@@ -71,6 +72,7 @@ function checkTarget(url, parentRel, specifier) {
 }
 
 function checkEntry(url) {
+  if (url === import.meta.url) return; // this loader, preloaded again in a worker or child
   const c = classify(url);
   if (c === null) return; // `node -e`/stdin: no module entry
   if (c.outside) { if (!c.temp) violation(`process entry outside the repository and the temp directory: ${url.slice(0, 120)}`); return; }
@@ -80,10 +82,12 @@ function checkEntry(url) {
 
 registerHooks({
   resolve(specifier, context, next) {
-    const parentURL = context.parentURL;
+    // node resolves a process or worker entry against the working directory (a directory URL): that is an entry
+    const parentURL = typeof context.parentURL === "string" && context.parentURL.endsWith("/") ? undefined : context.parentURL;
     const parent = parentURL ? classify(parentURL) : undefined;
     // an origin inside the repository that was never loaded (createRequire of an arbitrary path) is not an origin
-    if (parent && !parent.outside && !loaded.has(parentURL)) violation(`a module was resolved from ${parent.rel}, which was never loaded (createRequire origin)`);
+    // any file origin that was never loaded (createRequire of an arbitrary or synthetic path) is not an origin
+    if (parent && !loaded.has(parentURL)) violation(`a module was resolved from ${parent.outside ? parentURL.slice(0, 120) : parent.rel}, which was never loaded (createRequire origin)`);
     let r;
     try { r = next(specifier, context); } catch (error) {
       if (parent?.pinned) violation(`${parent.rel} cannot resolve ${String(specifier).slice(0, 80)}: ${String(error?.code ?? error?.message).slice(0, 80)}`);

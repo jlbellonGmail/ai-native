@@ -229,6 +229,7 @@ test("R-1 contract and manifest rules: the pinning, the manifest and pinned runn
   ]) assert.match(CP.caseManifestErrors(bad, PINNING).join("\n"), re, JSON.stringify(bad));
   // a pinning contract runs only pinned scripts
   assert.equal(validateContract(CONTRACT_PINNED).ok, true, JSON.stringify(validateContract(CONTRACT_PINNED).errors));
+  assert.match(validateContract({ ...CONTRACT_PINNED, runners: [{ ...CONTRACT.runners[0], argv: ["--test"] }] }).errors.join("\n"), /names the pinned script\(s\) explicitly/);
   const outside = { ...CONTRACT_PINNED, runners: [{ ...CONTRACT.runners[0], argv: ["lib/run.mjs"] }] };
   assert.match(validateContract(outside).errors.join("\n"), /argv path 'lib\/run\.mjs' is outside the pinned case root tests\//);
 });
@@ -349,9 +350,12 @@ import "./helper.mjs";
 import { createRequire } from "node:module";
 import { Worker } from "node:worker_threads";
 import { spawnSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 const mode = process.env.MODE;
 if (mode === "creq") createRequire(new URL("../src/never.cjs", import.meta.url))("./other.cjs");
+if (mode === "synthetic") createRequire(pathToFileURL(join(tmpdir(), "synthetic", "origin.cjs")))(fileURLToPath(new URL("../src/other.cjs", import.meta.url)));
 if (mode === "case") await import("./Helper.mjs");
 if (mode === "child") { const r = spawnSync(process.execPath, [fileURLToPath(new URL("../src/child.mjs", import.meta.url))], { env: { PATH: process.env.PATH }, encoding: "utf8" }); if (r.status !== 0) throw new Error("child failed"); }
 if (mode === "worker") await new Promise((res, rej) => { const w = new Worker(new URL("../src/worker.mjs", import.meta.url), { execArgv: [], env: {} }); w.on("error", rej); w.on("exit", res); });
@@ -370,9 +374,12 @@ console.log("ok", f());
     const creq = run("creq");
     assert.notEqual(creq.status, 0);
     assert.match(creq.report.violations.join("\n"), /resolved from src\/never\.cjs, which was never loaded/);
+    const synthetic = run("synthetic");
+    assert.notEqual(synthetic.status, 0);
+    assert.match(synthetic.report.violations.join("\n"), /synthetic\/origin\.cjs, which was never loaded/);
     const kase = run("case");
     assert.notEqual(kase.status, 0);
-    assert.match(kase.report.violations.join("\n"), /tests\/Helper\.mjs, which the BASE case manifest does not list|differs/);
+    assert.match(kase.report.violations.join("\n"), /tests\/Helper\.mjs, which the BASE case manifest does not list|differs|cannot resolve \.\/Helper\.mjs/);
     // the hook survives a replaced child environment and an emptied worker execArgv (a start record each)
     const child = run("child");
     assert.equal(child.status, 0);
@@ -381,4 +388,42 @@ console.log("ok", f());
     assert.equal(worker.status, 0);
     assert.equal(worker.report.starts, 2, JSON.stringify(worker));
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ---- Codex review of 35c0a09 ----------------------------------------------------------------------------------------
+
+test("R-1 (Codex 35c0a09): deleting the plan of an established pinned feature stays BLOCKED (no human path)", async () => {
+  const dir = pinnedConsumer();
+  try {
+    rmSync(join(dir, "specs", SLUG, "acceptance", "plan.json"));
+    commit(dir, "delete the plan");
+    const v = await verdictOf(dir);
+    assert.equal(v.status, "BLOCKED", JSON.stringify(v.closure));
+    assert.match(feature(v).reasons.join("\n"), /deletes the spec or plan of a REQUIRED feature/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("R-1 (Codex 35c0a09): a pinned transcript for a container BASE runner is BLOCKED (analyzer = producer tiers)", async () => {
+  const image = `node@sha256:${"a".repeat(64)}`;
+  const contract = { ...CONTRACT_PINNED, runners: [{ ...CONTRACT.runners[0], isolation: "container", image }] };
+  const dir = pinnedConsumer({ contract });
+  const out = mkdtempSync(join(tmpdir(), "pin-closure-"));
+  try {
+    put(dir, "src/slugify.mjs", `${GOOD_SRC}\n// refactor\n`);
+    commit(dir, "refactor");
+    const head = git(dir, "rev-parse", "HEAD");
+    const base = git(dir, "rev-parse", "main");
+    // a hand-made transcript that would otherwise pass every pinning check
+    const closure = CP.pinnedClosureAt(dir, base);
+    const raw = "TAP version 13\n" + ["slug-basic", "slug-rejects-unsluggable", "slug-rejects-non-string", "slug-trims-edges", "slug-integration", "slug-contract-type-error", "slug-idempotent", "slug-no-secrets"].map((id, i) => `ok ${i + 1} - ${id}`).join("\n") + "\n1..8\n";
+    const digest = `sha256:${sha(raw)}`;
+    const pinned = { base, manifest: closure.manifestDigest, loaderId: CP.PIN_LOADER_ID, loader: CP.loaderDigest(), violations: 0, starts: 1, configDiffers: [] };
+    mkdirSync(join(out, SLUG), { recursive: true });
+    writeFileSync(join(out, SLUG, "unit.out"), raw);
+    writeFileSync(join(out, SLUG, "unit.json"), JSON.stringify({ runnerId: "unit", status: "RAN", exitCode: 0, tier: "container", isolated: true, outputDigest: digest, pinned }));
+    const log = `ACCEPTANCE_RAW_DIGEST ${JSON.stringify({ slug: SLUG, runnerId: "unit", digest, status: "RAN", exitCode: 0, tier: "container", pinned: CP.anchorPinned(pinned) })}`;
+    const v = analyze({ repo: dir, base, head, closureDir: out, closureLog: log, run: { path: ".github/workflows/ci.yml", event: "pull_request", headSha: head, id: 1, attempt: 1 } });
+    assert.equal(v.status, "BLOCKED", JSON.stringify(v.closure));
+    assert.match(feature(v).reasons.join("\n"), /node runners at the restricted or node-permission tier only/);
+  } finally { rmSync(out, { recursive: true, force: true }); rmSync(dir, { recursive: true, force: true }); }
 });

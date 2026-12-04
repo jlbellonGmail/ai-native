@@ -98,8 +98,13 @@ export function buildCaseManifest(project, pinning, sut) {
 export const manifestText = (m) => `${JSON.stringify(m, null, 2)}\n`;
 
 const git = (repo, args, opts = {}) => execFileSync("git", args, { cwd: repo, stdio: ["ignore", "pipe", "ignore"], maxBuffer: MAX_FILE_BYTES + 1024, ...opts });
-function blobAt(repo, sha, path) {
+function blobAt(repo, sha, path, { regular = false } = {}) {
   try {
+    // a symlink or submodule at BASE is never materialized as a regular file holding the link target's name
+    if (regular) {
+      const e = /^(\d+) (\w+) /.exec(git(repo, ["ls-tree", sha, "--", path], { encoding: "utf8" }));
+      if (e && !(e[2] === "blob" && (e[1] === "100644" || e[1] === "100755"))) return { notRegular: true };
+    }
     const size = Number(git(repo, ["cat-file", "-s", `${sha}:${path}`], { encoding: "utf8" }).trim());
     if (!Number.isFinite(size) || size > MAX_FILE_BYTES) return { tooLarge: true };
     return { bytes: git(repo, ["cat-file", "blob", `${sha}:${path}`]) };
@@ -194,7 +199,8 @@ export function materializePinned(project, closure, sha, configFiles = []) {
   for (const p of [...new Set(configFiles)].sort()) {
     if (!cleanRepoPath(p)) return { ok: false, reasons: [`configuration file ${String(p).slice(0, 80)} is not a normalized repository path`], configDiffers };
     const abs = join(real, ...p.split("/"));
-    const b = blobAt(real, sha, p);
+    const b = blobAt(real, sha, p, { regular: true });
+    if (b.notRegular) return { ok: false, reasons: [`configuration or dataset file ${p} is a symlink or submodule at BASE`], configDiffers };
     if (b.tooLarge) return { ok: false, reasons: [`configuration file ${p} exceeds the size bound at BASE`], configDiffers };
     const cur = readRegular(abs);
     // absent at BASE: whatever the candidate put there is removed (a non-file entry too)
@@ -204,7 +210,7 @@ export function materializePinned(project, closure, sha, configFiles = []) {
   return { ok: true, reasons: [], configDiffers };
 }
 
-const PINNABLE_TIERS = new Set(["restricted", "node-permission"]);
+export const PINNABLE_TIERS = new Set(["restricted", "node-permission"]);
 
 /** The loader report of one run: { starts, violations: string[] } (unreadable = no start, which is BLOCKED). */
 export function readPinReport(file) {

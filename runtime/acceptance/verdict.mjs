@@ -17,7 +17,7 @@ import { parseStructured, evaluateObserved, caseStatus } from "./results-parser.
 import { consolidate } from "./result.mjs";
 import { buildGraph } from "./graph.mjs";
 import { analyzeImpact, gitRefResolver } from "./impact.mjs";
-import { caseDefinitionFindings, loaderDigest, pinnedClosureAt, pinnedMetaProblem } from "./case-pinning.mjs";
+import { PINNABLE_TIERS, caseDefinitionFindings, loaderDigest, pinnedClosureAt, pinnedMetaProblem } from "./case-pinning.mjs";
 import { CODEOWNERS_PATHS, targetProtection } from "./target-protection.mjs";
 
 const MAX_BYTES = 1024 * 1024;
@@ -148,6 +148,8 @@ export function deriveClosure({ repo, base = null, head, slugs, closureDir, run,
     if (established && pinnedBase.status === "INVALID") { features.push({ slug, classification: "REQUIRED", status: "BLOCKED", pinned: true, reasons: pinnedBase.reasons.slice(0, 5).map((r) => `BASE case pinning: ${r}`) }); continue; }
     const pinned = established && pinnedBase.status === "PINNED";
     const src = pinned ? base : head;
+    // deleting a REQUIRED feature (its spec or plan) stays BLOCKED with no human path, pinned or not (R5-1, R5-7)
+    if (pinned && (read(`specs/${slug}/acceptance/plan.json`).text === undefined || read(`specs/${slug}/spec.md`).text === undefined)) { features.push({ slug, classification: "REQUIRED", status: "BLOCKED", pinned, reasons: ["the candidate deletes the spec or plan of a REQUIRED feature established at BASE"] }); continue; }
     const plan = asJson(gitBlob(repo, src, `specs/${slug}/acceptance/plan.json`));
     const ruleContract = pinned ? pinnedBase.contract : contract;
     const vc = ruleContract && !ruleContract.__invalid ? validateContract(ruleContract) : { ok: false, errors: [`no valid validation contract at the ${pinned ? "BASE" : "head"} SHA`], runners: new Map() };
@@ -184,6 +186,8 @@ export function deriveClosure({ repo, base = null, head, slugs, closureDir, run,
       // R-1: a pinned feature's output counts only when it came from the BASE bytes of this BASE, through the platform
       // loader, with no loader violation (a run of the candidate's own cases is not this feature's evidence)
       if (pinned) {
+        // the producer pins node runners at these tiers only; any other transcript is not a pinned run (Codex 35c0a09)
+        if (runner.executable !== "node" || !PINNABLE_TIERS.has(runner.isolation)) { for (const id of ids) results.push({ id, status: "BLOCKED", reason: "BASE pinning supports node runners at the restricted or node-permission tier only" }); continue; }
         const problem = pinnedMetaProblem(m, an[0], { base, manifestDigest: pinnedBase.manifestDigest });
         if (problem) { for (const id of ids) results.push({ id, status: "BLOCKED", reason: problem }); continue; }
         if (m.pinned.loader !== ownLoader) loaderChanged = true;
