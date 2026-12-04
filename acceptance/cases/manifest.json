@@ -16,7 +16,7 @@
     "acceptance/cases/support/upgrade-matrix/v4.0.0.json": "sha256:8d6b513a55dc97aa72a48d2058388e586b1df39dc721df2a2a93f9f23d6d4c87",
     "acceptance/cases/support/upgrade-matrix/v4.0.1.json": "sha256:6f5ee58237ce16d3065ed0ad221ed3a8be5eb5f25b94d94ba00d72225d3f597a",
     "acceptance/cases/support/upgrade-matrix/v4.0.2.json": "sha256:b6e7c24a80fe1c470f48955890e2b858d3e5bf0117f83b1b3fc0750bf213d452",
-    "acceptance/cases/support/working-tree-release.mjs": "sha256:9729eaf0175f657162c6899067e96cc812c2d16d8fa35c398ea73b2a1c390fe5"
+    "acceptance/cases/support/working-tree-release.mjs": "sha256:6822c613f9e877cc4067a56faa161fb042584228449d0ff2ef31964b3c82bcaa"
   },
   "sut": [
     "evaluation/pilot-gi/pilot.mjs",
