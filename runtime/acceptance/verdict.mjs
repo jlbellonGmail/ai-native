@@ -17,7 +17,7 @@ import { parseStructured, evaluateObserved, caseStatus } from "./results-parser.
 import { consolidate } from "./result.mjs";
 import { buildGraph } from "./graph.mjs";
 import { analyzeImpact, gitRefResolver } from "./impact.mjs";
-import { PINNABLE_TIERS, caseDefinitionFindings, loaderDigest, pinnedClosureAt, pinnedMetaProblem } from "./case-pinning.mjs";
+import { PINNABLE_TIERS, caseDefinitionFindings, loaderDigest, pinnedClosureAt, pinnedMetaProblem, pinnedSelection } from "./case-pinning.mjs";
 import { CODEOWNERS_PATHS, targetProtection } from "./target-protection.mjs";
 
 const MAX_BYTES = 1024 * 1024;
@@ -164,7 +164,6 @@ export function deriveClosure({ repo, base = null, head, slugs, closureDir, run,
     const mandatory = (plan.cases ?? []).filter((c) => c.mandatory);
     const results = [];
     const tiersOf = [];
-    let loaderChanged = false;
     // 002 RF-32 at merge: a seeded-failure run is history the CI closure of one commit cannot verify (the local
     // ledger is circuit evidence only), so every criterion needs a rejection-expecting mandatory case here
     for (const cr of plan.criteria ?? []) {
@@ -190,7 +189,8 @@ export function deriveClosure({ repo, base = null, head, slugs, closureDir, run,
         if (runner.executable !== "node" || !PINNABLE_TIERS.has(runner.isolation)) { for (const id of ids) results.push({ id, status: "BLOCKED", reason: "BASE pinning supports node runners at the restricted or node-permission tier only" }); continue; }
         const problem = pinnedMetaProblem(m, an[0], { base, manifestDigest: pinnedBase.manifestDigest });
         if (problem) { for (const id of ids) results.push({ id, status: "BLOCKED", reason: problem }); continue; }
-        if (m.pinned.loader !== ownLoader) loaderChanged = true;
+        // the loader of a pinned run must be BASE's (the analyzer's own): another loader is unverifiable evidence
+        if (m.pinned.loader !== ownLoader) { for (const id of ids) results.push({ id, status: "BLOCKED", reason: "the pinned run used a case loader other than BASE's: its evidence cannot be verified" }); continue; }
       }
       if (m.status !== "RAN") { for (const id of ids) results.push({ id, status: "BLOCKED", reason: `runner did not run: ${(m.reasons ?? [])[0] ?? m.status}` }); continue; }
       // the recorded tier must be the contract's, and at or above every case's minimum (RF-33)
@@ -210,7 +210,7 @@ export function deriveClosure({ repo, base = null, head, slugs, closureDir, run,
     // the pinned run used the BASE configuration files of its runners: a candidate that changes them is told so
     const configDiffers = pinned ? [...new Set([...vc.runners.values()].filter((r) => mandatory.some((c) => c.runner === r.id)).flatMap((r) => r.configFiles ?? []))].filter((p) => objectId(repo, base, p) !== objectId(repo, head, p)).sort() : [];
     const c = consolidate(results);
-    features.push({ slug, classification: "REQUIRED", status: c.status, reasons: c.reasons.slice(0, 10), tiers: tiersOf, pinned, ...(loaderChanged ? { loaderChanged } : {}), ...(configDiffers.length ? { configDiffers } : {}) });
+    features.push({ slug, classification: "REQUIRED", status: c.status, reasons: c.reasons.slice(0, 10), tiers: tiersOf, pinned, ...(configDiffers.length ? { configDiffers } : {}) });
   }
   const worst = features.some((f) => f.status === "FAIL") ? "FAIL" : features.some((f) => f.status !== "PASS" && f.status !== "NOT_APPLICABLE") ? "BLOCKED" : "PASS";
   return { status: reasons.length ? "BLOCKED" : worst, reasons, features, runId: run.id, runAttempt: run.attempt ?? null };
@@ -283,6 +283,9 @@ export function analyze({ repo, base, head, closureDir = null, run = null, closu
   const h0 = shared(head);
   // a code-only change still closes every feature whose plan (BASE or head) declares a changed path as a case input
   const plansAt = (sha, contract) => established(sha).map((s) => ({ slug: s, plan: asJson(read(sha, `specs/${s}/acceptance/plan.json`)), contract: contract && !contract.__invalid ? contract : null })).filter((x) => x.plan && !x.plan.__invalid);
+  // R-1: a change to anything the BASE pinned cases depend on (their root, declared SUT modules or SUT artifacts)
+  // selects every feature established at a pinning BASE (Codex review of 79b8f00)
+  for (const s of pinnedSelection(repo, base, changed, b0.establishedSlugs)) if (!featureSlugs.includes(s)) featureSlugs.push(s);
   for (const s of featuresCoveringChanges([...plansAt(base, b0.contract), ...plansAt(head, h0.contract)], changed)) if (!featureSlugs.includes(s)) featureSlugs.push(s);
   featureSlugs.sort();
   if (h0.contract?.__invalid || h0.cutoff?.__invalid) reasons.push("candidate acceptance governance data is not valid JSON");
@@ -354,7 +357,6 @@ export function analyze({ repo, base, head, closureDir = null, run = null, closu
   // R-1: a feature whose cases are not BASE-pinned was judged by the candidate's own cases: never a silent PASS
   for (const f of closure.features ?? []) {
     if (f.classification === "REQUIRED" && f.pinned === false) findings.push({ kind: "CASES_NOT_PINNED", slug: f.slug, detail: `the cases of ${f.slug} are not pinned by the BASE contract: they are the candidate's own (land them first through a reviewed prerequisite change)` });
-    if (f.loaderChanged) findings.push({ kind: "PINNED_LOADER_CHANGED", slug: f.slug, detail: "the pinned run used a case loader other than the analyzer's own (the candidate changes the platform loader)" });
     for (const c of f.configDiffers ?? []) findings.push({ kind: "PINNED_CONFIG_DIFFERS", slug: f.slug, detail: `${c}: the pinned run used the BASE bytes; the candidate changes them` });
   }
   let status;

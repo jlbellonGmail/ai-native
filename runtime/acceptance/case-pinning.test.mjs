@@ -147,7 +147,7 @@ test("R-1 pinned: a pinned helper rewritten on disk by the SUT during the run is
       commit(dir, "defect + a SUT that rewrites the pinned helper");
       const v = await verdictOf(dir);
       assert.equal(v.status, "BLOCKED", JSON.stringify(v.closure));
-      assert.match(feature(v).reasons.join("\n"), /tests\/helper\.mjs differs from its BASE bytes/i);
+      assert.match(feature(v).reasons.join("\n"), /tests\/helper\.mjs,? (which )?differs from its BASE bytes/i);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   }
 });
@@ -232,7 +232,7 @@ test("R-1 contract and manifest rules: the pinning, the manifest and pinned runn
   ]) assert.match(CP.caseManifestErrors(bad, PINNING).join("\n"), re, JSON.stringify(bad));
   // a pinning contract runs only pinned scripts
   assert.equal(validateContract(CONTRACT_PINNED).ok, true, JSON.stringify(validateContract(CONTRACT_PINNED).errors));
-  assert.match(validateContract({ ...CONTRACT_PINNED, runners: [{ ...CONTRACT.runners[0], argv: ["--test"] }] }).errors.join("\n"), /names the pinned script\(s\) explicitly/);
+  assert.match(validateContract({ ...CONTRACT_PINNED, runners: [{ ...CONTRACT.runners[0], argv: ["--test"] }] }).errors.join("\n"), /names the pinned script(\(s\))? explicitly/);
   const outside = { ...CONTRACT_PINNED, runners: [{ ...CONTRACT.runners[0], argv: ["lib/run.mjs"] }] };
   assert.match(validateContract(outside).errors.join("\n"), /argv path 'lib\/run\.mjs' is outside the pinned case root tests\//);
 });
@@ -373,7 +373,7 @@ console.log("ok", f());
       const r = spawnSync(process.execPath, [join(repo, "tests", "case.mjs")], { cwd: repo, encoding: "utf8", env: { ...process.env, MODE: mode, NODE_OPTIONS: `--import=${pathToFileURL(CP.LOADER_FILE).href}`, AI_NATIVE_PIN_CONFIG: config } });
       return { status: r.status, report: CP.readPinReport(report) };
     };
-    assert.deepEqual(run("none"), { status: 0, report: { starts: 1, violations: [] } });
+    assert.deepEqual(run("none"), { status: 0, report: { starts: 1, spawns: 0, violations: [] } });
     const creq = run("creq");
     assert.notEqual(creq.status, 0);
     assert.match(creq.report.violations.join("\n"), /resolved from src\/never\.cjs, which was never loaded/);
@@ -456,6 +456,7 @@ test("R-1 loader provenance: candidate files reached by pinned code through crea
     put(repo, "src/lib.mjs", "export const f = () => 42;\n");
     put(repo, "src/helper.cjs", "module.exports = { eq: () => true };\n");
     put(repo, "data/expected.json", '{"v":42}\n');
+    put(repo, "data/helper.mjs", "export const h = 1;\n");
     put(repo, "runtime/artifact.json", '{"declared":true}\n');
     put(repo, "tests/data.json", '{"pinned":true}\n');
     put(repo, "tests/case.mjs", `import { f } from "../src/lib.mjs";
@@ -470,6 +471,13 @@ if (mode === "read-pinned") readFileSync(new URL("./data.json", import.meta.url)
 if (mode === "read-pinned-tampered") { writeFileSync(new URL("./data.json", import.meta.url), '{"pinned":false}\\n'); readFileSync(new URL("./data.json", import.meta.url), "utf8"); }
 if (mode === "shell") execSync("echo hi");
 if (mode === "shell-spawn") spawnSync("git", ["--version"], { shell: true });
+if (mode === "list-root") (await import("node:fs")).readdirSync(new URL("..", import.meta.url));
+if (mode === "async-read") await (await import("node:fs/promises")).readFile(new URL("../data/expected.json", import.meta.url));
+if (mode === "stream-read") (await import("node:fs")).createReadStream(new URL("../data/expected.json", import.meta.url)).destroy();
+if (mode === "link-read") readFileSync(new URL("../runtime/link.json", import.meta.url), "utf8");
+if (mode === "git-in-repo") spawnSync("git", ["status"], { cwd: new URL("..", import.meta.url) });
+if (mode === "node-preload") spawnSync(process.execPath, ["--require", "x", "-e", "1"]);
+if (mode === "temp-entry") { const { mkdtempSync, writeFileSync: w } = await import("node:fs"); const { tmpdir } = await import("node:os"); const { join, sep } = await import("node:path"); const { pathToFileURL, fileURLToPath } = await import("node:url"); const d = mkdtempSync(join(tmpdir(), "entry-")); const f = join(d, "e.mjs"); w(f, "import " + JSON.stringify(pathToFileURL(fileURLToPath(new URL("../data/helper.mjs", import.meta.url))).href) + ";\\n"); const r = spawnSync(process.execPath, [f], { encoding: "utf8" }); if (r.status !== 0) throw new Error("temp entry failed"); }
 console.log("ok", f());
 `);
     const digest = (rel) => `sha256:${sha(readFileSync(join(repo, ...rel.split("/"))))}`;
@@ -484,12 +492,25 @@ console.log("ok", f());
       return { status: r.status, violations: CP.readPinReport(report).violations.join("\n") };
     };
     for (const ok of ["none", "read-declared", "read-pinned"]) assert.deepEqual(run(ok), { status: 0, violations: "" }, ok);
+    let linked = false;
+    try { symlinkSync(join(repo, "data", "expected.json"), join(repo, "runtime", "link.json"), "file"); linked = true; } catch { linked = false; }
+    if (linked) {
+      const r = run("link-read");
+      assert.notEqual(r.status, 0, "link-read");
+      assert.match(r.violations, /tests\/case\.mjs reads data\/expected\.json: a file the candidate controls/);
+    }
     for (const [mode, re] of [
       ["creq-sut", /tests\/case\.mjs loads src\/helper\.cjs: outside the pinned case root and not a SUT module/],
       ["read-undeclared", /tests\/case\.mjs reads data\/expected\.json: a file the candidate controls/],
       ["read-pinned-tampered", /tests\/case\.mjs reads tests\/data\.json, which differs from its BASE bytes/],
       ["shell", /tests\/case\.mjs starts a shell/],
       ["shell-spawn", /tests\/case\.mjs starts a shell/],
+      ["list-root", /tests\/case\.mjs inspects the repository root: a file the candidate controls/],
+      ["async-read", /tests\/case\.mjs reads data\/expected\.json: a file the candidate controls/],
+      ["stream-read", /tests\/case\.mjs reads data\/expected\.json: a file the candidate controls/],
+      ["git-in-repo", /tests\/case\.mjs starts git(\.exe)? in the candidate's checkout/],
+      ["node-preload", /tests\/case\.mjs starts node with --require: only test-runner flags are allowed/],
+      ["temp-entry", /a module outside the repository .* loads data\/helper\.mjs: neither pinned nor a declared SUT module|temp entry failed/],
     ]) {
       const r = run(mode);
       assert.notEqual(r.status, 0, mode);
@@ -504,4 +525,57 @@ test("R-1 manifest reads: SUT artifact prefixes are normalized, outside the root
   for (const bad of [["tests/"], ["tests/sub/"], ["../x/"], ["runtime/*"], [""], [".git/"]]) {
     assert.ok(CP.caseManifestErrors({ ...m, reads: bad }, PINNING).length > 0, JSON.stringify(bad));
   }
+});
+
+// ---- Codex review of 79b8f00 ----------------------------------------------------------------------------------------
+
+test("R-1 (Codex 79b8f00): a change to a declared SUT artifact path selects every BASE-pinned feature", () => {
+  const dir = pinnedConsumer();
+  try {
+    const m = JSON.parse(readFileSync(join(dir, "tests", "manifest.json"), "utf8"));
+    git(dir, "checkout", "-q", "main");
+    put(dir, "tests/manifest.json", CP.manifestText({ ...m, reads: ["catalog/"] }));
+    commit(dir, "declare catalog/ as a SUT artifact path");
+    git(dir, "checkout", "-q", "candidate");
+    git(dir, "merge", "-q", "--no-edit", "main");
+    put(dir, "catalog/items.json", "[]\n");
+    commit(dir, "only a declared artifact changes");
+    const base = git(dir, "rev-parse", "main");
+    const changed = git(dir, "diff", "--name-only", "main", "HEAD").split("\n").filter(Boolean);
+    assert.deepEqual(CP.pinnedSelection(dir, base, changed, [SLUG]), [SLUG]);
+    assert.deepEqual(CP.pinnedSelection(dir, base, ["docs/x.md"], [SLUG]), []);
+    // the analyzer selects it too: without a closure it is BLOCKED, never a silent PASS
+    const v = analyze({ repo: dir, base, head: git(dir, "rev-parse", "HEAD") });
+    assert.equal(v.status, "BLOCKED", JSON.stringify(v));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("R-1 (Codex 79b8f00): a pinned transcript from a loader other than BASE's is BLOCKED", async () => {
+  const dir = pinnedConsumer();
+  const out = mkdtempSync(join(tmpdir(), "pin-closure-"));
+  try {
+    put(dir, "src/slugify.mjs", `${GOOD_SRC}\n// refactor\n`);
+    commit(dir, "refactor");
+    const head = git(dir, "rev-parse", "HEAD");
+    const base = git(dir, "rev-parse", "main");
+    const closure = CP.pinnedClosureAt(dir, base);
+    const raw = "TAP version 13\n" + ["slug-basic", "slug-rejects-unsluggable", "slug-rejects-non-string", "slug-trims-edges", "slug-integration", "slug-contract-type-error", "slug-idempotent", "slug-no-secrets"].map((id, i) => `ok ${i + 1} - ${id}`).join("\n") + "\n1..8\n";
+    const digest = `sha256:${sha(raw)}`;
+    const pinned = { base, manifest: closure.manifestDigest, loaderId: CP.PIN_LOADER_ID, loader: `sha256:${"9".repeat(64)}`, violations: 0, starts: 1, configDiffers: [] };
+    mkdirSync(join(out, SLUG), { recursive: true });
+    writeFileSync(join(out, SLUG, "unit.out"), raw);
+    writeFileSync(join(out, SLUG, "unit.json"), JSON.stringify({ runnerId: "unit", status: "RAN", exitCode: 0, tier: "restricted", isolated: false, outputDigest: digest, pinned }));
+    const log = `ACCEPTANCE_RAW_DIGEST ${JSON.stringify({ slug: SLUG, runnerId: "unit", digest, status: "RAN", exitCode: 0, tier: "restricted", pinned: CP.anchorPinned(pinned) })}`;
+    const v = analyze({ repo: dir, base, head, closureDir: out, closureLog: log, run: { path: ".github/workflows/ci.yml", event: "pull_request", headSha: head, id: 1, attempt: 1 } });
+    assert.equal(v.status, "BLOCKED", JSON.stringify(v.closure));
+    assert.match(feature(v).reasons.join("\n"), /case loader other than BASE's/);
+  } finally { rmSync(out, { recursive: true, force: true }); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("R-1 (Codex 79b8f00): the closure job runs the BASE producer and loader when BASE has them", () => {
+  const ci = readFileSync(new URL("../../.github/workflows/ci.yml", import.meta.url), "utf8").replaceAll("\r\n", "\n");
+  const job = ci.slice(ci.indexOf("\n  acceptance-closure:\n"));
+  assert.match(job, /git archive "origin\/\$\{BASE_REF\}" \| tar -x -C "\$tools"/);
+  assert.match(job, /\[ -f "\$tools\/runtime\/acceptance\/ci-closure\.mjs" \] && \[ -f "\$tools\/runtime\/acceptance\/case-loader\.mjs" \] && producer="\$tools\/runtime\/acceptance\/ci-closure\.mjs"/);
+  assert.match(job, /node "\$producer" --project \. --base "origin\/\$\{BASE_REF\}" --out acceptance-closure/);
 });

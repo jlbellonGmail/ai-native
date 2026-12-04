@@ -158,6 +158,17 @@ A consumer without a validation contract gets `BLOCKED` with an actionable diagn
     declared SUT artifact paths (`reads` in the manifest: directory prefixes or files), the temp directory, or paths
     outside the repository. Any other file of the candidate's tree is a violation. A shell started by pinned code is a
     violation (its commands cannot be attributed). This is observation of what actually runs, not static analysis.
+    Covered channels: module resolution (a failed one too), `fs` reads in sync, callback, promise and stream forms,
+    `copyFile`/`cp`/`openAsBlob`/`readlink`, directory listings (the repository root included) and stat/exists; the
+    effective target of a link is checked as well as the given path. Node processes pinned code starts may carry only
+    test-runner flags, are counted, and each must record its own loader start (fewer starts than processes: BLOCKED).
+    Any other executable pinned code starts must not run in, or be pointed at, the candidate's checkout. A module
+    outside the repository (a generated temp entry) may load repository files only if they are pinned or declared SUT;
+  * the closure job (`ci.yml`) runs the producer and the loader from BASE (Git objects of the target branch, outside the
+    candidate checkout) when BASE has them; the candidate's own copies never produce pinned evidence;
+  * a change to anything the BASE pinned cases depend on (the root, a declared `sut` module or `reads` path) selects
+    every established pinned feature, in the producer and in the analyzer;
+  * pinning needs synchronous module hooks (Node >= 22.15; CI uses 24): an older runtime is BLOCKED with that reason.
 
   A violation throws and is recorded; the producer marks the runner BLOCKED. A pinning contract also refuses a runner
   whose argv names a script outside the root. The trusted analyzer accepts a pinned feature's output only with:
@@ -172,7 +183,7 @@ A consumer without a validation contract gets `BLOCKED` with an actionable diagn
     prerequisite change (they become BASE), then the implementation is judged by them.
   * `CASE_DEFINITION_CHANGED`: a changed path under the pinned root (manifest included), a changed `casePinning`, or
     a changed plan of a BASE-pinned feature. This verdict ran the BASE bytes; the change becomes the next BASE.
-  * `PINNED_LOADER_CHANGED`: the run declared a loader other than the analyzer's own.
+  * (a pinned transcript from a loader other than BASE's, the analyzer's own, is BLOCKED, not a finding).
   * `PINNED_CONFIG_DIFFERS`: the candidate changes a configuration file the pinned run took from BASE.
 
   The early `ci.yml` HITL derivation reports `CASE_DEFINITION_CHANGED` too. Pinning applies to node runners at the

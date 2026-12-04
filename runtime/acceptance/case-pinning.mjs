@@ -224,21 +224,38 @@ export function materializePinned(project, closure, sha, configFiles = []) {
 
 export const PINNABLE_TIERS = new Set(["restricted", "node-permission"]);
 
+/**
+ * R-1 selection: the established features whose BASE-pinned cases depend on a changed path (the pinned root, a declared
+ * SUT module or a declared SUT artifact path). A change to anything the pinned tests touch re-runs them.
+ */
+export function pinnedSelection(repo, sha, changed, established) {
+  if (!established.length || !changed.length) return [];
+  const c = pinnedClosureAt(repo, sha);
+  if (c.status !== "PINNED") return [];
+  const rootDir = `${c.pinning.root}/`;
+  const sutSet = new Set(c.manifest.sut);
+  const reads = (c.manifest.reads ?? []).map(String);
+  const hit = changed.some((p) => p.startsWith(rootDir) || sutSet.has(p) || reads.some((r) => (r.endsWith("/") ? p.startsWith(r) : p === r)));
+  return hit ? [...established] : [];
+}
+
 /** The loader report of one run: { starts, violations: string[] } (unreadable = no start, which is BLOCKED). */
 export function readPinReport(file) {
   let text = "";
   try { text = readFileSync(file, "utf8"); } catch { return { starts: 0, violations: [] }; }
   let starts = 0;
+  let spawns = 0;
   const violations = [];
   for (const line of text.split("\n")) {
     if (!line.trim()) continue;
     let r;
     try { r = JSON.parse(line); } catch { violations.push("unparseable loader report line"); continue; }
     if (r?.event === "start") starts += 1;
+    else if (r?.event === "spawn") spawns += 1;
     else if (r?.event === "violation") violations.push(String(r.message ?? "violation").slice(0, 300));
     else violations.push("unknown loader report event");
   }
-  return { starts, violations };
+  return { starts, spawns, violations };
 }
 
 /**
@@ -277,6 +294,8 @@ export async function runPinnedFeature({ project, slug, sha, closure, configDiff
       let reasons = r.reasons ?? [];
       if (status === "RAN" && rep.violations.length) { status = "BLOCKED"; reasons = [`pinned closure violation: ${rep.violations[0]}`]; }
       else if (status === "RAN" && rep.starts === 0) { status = "BLOCKED"; reasons = ["the pinned run has no loader start record: the BASE loader did not run"]; }
+      // every node process or worker the run started must have started the loader too
+      else if (status === "RAN" && rep.starts < rep.spawns + 1) { status = "BLOCKED"; reasons = [`${rep.spawns + 1 - rep.starts} node process(es) or worker(s) of the pinned run started without the case loader`]; }
       meta = { runnerId, status, exitCode: r.exitCode ?? null, tier: r.tier ?? runner.isolation, isolated: Boolean(r.isolated), reasons, outputDigest: stdout ? sha256(stdout) : null, pinned };
       rmSync(outDir, { recursive: true, force: true });
     }

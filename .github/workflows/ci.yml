@@ -320,7 +320,15 @@ jobs:
           BASE_REF: ${{ github.event.pull_request.base.ref }}
         run: |
           git fetch --no-tags origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
-          node runtime/acceptance/ci-closure.mjs --base "origin/${BASE_REF}" --out acceptance-closure
+          # R-1: the producer and the case loader come from BASE when BASE has them (Git objects of the target branch,
+          # outside the candidate checkout); the candidate's own copies never produce pinned evidence
+          tools="$RUNNER_TEMP/base-tools"
+          mkdir -p "$tools"
+          git archive "origin/${BASE_REF}" | tar -x -C "$tools"
+          producer="runtime/acceptance/ci-closure.mjs"
+          [ -f "$tools/runtime/acceptance/ci-closure.mjs" ] && [ -f "$tools/runtime/acceptance/case-loader.mjs" ] && producer="$tools/runtime/acceptance/ci-closure.mjs"
+          echo "closure producer: $producer"
+          node "$producer" --project . --base "origin/${BASE_REF}" --out acceptance-closure
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: acceptance-closure

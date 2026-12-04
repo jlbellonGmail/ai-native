@@ -1,12 +1,11 @@
 // Pinned copy (R-1) of evaluation/fixtures/working-tree-release.mjs for the acceptance cases.
 // Test helper: a release bundle built from the WORKING TREE (what `build.mjs` builds from a commit), so tests exercise code that is not
 // committed yet. Same shipped-path rules as the real build (runtime/release/bundle.mjs), a fabricated platform.json.
-import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
-import { isShipped } from "../../../runtime/release/bundle.mjs";
+import { INCLUDE_PREFIXES, isShipped } from "../../../runtime/release/bundle.mjs";
 import { writeTar } from "../../../runtime/bootstrap/tar.mjs";
 import { sha256 } from "../../../runtime/bootstrap/cache.mjs";
 
@@ -20,9 +19,17 @@ const bootstrapOf = (b) => {
 };
 
 export function workingTreeRelease({ version = "v9.9.9", commit = "c".repeat(40), bootstrap = undefined, mutate = (files) => files } = {}) {
-  const ls = spawnSync("git", ["ls-files", "-co", "--exclude-standard", "-z"], { cwd: REPO_ROOT, encoding: "utf8", maxBuffer: 256 * 1024 * 1024 });
+  // R-1: the shipped prefixes are walked in JS (attributed reads of declared SUT artifacts), not listed by an external
+  // git process in the candidate's checkout; ignored tooling directories are skipped as git would
+  const IGNORED = new Set(["node_modules", ".pnpm-store", ".next", "dist", "build", "coverage", ".cache", "logs"]);
   const entries = {};
-  for (const path of ls.stdout.split("\0").filter(Boolean)) if (isShipped(path)) entries[path] = readFileSync(join(REPO_ROOT, path));
+  const walk = (rel) => {
+    for (const d of readdirSync(join(REPO_ROOT, rel), { withFileTypes: true })) {
+      const r = `${rel}${d.name}`;
+      if (d.isDirectory()) { if (!IGNORED.has(d.name)) walk(`${r}/`); } else if (d.isFile() && isShipped(r) && !/\.log$|(^|\/)(\.DS_Store|Thumbs\.db)$/.test(r)) entries[r] = readFileSync(join(REPO_ROOT, r));
+    }
+  };
+  for (const prefix of INCLUDE_PREFIXES) { try { walk(prefix); } catch (error) { if (error?.code !== "ENOENT") throw error; } }
   entries["platform.json"] = `${JSON.stringify({ schemaVersion: 1, version, commit, digest: `sha256:${"0".repeat(64)}`, generatedAt: "2026-10-13T00:00:00Z", components: { "unit-event": { version: "1" } }, capabilities: [], ...(bootstrapOf(bootstrap) ? { bootstrap: bootstrapOf(bootstrap) } : {}) }, null, 2)}\n`;
   const bytes = gzipSync(writeTar(mutate(entries)));
   return { bytes, digest: `sha256:${sha256(bytes)}`, version, commit };

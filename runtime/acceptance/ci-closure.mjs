@@ -12,7 +12,7 @@ import { DEFAULT_MANIFEST_PATH, runFeatureAcceptance } from "./feature.mjs";
 import { buildGraph } from "./graph.mjs";
 import { analyzeImpact, gitRefResolver } from "./impact.mjs";
 import { featuresCoveringChanges } from "./evidence.mjs";
-import { materializePinned, pinnedClosureAt, runPinnedFeature } from "./case-pinning.mjs";
+import { materializePinned, pinnedClosureAt, pinnedSelection, runPinnedFeature } from "./case-pinning.mjs";
 import { runRunner } from "./runner.mjs";
 
 export function changedFeatureSlugs(project, base) {
@@ -103,7 +103,11 @@ export async function closureRun({ project, base, outDir, log = (line) => proces
   const features = [];
   const impact = impactSelection(project, base);
   // changed features plus affected consumers, each run once
-  const selected = [...new Set([...changedFeatureSlugs(project, base), ...impact.slugs])].sort();
+  const baseShaSel = execFileSync("git", ["rev-parse", "--verify", `${base}^{commit}`], { cwd: project, encoding: "utf8" }).trim();
+  const changedSel = execFileSync("git", ["diff", "--name-only", "--no-renames", "-z", `${base}...HEAD`], { cwd: project, encoding: "utf8" }).split("\0").filter(Boolean);
+  let establishedSel = [];
+  try { establishedSel = execFileSync("git", ["ls-tree", "-r", "--name-only", baseShaSel, "--", "specs"], { cwd: project, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 }).split("\n").map((p) => /^specs\/([^/]+)\/acceptance\/plan\.json$/.exec(p)?.[1]).filter(Boolean); } catch { establishedSel = []; }
+  const selected = [...new Set([...changedFeatureSlugs(project, base), ...impact.slugs, ...pinnedSelection(project, baseShaSel, changedSel, establishedSel)])].sort();
   // R-1: a feature whose plan exists at BASE runs the BASE cases from BASE bytes when the BASE contract pins them;
   // the others run the candidate's own cases (the trusted analyzer makes that a human finding, never a PASS)
   const baseSha = execFileSync("git", ["rev-parse", "--verify", `${base}^{commit}`], { cwd: project, encoding: "utf8" }).trim();

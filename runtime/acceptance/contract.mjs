@@ -163,9 +163,11 @@ export function validateContract(contract) {
   if (contract.casePinning !== undefined && !pe.length) {
     const root = contract.casePinning.root;
     for (const r of contract.runners) {
-      const scripts = r.argv.filter((x) => !x.startsWith("-") && !x.includes("{resultFile}"));
-      if (!scripts.length) errors.push(`runner ${r.id}: a pinning contract names the pinned script(s) explicitly (bare discovery would run files of the candidate checkout)`);
-      for (const a of scripts) {
+      // node: the first positional token is the script, the rest are its own arguments (Codex review of 79b8f00)
+      if (r.executable !== "node") continue; // other runners are BLOCKED when a pinned feature uses them
+      const first = r.argv.find((x) => !x.startsWith("-") && !x.includes("{resultFile}"));
+      if (!first) errors.push(`runner ${r.id}: a pinning contract names the pinned script explicitly (bare discovery would run files of the candidate checkout)`);
+      for (const a of first ? [first] : []) {
         const rel = r.cwd === "." ? normalizeRepoPath(a) : normalizeRepoPath(`${r.cwd}/${a}`);
         if (rel === null || !rel.startsWith(`${root}/`)) errors.push(`runner ${r.id}: argv path '${a.slice(0, 60)}' is outside the pinned case root ${root}/`);
       }
