@@ -134,13 +134,15 @@ export function featuresCoveringChanges(plans, changedPaths) {
 }
 
 /**
- * Every repository input of a plan's cases: their SUT paths plus, for the runners they use, the argv paths (the
+ * Every repository input of a plan's cases: their SUT paths and datasets plus, for the runners they use, the argv paths (the
  * test scripts) and the declared configuration files (fourth review: a rewritten test script or a changed config
  * file must re-select the feature, as they already count as case inputs for the fingerprint).
  */
 export function planInputs(plan, contract) {
   const cases = Array.isArray(plan?.cases) ? plan.cases : [];
   const inputs = cases.flatMap((k) => (Array.isArray(k?.sutPaths) ? k.sutPaths : []));
+  // a changed dataset (or its generator) re-selects the feature too: the pinned closure runs it with its BASE bytes
+  for (const d of Array.isArray(plan?.datasets) ? plan.datasets : []) for (const k of ["path", "generator"]) if (typeof d?.[k] === "string") inputs.push(d[k]);
   const used = new Set(cases.map((k) => k?.runner));
   for (const r of Array.isArray(contract?.runners) ? contract.runners : []) {
     if (!used.has(r?.id)) continue;

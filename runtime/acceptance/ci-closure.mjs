@@ -100,13 +100,22 @@ export async function closureRun({ project, base, outDir, log = (line) => proces
   const pinnedBase = pinnedClosureAt(project, baseSha);
   const atBase = (slug) => { try { execFileSync("git", ["cat-file", "-e", `${baseSha}:specs/${slug}/acceptance/plan.json`], { cwd: project, stdio: "ignore" }); return true; } catch { return false; } };
   const pinnedSlugs = pinnedBase.status === "PINNED" ? selected.filter(atBase) : [];
-  for (const slug of selected.filter((x) => !pinnedSlugs.includes(x))) {
+  // a BASE whose pinning is invalid never falls back to the candidate's own cases for an established feature
+  const refused = pinnedBase.status === "INVALID" ? selected.filter(atBase) : [];
+  for (const slug of refused) features.push({ slug, classification: "REQUIRED", localStatus: "BLOCKED", pinned: true, reasons: pinnedBase.reasons.slice(0, 5) });
+  for (const slug of selected.filter((x) => !pinnedSlugs.includes(x) && !refused.includes(x))) {
     const st = await runFeatureAcceptance(project, slug, { base, rawDir: join(outDir, slug), onRaw: (x) => anchor({ slug, ...x }) });
     features.push({ slug, classification: st.classification, localStatus: st.status, pinned: false });
   }
   if (pinnedSlugs.length) {
     // the candidate's tree is disposable here: its case root and the pinned runners' configuration become BASE bytes
     const configFiles = (Array.isArray(pinnedBase.contract.runners) ? pinnedBase.contract.runners : []).flatMap((r) => (Array.isArray(r?.configFiles) ? r.configFiles : []));
+    // the datasets the BASE plans declare: the run reads the bytes the analyzer validates (BASE, from Git)
+    for (const slug of pinnedSlugs) {
+      let plan = null;
+      try { plan = JSON.parse(execFileSync("git", ["show", `${baseSha}:specs/${slug}/acceptance/plan.json`], { cwd: project, encoding: "utf8", maxBuffer: 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] })); } catch { plan = null; }
+      for (const d of Array.isArray(plan?.datasets) ? plan.datasets : []) if (typeof d?.path === "string") configFiles.push(d.path);
+    }
     const mat = materializePinned(project, pinnedBase, baseSha, configFiles);
     for (const slug of pinnedSlugs) {
       if (!mat.ok) { features.push({ slug, classification: "REQUIRED", localStatus: "BLOCKED", pinned: true, reasons: mat.reasons }); continue; }

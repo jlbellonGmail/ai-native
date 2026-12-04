@@ -133,17 +133,22 @@ A consumer without a validation contract gets `BLOCKED` with an actionable diagn
   * the BASE tree under the root must hold exactly the manifest's files, as regular blobs, with exactly its digests
     (otherwise the feature is BLOCKED: there is no fall back to the candidate's cases);
   * the candidate's root is replaced by those BASE bytes, read from Git objects (its edits, deletions and added files
-    under the root have no effect), and the BASE bytes of the pinned runners' `configFiles` are written too; a
-    symlinked parent of the root is refused;
-  * the BASE plan's mandatory cases run with the BASE contract's runners, with the platform loader
-    (`runtime/acceptance/case-loader.mjs`) preloaded through `NODE_OPTIONS` into every node process of the run.
+    under the root have no effect). The BASE bytes of the pinned runners' `configFiles` and of the BASE plans'
+    dataset files are written too. A symlinked parent of the root is refused. A BASE whose pinning is invalid never
+    runs the candidate's cases for an established feature (BLOCKED);
+  * the BASE plan's mandatory cases run with the BASE contract's runners, the platform loader
+    (`runtime/acceptance/case-loader.mjs`) preloaded through `NODE_OPTIONS`. The loader re-injects itself into node
+    children and worker threads whose caller replaces the environment or the worker `execArgv`. The feature is
+    classified by the BASE spec and cutoff, so the candidate cannot move it into its own cutoff.
 
   The loader enforces, for every module node loads (static, dynamic, ESM, CommonJS):
   * a file under the root is loaded only with its BASE digest, so a SUT that rewrites a pinned file during the run is
     caught when the file loads;
   * a pinned file may load only node builtins, other manifest files, or modules the BASE manifest declares in `sut`.
-    A helper outside the root, a redirected or computed specifier that resolves elsewhere, a `data:`/`http:` module
-    or a package is a violation;
+    A helper outside the root, a temp-directory module, a redirected or computed specifier that resolves elsewhere,
+    a `data:`/`http:` module or a package is a violation. Paths are compared with their exact case;
+  * a module is resolved only from an origin that was itself loaded (a `createRequire` origin naming a file that
+    was never loaded is a violation);
   * a node process entry is a pinned file, a declared SUT module, or a file in the temp directory (generated
     fixtures).
 
@@ -151,11 +156,12 @@ A consumer without a validation contract gets `BLOCKED` with an actionable diagn
   whose argv names a script outside the root. The trusted analyzer accepts a pinned feature's output only with:
   * pinning metadata of this BASE SHA, of the BASE manifest digest and of the platform loader;
   * zero violations and at least one loader start;
-  * the same fields anchored in the producing job log.
+  * the same fields, start count included, anchored in the producing job log.
 
   Anything else is BLOCKED. Governance findings (NEEDS_HUMAN):
-  * `CASES_NOT_PINNED`: a REQUIRED feature with no plan at BASE, or a BASE without `casePinning`. Its cases are
-    the candidate's own, so it never closes silently. A new feature's cases are first landed through a reviewed
+  * `CASES_NOT_PINNED`: a REQUIRED feature with no plan at BASE; and, project-wide, a BASE with established features
+    but no `casePinning`, whichever feature the change selects. Its cases are the candidate's own, so it never closes
+    silently. `CASE_PINNING_INVALID`: a BASE whose pinning does not match its manifest. A new feature's cases are first landed through a reviewed
     prerequisite change (they become BASE), then the implementation is judged by them.
   * `CASE_DEFINITION_CHANGED`: a changed path under the pinned root (manifest included), a changed `casePinning`, or
     a changed plan of a BASE-pinned feature. This verdict ran the BASE bytes; the change becomes the next BASE.
@@ -164,7 +170,19 @@ A consumer without a validation contract gets `BLOCKED` with an actionable diagn
 
   The early `ci.yml` HITL derivation reports `CASE_DEFINITION_CHANGED` too. Pinning applies to node runners at the
   `restricted` and `node-permission` tiers; a pinned feature with another runner (python, container) is BLOCKED,
-  never run unpinned.
+  never run unpinned. At those tiers a closure is always `CLOSURE_NOT_ISOLATED` too, so a pinned feature never
+  closes PASS without the human decision.
+
+  What pinning guarantees, and what it does not:
+  * guaranteed: the PR's edits to the case root, the manifest, the plan, the contract, the runner configuration and
+    the plan datasets do not change what this verdict runs; a test-side module outside the declared closure, a
+    digest mismatch at load, or an invalid BASE pinning is BLOCKED or NEEDS_HUMAN, never PASS;
+  * not guaranteed: the loader, its report file and the child/worker re-injection are in-process controls. Code
+    under test runs in the case process as the same OS user and can undo them at run time, patch objects in memory
+    or rewrite files. That is active sabotage by the product code, outside what pinning can stop; the human review
+    of the product diff (always required at these tiers) is the control;
+  * not guaranteed: data a pinned case reads with `fs` (not as a module) from outside the root is the PR's bytes
+    unless it is a declared plan dataset. Test-side data belongs under the root or in a dataset.
 - **Consumers.** The reusable `l3-consumer.yml`, from the platform commit pinned by the consumer's BASE lock, runs
   `acceptance-closure` (its own job, fresh head checkout), `acceptance-analyze` (no product test, candidate as Git
   objects), `acceptance-human` (consumer-owned Environment, input `acceptance-environment`) and

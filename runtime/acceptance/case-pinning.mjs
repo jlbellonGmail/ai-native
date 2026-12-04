@@ -187,7 +187,9 @@ export function materializePinned(project, closure, sha, configFiles = []) {
   for (const [rel, bytes] of closure.files) write(rel, bytes);
   write(closure.pinning.manifest, closure.manifestBytes);
   // the root must be where the repository says it is (no symlinked ancestor redirecting the writes or the loads)
-  if (realpathSync(rootAbs) !== resolve(rootAbs)) return { ok: false, reasons: ["the pinned case root resolves outside its repository location (symlinked parent)"], configDiffers: [] };
+  // Windows paths are case-insensitive: compare folded there (an ancestor spelled in another case is the same path)
+  const same = (a, b) => (process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b);
+  if (!same(realpathSync(rootAbs), resolve(rootAbs))) return { ok: false, reasons: ["the pinned case root resolves outside its repository location (symlinked parent)"], configDiffers: [] };
   const configDiffers = [];
   for (const p of [...new Set(configFiles)].sort()) {
     if (!cleanRepoPath(p)) return { ok: false, reasons: [`configuration file ${String(p).slice(0, 80)} is not a normalized repository path`], configDiffers };
@@ -272,7 +274,7 @@ export async function runPinnedFeature({ project, slug, sha, closure, configDiff
 }
 
 /** The pinned fields the job-log anchor carries (the artifact metadata must equal them). */
-export const anchorPinned = (p) => ({ base: p.base, manifest: p.manifest, loader: p.loader, violations: p.violations });
+export const anchorPinned = (p) => ({ base: p.base, manifest: p.manifest, loader: p.loader, violations: p.violations, starts: p.starts });
 
 /**
  * Analyzer side: why a pinned runner's metadata cannot stand, or null. `expected` = { base, manifestDigest }.
@@ -287,7 +289,7 @@ export function pinnedMetaProblem(meta, anchor, expected) {
   if (!Number.isInteger(p.violations) || p.violations !== 0) return `the pinned run recorded a loader violation${Array.isArray(meta.reasons) && meta.reasons[0] ? ` (${String(meta.reasons[0]).slice(0, 240)})` : ""}`;
   if (!Number.isInteger(p.starts) || p.starts < 1) return "the pinned run has no loader start record";
   const a = anchor?.pinned;
-  if (!isObj(a) || a.base !== p.base || a.manifest !== p.manifest || a.loader !== p.loader || a.violations !== p.violations) return "the pinning metadata in the artifact differs from the record anchored in the producing job log";
+  if (!isObj(a) || a.base !== p.base || a.manifest !== p.manifest || a.loader !== p.loader || a.violations !== p.violations || a.starts !== p.starts) return "the pinning metadata in the artifact differs from the record anchored in the producing job log";
   return null;
 }
 
@@ -302,10 +304,10 @@ export function caseDefinitionFindings({ changed, baseContract, headContract, es
   const roots = [...new Set([bp?.root, hp?.root].filter((r) => typeof r === "string" && r))];
   const out = [];
   const paths = changed.filter((p) => roots.some((r) => p === r || p.startsWith(`${r}/`)));
-  for (const p of paths.slice(0, 20)) out.push({ kind: "CASE_DEFINITION_CHANGED", detail: `${p}: a pinned case file; this verdict ran the BASE bytes, the change becomes the BASE of the next one` });
+  for (const p of paths.slice(0, 20)) out.push({ kind: "CASE_DEFINITION_CHANGED", detail: `${p}: a pinned case file; a BASE-pinned closure runs the BASE bytes, and the change becomes the BASE of the next verdict` });
   if (paths.length > 20) out.push({ kind: "CASE_DEFINITION_CHANGED", detail: `${paths.length - 20} more changed path(s) under the pinned case root` });
   if (JSON.stringify(bp) !== JSON.stringify(hp)) out.push({ kind: "CASE_DEFINITION_CHANGED", detail: "acceptance/validation-contract.json: casePinning differs from BASE" });
-  if (bp) for (const s of establishedAtBase) if (changed.includes(`specs/${s}/acceptance/plan.json`)) out.push({ kind: "CASE_DEFINITION_CHANGED", slug: s, detail: `specs/${s}/acceptance/plan.json: the plan of a BASE-pinned feature (this verdict ran the BASE plan)` });
+  if (bp) for (const s of establishedAtBase) if (changed.includes(`specs/${s}/acceptance/plan.json`)) out.push({ kind: "CASE_DEFINITION_CHANGED", slug: s, detail: `specs/${s}/acceptance/plan.json: the plan of a BASE-pinned feature (a pinned closure runs the BASE plan)` });
   return out;
 }
 

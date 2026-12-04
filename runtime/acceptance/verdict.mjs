@@ -137,10 +137,14 @@ export function deriveClosure({ repo, base = null, head, slugs, closureDir, run,
   const features = [];
   for (const slug of slugs) {
     if (!SLUG.test(slug)) { reasons.push("invalid feature slug"); continue; }
-    const spec = read(`specs/${slug}/spec.md`);
-    const cls = classifyFeature({ slug, specText: spec.text ?? "", legacySlugs: Array.isArray(cutoff?.slugs) ? cutoff.slugs : [] });
-    if (cls.kind !== "REQUIRED") { features.push({ slug, classification: cls.kind, status: cls.kind === "LEGACY" ? "NOT_APPLICABLE" : "BLOCKED", reasons: cls.reasons }); continue; }
     const established = base !== null && gitBlob(repo, base, `specs/${slug}/acceptance/plan.json`).text !== undefined;
+    // an established feature is classified by the BASE spec and cutoff when BASE pins its cases: the candidate
+    // cannot move it into its own cutoff to skip the BASE results (Codex review of 0115f5b)
+    const byBase = established && pinnedBase.status !== "ABSENT" && pinnedBase.status !== "UNPINNED";
+    const spec = byBase ? gitBlob(repo, base, `specs/${slug}/spec.md`) : read(`specs/${slug}/spec.md`);
+    const clsCutoff = byBase ? baseCutoff : cutoff;
+    const cls = classifyFeature({ slug, specText: spec.text ?? "", legacySlugs: Array.isArray(clsCutoff?.slugs) ? clsCutoff.slugs : [] });
+    if (cls.kind !== "REQUIRED") { features.push({ slug, classification: cls.kind, status: cls.kind === "LEGACY" ? "NOT_APPLICABLE" : "BLOCKED", reasons: cls.reasons }); continue; }
     if (established && pinnedBase.status === "INVALID") { features.push({ slug, classification: "REQUIRED", status: "BLOCKED", pinned: true, reasons: pinnedBase.reasons.slice(0, 5).map((r) => `BASE case pinning: ${r}`) }); continue; }
     const pinned = established && pinnedBase.status === "PINNED";
     const src = pinned ? base : head;
@@ -283,6 +287,14 @@ export function analyze({ repo, base, head, closureDir = null, run = null, closu
   // and the candidate. The verdict runs the BASE bytes, so a candidate edit cannot change this verdict; it becomes the
   // BASE of the next one, so it is a governance finding (a path test over declared roots, not a discovery)
   findings.push(...caseDefinitionFindings({ changed, baseContract: b0.contract, headContract: h0.contract, establishedAtBase: b0.establishedSlugs }));
+  // with established features at BASE, a BASE that pins no cases (or pins them invalidly) cannot keep the candidate
+  // from editing the cases that judge it, whichever feature the change selects: never a silent PASS (Codex review of
+  // 0115f5b; the removed static check used to cover helper edits here)
+  if (b0.establishedSlugs.length) {
+    const pb = pinnedClosureAt(repo, base);
+    if (pb.status === "UNPINNED" || pb.status === "ABSENT") findings.push({ kind: "CASES_NOT_PINNED", detail: "the BASE validation contract pins no cases (no casePinning): the established features' cases are candidate-editable" });
+    else if (pb.status === "INVALID") findings.push({ kind: "CASE_PINNING_INVALID", detail: `the BASE case pinning is invalid: ${pb.reasons[0] ?? "unknown"}` });
+  }
   for (const slug of slugs) {
     const pb = read(base, `specs/${slug}/acceptance/plan.json`);
     const ph = read(head, `specs/${slug}/acceptance/plan.json`);
@@ -312,9 +324,12 @@ export function analyze({ repo, base, head, closureDir = null, run = null, closu
   }
   if (consumers.size) {
     const mapped = new Set();
-    for (const s of specSlugs(head)) {
-      const plan = SLUG.test(s) ? asJson(read(head, `specs/${s}/acceptance/plan.json`)) : null;
-      if (plan && !plan.__invalid && consumers.has(plan.moduleId)) { mapped.add(plan.moduleId); if (!featureSlugs.includes(s)) featureSlugs.push(s); }
+    // BASE plans count too: moving a moduleId to another plan in the candidate cannot displace a BASE feature
+    for (const sha of [base, head]) {
+      for (const s of specSlugs(sha)) {
+        const plan = SLUG.test(s) ? asJson(read(sha, `specs/${s}/acceptance/plan.json`)) : null;
+        if (plan && !plan.__invalid && consumers.has(plan.moduleId)) { mapped.add(plan.moduleId); if (!featureSlugs.includes(s)) featureSlugs.push(s); }
+      }
     }
     // an affected consumer module with no feature plan at the head cannot be closed: fail closed, never skipped
     for (const c of consumers) if (!mapped.has(c)) reasons.push(`impact: affected consumer module ${c} has no acceptance plan at the head SHA`);

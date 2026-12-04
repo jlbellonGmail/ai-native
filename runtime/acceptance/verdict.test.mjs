@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { analyze, CLOSURE_WORKFLOW } from "./verdict.mjs";
 import { closureRun, changedFeatureSlugs } from "./ci-closure.mjs";
 import { makeConsumer, git, put, SLUG, GOOD_SRC, CONTRACT } from "./acceptance.fixture.mjs";
+import { buildCaseManifest, manifestText } from "./case-pinning.mjs";
 
 const commitAll = (dir, msg) => { git(dir, "add", "-A"); git(dir, "commit", "-qm", msg); return git(dir, "rev-parse", "HEAD"); };
 const runOf = (head, over = {}) => ({ path: CLOSURE_WORKFLOW, event: "pull_request", headSha: head, id: 1, attempt: 1, ...over });
@@ -42,7 +43,11 @@ test("a change outside every plan's inputs is PASS; touching a declared input ne
     const base = commitAll(dir, "base feature");
     put(dir, "tools/unrelated.mjs", "export const x = 1;\n");
     const head = commitAll(dir, "unrelated tooling");
-    assert.equal(analyze({ repo: dir, base, head }).status, "PASS");
+    // R-1 (Codex review of 0115f5b): a BASE with an established feature but no case pinning is never a silent PASS
+    const unpinned = analyze({ repo: dir, base, head });
+    assert.equal(unpinned.status, "NEEDS_HUMAN");
+    assert.deepEqual(unpinned.findings.map((f) => f.kind), ["CASES_NOT_PINNED"]);
+    assert.deepEqual(unpinned.reasons, []);
     // review finding 2: refactoring the feature's code (an input of its cases) is never PASS without a closure
     put(dir, "src/slugify.mjs", `${readFileSync(join(dir, "src/slugify.mjs"), "utf8")}// refactor\n`);
     const refactor = commitAll(dir, "refactor");
@@ -52,6 +57,17 @@ test("a change outside every plan's inputs is PASS; touching a declared input ne
     const bad = commitAll(dir, "broken contract");
     assert.equal(analyze({ repo: dir, base, head: bad }).status, "BLOCKED");
   } finally { rmSync(dir, { recursive: true, force: true }); }
+  // with the cases pinned by BASE, a change outside every plan's inputs is PASS
+  const pinning = { root: "tests", manifest: "tests/manifest.json", loader: "ai-native-case-loader/1" };
+  const pdir = makeConsumer({ contract: { ...CONTRACT, casePinning: pinning } });
+  try {
+    put(pdir, pinning.manifest, manifestText(buildCaseManifest(pdir, pinning, ["src/slugify.mjs"])));
+    const base = commitAll(pdir, "base feature, pinned");
+    put(pdir, "tools/unrelated.mjs", "export const x = 1;\n");
+    const head = commitAll(pdir, "unrelated tooling");
+    const v = analyze({ repo: pdir, base, head });
+    assert.equal(v.status, "PASS", JSON.stringify(v));
+  } finally { rmSync(pdir, { recursive: true, force: true }); }
 });
 
 test("002 RF-31: the closure is derived by trusted code from the CI raw output; FAIL, tampering and a foreign run never pass", async () => {

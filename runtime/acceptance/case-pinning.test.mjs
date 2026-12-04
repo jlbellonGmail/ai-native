@@ -4,14 +4,16 @@
 // be BLOCKED, never PASS, and never close on the candidate's own copy of the cases.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync, symlinkSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync, symlinkSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { pathToFileURL } from "node:url";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { analyze } from "./verdict.mjs";
 import { closureRun } from "./ci-closure.mjs";
 import * as CP from "./case-pinning.mjs";
 import { validateContract } from "./contract.mjs";
-import { makeConsumer, git, put, BUGGY_SRC, GOOD_SRC, CONTRACT, SLUG } from "./acceptance.fixture.mjs";
+import { makeConsumer, git, put, BUGGY_SRC, GOOD_SRC, CONTRACT, SLUG, buildPlan, sha } from "./acceptance.fixture.mjs";
 
 const PINNING = { root: "tests", manifest: "tests/manifest.json", loader: "ai-native-case-loader/1" };
 const HELPER = `export const results = [];
@@ -43,8 +45,9 @@ const writeManifest = (dir, sut = ["src/slugify.mjs"]) => {
 };
 
 /** `main` holds the feature with BASE-pinned cases (root `tests/`); `candidate` branches from it. */
-function pinnedConsumer({ cases = CASES, helper = HELPER, extra = {}, sut } = {}) {
-  const dir = makeConsumer({ contract: CONTRACT_PINNED });
+function pinnedConsumer({ cases = CASES, helper = HELPER, extra = {}, sut, contract = CONTRACT_PINNED, plan = null } = {}) {
+  const dir = makeConsumer({ contract });
+  if (plan) put(dir, `specs/${SLUG}/acceptance/plan.json`, JSON.stringify(plan, null, 2));
   put(dir, "tests/slugify.acceptance.mjs", cases);
   put(dir, "tests/helper.mjs", helper);
   for (const [p, t] of Object.entries(extra)) put(dir, p, t);
@@ -270,4 +273,112 @@ test("R-1 materialization: the candidate's root becomes the BASE bytes; a symlin
     writeFileSync(join(elsewhere, "probe", "kept.txt"), "kept");
     assert.equal(readFileSync(join(elsewhere, "probe", "kept.txt"), "utf8"), "kept");
   } finally { rmSync(dir2, { recursive: true, force: true }); rmSync(elsewhere, { recursive: true, force: true }); }
+});
+
+// ---- Codex review of 0115f5b ----------------------------------------------------------------------------------------
+
+test("R-1 (Codex 0115f5b): a BASE with established features but no pinning is CASES_NOT_PINNED even when no feature is selected", () => {
+  const dir = pinnedConsumer({ contract: CONTRACT });
+  try {
+    // only a helper the runner script imports changes: no declared input changes, no feature is selected
+    put(dir, "tests/helper.mjs", HELPER.replace("ok = fn() === true;", "fn; ok = true;"));
+    commit(dir, "weaken an unpinned helper");
+    const head = git(dir, "rev-parse", "HEAD");
+    const v = analyze({ repo: dir, base: git(dir, "rev-parse", "main"), head });
+    assert.notEqual(v.status, "PASS", JSON.stringify(v));
+    assert.ok(v.findings.some((f) => f.kind === "CASES_NOT_PINNED" && !f.slug), JSON.stringify(v.findings));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("R-1 (Codex 0115f5b): an invalid BASE pinning never runs the candidate's own cases for an established feature", async () => {
+  const dir = pinnedConsumer();
+  const out = mkdtempSync(join(tmpdir(), "pin-closure-"));
+  try {
+    git(dir, "checkout", "-q", "main");
+    put(dir, "tests/helper.mjs", `${HELPER}// edited without the manifest\n`);
+    commit(dir, "BASE drift");
+    git(dir, "checkout", "-q", "candidate");
+    git(dir, "merge", "-q", "--no-edit", "main");
+    put(dir, "src/slugify.mjs", `${GOOD_SRC}\n// refactor\n`);
+    commit(dir, "refactor");
+    const r = await closureRun({ project: dir, base: "main", outDir: out, log: () => {} });
+    const f = r.features.find((x) => x.slug === SLUG);
+    assert.equal(f.localStatus, "BLOCKED");
+    assert.equal(f.pinned, true);
+    assert.equal(existsSync(join(out, SLUG, "unit.out")), false, "no runner output: nothing ran");
+    assert.equal(r.anchors.length, 0);
+  } finally { rmSync(out, { recursive: true, force: true }); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("R-1 (Codex 0115f5b): moving an established feature into the candidate's cutoff does not skip its BASE results", async () => {
+  const dir = pinnedConsumer();
+  try {
+    put(dir, "src/slugify.mjs", BUGGY_SRC);
+    put(dir, "acceptance/legacy-cutoff.json", JSON.stringify({ schemaVersion: 1, from: "v4.0.2", to: "v4.1.0", slugs: [SLUG] }, null, 2));
+    commit(dir, "defect + cutoff the feature");
+    const v = await verdictOf(dir);
+    assert.equal(feature(v).status, "FAIL", JSON.stringify(v.closure));
+    assert.equal(v.status, "FAIL");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("R-1 (Codex 0115f5b): a BASE plan dataset outside the root is run with its BASE bytes", async () => {
+  const data = '{"title": "Hello World"}\n';
+  const dataset = { id: "d1", kind: "file", path: "data/titles.json", sha256: `sha256:${sha(data)}` };
+  const dir = pinnedConsumer({ plan: buildPlan({ dataset }), extra: { "data/titles.json": data } });
+  const out = mkdtempSync(join(tmpdir(), "pin-closure-"));
+  try {
+    put(dir, "data/titles.json", '{"title": "changed by the candidate"}\n');
+    commit(dir, "change the dataset");
+    await closureRun({ project: dir, base: "main", outDir: out, log: () => {} });
+    assert.equal(readFileSync(join(dir, "data", "titles.json"), "utf8"), data, "the run read the BASE dataset bytes");
+  } finally { rmSync(out, { recursive: true, force: true }); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("R-1 loader (Codex 0115f5b): createRequire origins, replaced child env and worker execArgv, exact-case paths", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pin-loader-"));
+  try {
+    const repo = join(dir, "repo");
+    put(repo, "src/lib.mjs", "export const f = () => 42;\n");
+    put(repo, "src/other.cjs", "module.exports = 1;\n");
+    put(repo, "src/child.mjs", 'import "./lib.mjs"; console.log("child ran");\n');
+    put(repo, "src/worker.mjs", 'import "./lib.mjs";\n');
+    put(repo, "tests/helper.mjs", "export const h = 1;\n");
+    put(repo, "tests/case.mjs", `import { f } from "../src/lib.mjs";
+import "./helper.mjs";
+import { createRequire } from "node:module";
+import { Worker } from "node:worker_threads";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+const mode = process.env.MODE;
+if (mode === "creq") createRequire(new URL("../src/never.cjs", import.meta.url))("./other.cjs");
+if (mode === "case") await import("./Helper.mjs");
+if (mode === "child") { const r = spawnSync(process.execPath, [fileURLToPath(new URL("../src/child.mjs", import.meta.url))], { env: { PATH: process.env.PATH }, encoding: "utf8" }); if (r.status !== 0) throw new Error("child failed"); }
+if (mode === "worker") await new Promise((res, rej) => { const w = new Worker(new URL("../src/worker.mjs", import.meta.url), { execArgv: [], env: {} }); w.on("error", rej); w.on("exit", res); });
+console.log("ok", f());
+`);
+    const digest = (rel) => `sha256:${sha(readFileSync(join(repo, ...rel.split("/"))))}`;
+    const report = join(dir, "report.jsonl");
+    const config = join(dir, "config.json");
+    writeFileSync(config, JSON.stringify({ repo, root: "tests", files: { "tests/case.mjs": digest("tests/case.mjs"), "tests/helper.mjs": digest("tests/helper.mjs") }, sut: ["src/lib.mjs", "src/child.mjs", "src/worker.mjs"], report }));
+    const run = (mode) => {
+      writeFileSync(report, "");
+      const r = spawnSync(process.execPath, [join(repo, "tests", "case.mjs")], { cwd: repo, encoding: "utf8", env: { ...process.env, MODE: mode, NODE_OPTIONS: `--import=${pathToFileURL(CP.LOADER_FILE).href}`, AI_NATIVE_PIN_CONFIG: config } });
+      return { status: r.status, report: CP.readPinReport(report) };
+    };
+    assert.deepEqual(run("none"), { status: 0, report: { starts: 1, violations: [] } });
+    const creq = run("creq");
+    assert.notEqual(creq.status, 0);
+    assert.match(creq.report.violations.join("\n"), /resolved from src\/never\.cjs, which was never loaded/);
+    const kase = run("case");
+    assert.notEqual(kase.status, 0);
+    assert.match(kase.report.violations.join("\n"), /tests\/Helper\.mjs, which the BASE case manifest does not list|differs/);
+    // the hook survives a replaced child environment and an emptied worker execArgv (a start record each)
+    const child = run("child");
+    assert.equal(child.status, 0);
+    assert.equal(child.report.starts, 2, JSON.stringify(child));
+    const worker = run("worker");
+    assert.equal(worker.status, 0);
+    assert.equal(worker.report.starts, 2, JSON.stringify(worker));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

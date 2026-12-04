@@ -263,7 +263,9 @@ test("CLI: without the protection inputs, or with an unknown mode, the trusted a
     assert.match(run(["--target-rules", rules, "--required-context", "ai-native/merge-gate", "--protection-mode", "platform", "--expected-base-tip", base]).reasons.join("\n"), /trust App id is not configured/);
     const ok = run(["--target-rules", rules, "--required-context", "ai-native/merge-gate", "--protection-mode", "platform", ...app, "--expected-base-tip", base]);
     assert.deepEqual(ok.reasons, []);
-    assert.equal(ok.status, "PASS");
+    // the fixture BASE pins no cases: no reason, only the R-1 finding (case-pinning.test.mjs covers pinned BASEs)
+    assert.equal(ok.status, "NEEDS_HUMAN");
+    assert.deepEqual(ok.findings.map((f) => f.kind), ["CASES_NOT_PINNED"]);
   } finally { rmSync(dir, { recursive: true, force: true }); rmSync(tmp, { recursive: true, force: true }); }
 });
 
