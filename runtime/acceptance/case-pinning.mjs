@@ -11,7 +11,7 @@
 // violation; anything else is BLOCKED. A feature without BASE-pinned cases is a governance finding, never a PASS.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -28,6 +28,12 @@ const isObj = (x) => x !== null && typeof x === "object" && !Array.isArray(x);
 const gitDirSegment = (p) => String(p).split("/").some((s) => s.toLowerCase() === ".git");
 const cleanRepoPath = (p) => typeof p === "string" && p.length > 0 && p.length <= 400 && normalizeRepoPath(p) === p && !p.endsWith("/") && !gitDirSegment(p);
 const under = (root, p) => p.startsWith(`${root}/`);
+// one descriptor: a regular file read without following a link, or null (no check-then-read race, CodeQL #63/#64)
+function readRegular(abs) {
+  let fd;
+  try { fd = openSync(abs, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0)); } catch { return null; }
+  try { return fstatSync(fd).isFile() ? readFileSync(fd) : null; } catch { return null; } finally { closeSync(fd); }
+}
 
 /** The digest of the loader this platform ships (the analyzer compares the run's declared loader against its own). */
 export const loaderDigest = () => sha256(readFileSync(LOADER_FILE));
@@ -158,8 +164,9 @@ function symlinkedAncestor(real, rel) {
   const segs = rel.split("/");
   for (let i = 1; i < segs.length; i++) {
     const abs = join(real, ...segs.slice(0, i));
-    if (!existsSync(abs)) return null;
-    if (lstatSync(abs).isSymbolicLink()) return segs.slice(0, i).join("/");
+    let st;
+    try { st = lstatSync(abs); } catch { return null; }
+    if (st.isSymbolicLink()) return segs.slice(0, i).join("/");
   }
   return null;
 }
@@ -187,8 +194,9 @@ export function materializePinned(project, closure, sha, configFiles = []) {
     const abs = join(real, ...p.split("/"));
     const b = blobAt(real, sha, p);
     if (b.tooLarge) return { ok: false, reasons: [`configuration file ${p} exceeds the size bound at BASE`], configDiffers };
-    const cur = existsSync(abs) && lstatSync(abs).isFile() ? readFileSync(abs) : null;
-    if (b.absent) { if (cur !== null || existsSync(abs)) { configDiffers.push(p); rmSync(abs, { recursive: true, force: true }); } continue; }
+    const cur = readRegular(abs);
+    // absent at BASE: whatever the candidate put there is removed (a non-file entry too)
+    if (b.absent) { if (cur !== null) configDiffers.push(p); rmSync(abs, { recursive: true, force: true }); continue; }
     if (cur === null || !cur.equals(b.bytes)) { configDiffers.push(p); rmSync(abs, { recursive: true, force: true }); write(p, b.bytes); }
   }
   return { ok: true, reasons: [], configDiffers };
@@ -311,13 +319,14 @@ if (process.argv[1] && resolve(fileURLToPath(import.meta.url)) === resolve(proce
   const pe = pinningErrors(contract.casePinning);
   if (contract.casePinning === undefined || pe.length) { console.error(`no valid casePinning: ${pe.join("; ") || "absent"}`); process.exit(1); }
   const file = join(project, ...contract.casePinning.manifest.split("/"));
-  const current = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : { sut: [] };
+  const currentBytes = readRegular(file);
+  const current = currentBytes ? JSON.parse(currentBytes.toString("utf8")) : { sut: [] };
   const next = buildCaseManifest(project, contract.casePinning, current.sut ?? []);
   const errors = caseManifestErrors(next, contract.casePinning);
   if (errors.length) { console.error(errors.join("\n")); process.exit(1); }
   if (mode === "--write") { writeFileSync(file, manifestText(next)); console.log(`${contract.casePinning.manifest}: ${Object.keys(next.files).length} files, ${next.sut.length} SUT modules`); }
   else if (mode === "--check") {
-    const ok = existsSync(file) && readFileSync(file, "utf8") === manifestText(next);
+    const ok = currentBytes !== null && currentBytes.toString("utf8") === manifestText(next);
     console.log(ok ? "case manifest is current" : `${contract.casePinning.manifest} is not current: run --write and review the diff`);
     process.exit(ok ? 0 : 1);
   } else { console.error("usage: case-pinning.mjs --write|--check <project>"); process.exit(2); }
