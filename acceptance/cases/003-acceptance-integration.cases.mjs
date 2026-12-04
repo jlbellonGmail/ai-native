@@ -16,7 +16,8 @@ import { runCases } from "./harness.mjs";
 
 const ROOT = fileURLToPath(new URL("../../", import.meta.url));
 const read = (p) => readFileSync(join(ROOT, p), "utf8");
-const fixtureLock = (tag) => JSON.parse(read(`evaluation/fixtures/upgrade-matrix/${tag}.json`)).lock;
+// pinned copies (R-1): test inputs live under the case root, never in candidate-controlled files
+const fixtureLock = (tag) => JSON.parse(readFileSync(new URL(`./support/upgrade-matrix/${tag}.json`, import.meta.url), "utf8")).lock;
 const outcome = (acceptance, over = {}) => deriveReviewOutcome({ implementation: "PASS", validation: "PASS", independentReview: null, capability: { independentReview: "available" }, acceptance, ...over });
 async function withConsumer(opts, fn) {
   const dir = makeConsumer(opts);
