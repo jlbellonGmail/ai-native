@@ -60,6 +60,7 @@ function entries(repo, sha, paths) {
   });
 }
 const blob = (repo, sha, path) => git(repo, ["cat-file", "blob", `${sha}:${path}`], { text: false });
+const readBlob = (repo, sha, path) => { const b = blob(repo, sha, path); if (b === null) block(`${path} at ${sha.slice(0, 12)} cannot be read (absent or over the size bound)`); return b; };
 const json = (repo, sha, path) => { const b = blob(repo, sha, path); if (b === null) return null; try { return JSON.parse(b.toString("utf8")); } catch { block(`${path} at ${sha.slice(0, 12)} is not valid JSON`); } };
 
 /** BASE pinning: contract, pinning, manifest (checked against the BASE tree), established plans. */
@@ -124,15 +125,18 @@ export function stage(repo, base, head, b, configFiles, datasets) {
   };
   // candidate: only the declared SUT modules and reads prefixes (regular blobs only)
   const declared = [...new Set([...b.manifest.sut, ...b.reads.map(prefixOf)])].sort();
-  for (const e of entries(repo, head, declared)) put(e.path, blob(repo, head, e.path), e.mode);
+  const exact = new Set(b.manifest.sut.filter((x) => !b.reads.some((r) => (r.endsWith("/") ? x.startsWith(r) : x === r))));
+  const got = entries(repo, head, declared);
+  for (const e of got) if ([...exact].some((x) => e.path.startsWith(`${x}/`))) block(`candidate SUT module ${e.path.split("/").slice(0, -1).join("/")} is a directory, not the declared file`);
+  for (const e of got) put(e.path, readBlob(repo, head, e.path), e.mode);
   // BASE: the pinned root (manifest-verified), its manifest, the runners' configuration and the plan datasets
-  for (const p of Object.keys(b.manifest.files)) put(p, blob(repo, base, p));
-  put(b.pin.manifest, blob(repo, base, b.pin.manifest));
+  for (const p of Object.keys(b.manifest.files)) put(p, readBlob(repo, base, p));
+  put(b.pin.manifest, readBlob(repo, base, b.pin.manifest));
   for (const p of [...new Set([...configFiles, ...datasets])].sort()) {
     if (!cleanPath(p)) block(`BASE configuration or dataset path ${String(p).slice(0, 80)} is not clean`);
     const e = entries(repo, base, [p]).find((x) => x.path === p);
     if (!e) block(`BASE configuration or dataset ${p} is missing at BASE`);
-    put(p, blob(repo, base, p), e.mode);
+    put(p, readBlob(repo, base, p), e.mode);
   }
   // read-only on the host too (the container mount is read-only regardless)
   const lock = (abs) => { for (const d of readdirSync(abs, { withFileTypes: true })) { const p = join(abs, d.name); if (d.isDirectory()) { lock(p); chmodSync(p, 0o555); } else chmodSync(p, 0o444); } };
@@ -157,15 +161,30 @@ export function containerArgs({ name, work, image = IMAGE, cwd = ".", argv, time
     image, "node", ...argv];
 }
 
-/** TAP 13 test points: Map(id -> "ok" | "not ok" | "duplicate"). */
+/**
+ * TAP 13 test points: Map(id -> "ok" | "not ok" | "duplicate" | "skipped"), plus a `problems` list: a SKIP or TODO
+ * directive is never a pass, the plan (1..N) must be present once and match the number of points, and a bail-out
+ * blocks (Codex review of cd8623a).
+ */
 export function parseTap(text) {
   const seen = new Map();
+  const problems = [];
+  let points = 0;
+  let plans = [];
   for (const line of String(text).split(/\r?\n/)) {
-    const m = /^(ok|not ok) \d+ - (.+?)\s*(#.*)?$/.exec(line);
+    if (/^Bail out!/i.test(line)) problems.push("the runner bailed out");
+    const plan = /^1\.\.(\d+)\s*(#.*)?$/.exec(line);
+    if (plan) { plans.push(Number(plan[1])); continue; }
+    const m = /^(ok|not ok) \d+ - (.+?)\s*(#\s*(.*))?$/.exec(line);
     if (!m) continue;
+    points += 1;
     const id = m[2];
-    seen.set(id, seen.has(id) ? "duplicate" : m[1]);
+    const directive = /^(skip|todo)\b/i.test(String(m[4] ?? "").trim());
+    seen.set(id, seen.has(id) ? "duplicate" : directive ? "skipped" : m[1]);
   }
+  if (plans.length !== 1) problems.push(plans.length ? "more than one TAP plan" : "no TAP plan (1..N)");
+  else if (plans[0] !== points) problems.push(`the TAP plan announces ${plans[0]} point(s), the output has ${points}`);
+  seen.problems = problems;
   return seen;
 }
 
@@ -206,10 +225,16 @@ export function evaluate({ repo, base, head, docker = "docker", run = spawnSync,
         work.push({ slug, runner: r, ids });
       }
     }
-    const configFiles = work.flatMap((w) => (Array.isArray(w.runner.configFiles) ? w.runner.configFiles : []));
-    const datasets = b.plans.flatMap((slug) => (json(repo, base, `specs/${slug}/acceptance/plan.json`)?.datasets ?? []).map((d) => d?.path).filter((p) => typeof p === "string"));
-    // informational: the candidate's edits of the case definitions (they change nothing that runs here)
     const changed = (git(repo, ["diff", "--name-only", "--no-renames", base, head]) ?? "").split("\n").filter(Boolean);
+    const configFiles = work.flatMap((w) => (Array.isArray(w.runner.configFiles) ? w.runner.configFiles : []));
+    const datasets = b.plans.flatMap((slug) => (json(repo, base, `specs/${slug}/acceptance/plan.json`)?.datasets ?? []).map((d) => {
+      if (!isObj(d) || d.kind !== "file" || typeof d.path !== "string") block(`specs/${slug}: a dataset that is not a committed file cannot be staged (generator datasets are not supported by the trusted evaluator)`);
+      return d.path;
+    }));
+    // the check name is produced by a workflow: a candidate that adds or changes workflows can post one too
+    const wfs = changed.filter((p) => p.startsWith(".github/workflows/"));
+    if (wfs.length) v.notes.push(`the candidate changes ${wfs.length} workflow file(s) (${wfs.slice(0, 5).join(", ")}): a reviewer must check that none posts a check named trusted-acceptance`);
+    // informational: the candidate's edits of the case definitions (they change nothing that runs here)
     const defs = changed.filter((p) => p === CONTRACT || p.startsWith(`${b.pin.root}/`) || /^specs\/[^/]+\/acceptance\/plan\.json$/.test(p));
     if (defs.length) v.notes.push(`the candidate changes ${defs.length} case definition path(s) (${defs.slice(0, 5).join(", ")}): they are not used, the BASE bytes run; they become BASE only through a reviewed merge`);
     if (!available(docker)) block("Docker is not available: the trusted container cannot run (no fallback to an unisolated run)");
@@ -218,8 +243,8 @@ export function evaluate({ repo, base, head, docker = "docker", run = spawnSync,
       const r = runOne({ work: st.work, runner: w.runner, run, docker });
       const out = r.stdout.length > LIMITS.output ? "" : r.stdout;
       const tap = parseTap(out);
-      const cases = w.ids.map((id) => ({ id, result: tap.get(id) === "ok" ? "PASS" : tap.get(id) === "not ok" ? "FAIL" : "BLOCKED", ...(tap.has(id) ? {} : { reason: "not observed in the runner output" }), ...(tap.get(id) === "duplicate" ? { reason: "reported more than once" } : {}) }));
-      const runReasons = [];
+      const cases = w.ids.map((id) => ({ id, result: tap.get(id) === "ok" ? "PASS" : tap.get(id) === "not ok" ? "FAIL" : "BLOCKED", ...(tap.has(id) ? {} : { reason: "not observed in the runner output" }), ...(tap.get(id) === "duplicate" ? { reason: "reported more than once" } : {}), ...(tap.get(id) === "skipped" ? { reason: "SKIP/TODO is not a pass" } : {}) }));
+      const runReasons = [...tap.problems];
       if (r.error || r.signal) runReasons.push(`the container did not complete (${r.error ?? r.signal})`);
       else if (r.exitCode === 125 || r.exitCode === 126 || r.exitCode === 127) runReasons.push(`docker could not run the container (exit ${r.exitCode}): ${r.stderr.slice(-300)}`);
       else if (r.exitCode !== 0 && cases.every((c) => c.result === "PASS")) runReasons.push(`the runner exited ${r.exitCode} although every case passed`);
@@ -231,9 +256,8 @@ export function evaluate({ repo, base, head, docker = "docker", run = spawnSync,
     for (const f of v.features) for (const r of f.reasons) v.reasons.push(`${f.slug}/${f.runner}: ${r}`);
     for (const f of v.features) for (const c of f.cases) if (c.result !== "PASS") v.reasons.push(`${f.slug}/${c.id}: ${c.result}${c.reason ? ` (${c.reason})` : ""}`);
   } catch (error) {
-    if (!(error instanceof Blocked)) throw error;
     v.status = "BLOCKED";
-    v.reasons.push(error.message);
+    v.reasons.push(error instanceof Blocked ? error.message : `the evaluator failed: ${String(error?.message ?? error).slice(0, 300)}`);
   } finally {
     if (st) { try { const unlock = (abs) => { chmodSync(abs, 0o755); for (const d of readdirSync(abs, { withFileTypes: true })) if (d.isDirectory()) unlock(join(abs, d.name)); else chmodSync(join(abs, d.name), 0o644); }; unlock(st.work); rmSync(st.dir, { recursive: true, force: true }); } catch { /* best effort */ } }
   }
@@ -248,8 +272,12 @@ if (process.argv[1] && resolve(fileURLToPath(import.meta.url)) === resolve(proce
   const text = `${JSON.stringify(v, null, 2)}\n`;
   if (opt("--out")) writeFileSync(opt("--out"), text);
   console.log(`trusted acceptance: ${v.status} (base ${String(v.baseSha).slice(0, 12)}, head ${String(v.headSha).slice(0, 12)}, image ${v.image})`);
+  // reasons and notes may quote candidate output: workflow commands are suspended while they are printed
+  const token = createHash("sha256").update(`${process.pid}:${Date.now()}:${Math.random()}`).digest("hex");
+  console.log(`::stop-commands::${token}`);
   for (const n of v.notes) console.log(`note: ${n}`);
   for (const r of v.reasons) console.log(`- ${r}`);
+  console.log(`::${token}::`);
   process.exitCode = v.status === "PASS" ? 0 : 1;
 }
 

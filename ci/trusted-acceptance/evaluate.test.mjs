@@ -165,7 +165,39 @@ test("BASE problems and unavailable Docker are BLOCKED, never a fallback", () =>
   assert.match(runnerProblem({ executable: "node", argv: ["--require", "x", "tests/a.mjs"] }, pin), /not a test-runner flag/);
   assert.match(runnerProblem({ executable: "node", argv: ["--test", "tests/a.mjs", "src/b.mjs"] }, pin), /outside the pinned root/);
   assert.equal(runnerProblem({ executable: "node", argv: ["tests/a.mjs"] }, pin), null);
-  assert.deepEqual([...parseTap("TAP version 13\nok 1 - a\nnot ok 2 - b\nok 3 - a\n").entries()], [["a", "duplicate"], ["b", "not ok"]]);
+  assert.deepEqual([...parseTap("TAP version 13\nok 1 - a\nnot ok 2 - b\nok 3 - a\n1..3\n").entries()], [["a", "duplicate"], ["b", "not ok"]]);
+  // Codex review of cd8623a: SKIP/TODO never pass; the plan must exist and match; a bail-out blocks
+  const t = parseTap("TAP version 13\nok 1 - a # SKIP later\nok 2 - b # TODO\nok 3 - c\n1..3\n");
+  assert.deepEqual([t.get("a"), t.get("b"), t.get("c")], ["skipped", "skipped", "ok"]);
+  assert.deepEqual(t.problems, []);
+  assert.deepEqual(parseTap("ok 1 - a\n").problems, ["no TAP plan (1..N)"]);
+  assert.match(parseTap("ok 1 - a\n1..2\n").problems[0], /announces 2 point\(s\), the output has 1/);
+  assert.ok(parseTap("ok 1 - a\nBail out! x\n1..1\n").problems.includes("the runner bailed out"));
+});
+
+test("skipped, plan-less or bailed-out output is never PASS; a SUT module replaced by a directory is BLOCKED", () => {
+  const variants = {
+    skipped: CASES.replace("report();", 'console.log("TAP version 13\\nok 1 - basic # SKIP\\nok 2 - trims\\nok 3 - rejects\\n1..3"); process.exit(0);'),
+    "no plan": CASES.replace("report();", 'console.log("TAP version 13\\nok 1 - basic\\nok 2 - trims\\nok 3 - rejects"); process.exit(0);'),
+  };
+  for (const [name, cases] of Object.entries(variants)) {
+    const dir = repo({ cases });
+    try {
+      put(dir, "src/slugify.mjs", `${GOOD}// x\n`);
+      commit(dir, "x");
+      const v = verdict(dir, fakeDocker());
+      assert.equal(v.status, "BLOCKED", `${name}: ${JSON.stringify(v)}`);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }
+  const dir = repo();
+  try {
+    rmSync(join(dir, "src", "slugify.mjs"));
+    put(dir, "src/slugify.mjs/index.mjs", GOOD);
+    commit(dir, "the SUT module becomes a directory");
+    const v = verdict(dir, fakeDocker());
+    assert.equal(v.status, "BLOCKED");
+    assert.match(v.reasons.join("\n"), /src\/slugify\.mjs is a directory, not the declared file/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("the container argv carries every isolation control", () => {
@@ -197,13 +229,14 @@ const docker = process.platform === "linux" && dockerAvailable();
 test("real Docker: adversarial candidates against the pinned BASE cases", { skip: docker ? false : "Docker is not available here (the evaluator is BLOCKED without it, tested above)" }, () => {
   const probe = CASES.replace("report();", `import { existsSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
-check("isolated-fs", () => !existsSync(${JSON.stringify("/" + "home")}) || !existsSync("/work/.git"));
+check("isolated-fs", () => !existsSync("/home/runner") && !existsSync("/work/.git") && !existsSync("/work/secret") && !existsSync("/var/run/docker.sock"));
 check("read-only", () => { try { writeFileSync("/work/x", "x"); return false; } catch { return true; } });
 check("non-root", () => process.getuid() !== 0);
-await new Promise((res) => { const s = createConnection({ host: "1.1.1.1", port: 53 }); s.on("connect", () => { check("no-network", () => false); s.destroy(); res(); }); s.on("error", () => { check("no-network", () => true); res(); }); setTimeout(() => { check("no-network", () => true); s.destroy(); res(); }, 3000); });
+const { networkInterfaces } = await import("node:os");
+check("no-network", () => Object.keys(networkInterfaces()).every((n) => n === "lo"));
 report();`);
   const plan = { ...PLAN, cases: [...PLAN.cases, ...["isolated-fs", "read-only", "non-root", "no-network"].map((id) => ({ id, runner: "unit", mandatory: true }))] };
-  const dir = repo({ cases: probe });
+  const dir = repo({ cases: probe, extra: { "secret/token.txt": "never staged\n" } });
   try {
     put(dir, "specs/001-slugify/acceptance/plan.json", JSON.stringify(plan, null, 2));
     git(dir, "checkout", "-q", "main");
