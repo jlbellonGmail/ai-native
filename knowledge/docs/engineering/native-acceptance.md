@@ -120,7 +120,11 @@ A consumer without a validation contract gets `BLOCKED` with an actionable diagn
     a login of the caller's `acceptance-reviewers` input.
 
   A caller-only edit is `CLOSURE_PRODUCER_CHANGED` even when no feature closes.
-- **Cases pinned by BASE (R-1).** The candidate is the system under test; the cases that judge it are the BASE's.
+- **Cases pinned by BASE (R-1).** Status: **R-1 remains BLOCKED** (`V4.1.0-STATE.md`, "R-1 conclusion"). The pinning
+  below is in force and tested, but the in-process run-time provenance is a defense, not a proven guarantee: an
+  independent review found channels it does not attribute (timer callbacks, `eval` workers, `package.json` alias
+  metadata, some `fs` APIs). The structural fix is a constructed container filesystem (proposed in STATE). The
+  candidate is the system under test; the cases that judge it are the BASE's.
   The BASE validation contract fixes the case root, its manifest and the loader:
 
   ```json
