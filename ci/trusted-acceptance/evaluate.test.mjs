@@ -200,6 +200,53 @@ test("skipped, plan-less or bailed-out output is never PASS; a SUT module replac
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("the real manifest: a SUT module covered by a reads prefix and replaced by a directory is BLOCKED", () => {
+  // Final Codex review of 44c2bc9: the exact-file check skipped every SUT module covered by a reads prefix, and in the
+  // shipped manifest every module is (runtime/, evaluation/pilot-gi/). The fixture takes the real sut and reads lists.
+  const contract = JSON.parse(readFileSync(new URL("../../acceptance/validation-contract.json", import.meta.url), "utf8"));
+  const real = JSON.parse(readFileSync(new URL(`../../${contract.casePinning.manifest}`, import.meta.url), "utf8"));
+  const covered = real.sut.filter((x) => real.reads.some((r) => (r.endsWith("/") ? x.startsWith(r) : x === r)));
+  assert.ok(covered.length > 0, "the real manifest has SUT modules under a reads prefix");
+  const target = covered[0];
+  const stubs = Object.fromEntries(real.sut.map((x) => [x, "export {};\n"]));
+  const sut = [...real.sut, "src/slugify.mjs"];
+  const intact = repo({ sut, reads: real.reads, extra: stubs });
+  try {
+    put(intact, "src/slugify.mjs", `${GOOD}// refactor
+`);
+    commit(intact, "refactor");
+    assert.equal(verdict(intact, fakeDocker()).status, "PASS", "the fixture is valid when every SUT module is a file");
+  } finally { rmSync(intact, { recursive: true, force: true }); }
+  const dir = repo({ sut, reads: real.reads, extra: stubs });
+  try {
+    rmSync(join(dir, ...target.split("/")));
+    put(dir, `${target}/index.mjs`, "export {};\n");
+    commit(dir, "a reads-covered SUT module becomes a directory");
+    const v = verdict(dir, fakeDocker());
+    assert.equal(v.status, "BLOCKED", JSON.stringify(v));
+    assert.ok(v.reasons.join("\n").includes(`${target} is a directory, not the declared file`), JSON.stringify(v.reasons));
+    // a declared SUT module missing at the head is BLOCKED too
+    rmSync(join(dir, ...target.split("/")), { recursive: true });
+    commit(dir, "the SUT module is gone");
+    const gone = verdict(dir, fakeDocker());
+    assert.equal(gone.status, "BLOCKED");
+    assert.ok(gone.reasons.join("\n").includes(`${target} is not a file at the head`), JSON.stringify(gone.reasons));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("every changed workflow file is noted, non-ASCII names included", () => {
+  const dir = repo();
+  try {
+    const names = ["a.yml", "b.yml", "c.yml", "d.yml", "e.yml", "f.yml", "ñandú.yml"];
+    for (const n of names) put(dir, `.github/workflows/${n}`, "name: x\n");
+    commit(dir, "seven workflows");
+    const v = verdict(dir, fakeDocker());
+    const note = v.notes.find((n) => /workflow file/.test(n)) ?? "";
+    assert.match(note, /changes 7 workflow file\(s\)/);
+    for (const n of names) assert.ok(note.includes(`.github/workflows/${n}`), n);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("the container argv carries every isolation control", () => {
   const a = containerArgs({ name: "n", work: "/stage/work", argv: ["tests/cases.mjs"], timeoutSec: 60 });
   const s = a.join(" ");
@@ -222,6 +269,23 @@ test("the trusted workflow runs from BASE with a read-only token and never check
   assert.match(wf, /git -C base fetch --no-tags origin "\+refs\/pull\/\$\{PR\}\/head:refs\/ai-native\/candidate"/);
   assert.match(wf, /node base\/ci\/trusted-acceptance\/evaluate\.mjs --repo base --base "\$BASE_SHA" --head "\$HEAD_SHA" --out verdict\.json/);
   assert.match(wf, /timeout-minutes: \d+/);
+});
+
+test("a retargeted pull request (base changed, head unchanged) is evaluated again, never left without a verdict", () => {
+  // Final Codex review of 44c2bc9. GitHub reports a base change as pull_request_target action "edited" (payload
+  // changes.base); the head does not move, so no "synchronize" follows. The workflow must listen to "edited", and no
+  // job or step condition may skip the evaluation: a skipped job publishes a check that counts as passing.
+  const wf = readFileSync(new URL("../../.github/workflows/acceptance-trusted.yml", import.meta.url), "utf8").replaceAll("\r\n", "\n");
+  const on = /\non:\n  pull_request_target:\n    branches: \[([^\]]*)\]\n    types: \[([^\]]*)\]\n/.exec(wf);
+  assert.ok(on, "pull_request_target with branches and types");
+  const branches = on[1].split(",").map((x) => x.trim());
+  const types = on[2].split(",").map((x) => x.trim());
+  const triggers = (event) => event.name === "pull_request_target" && types.includes(event.action) && branches.includes(event.base);
+  const retarget = { name: "pull_request_target", action: "edited", base: "develop", changes: { base: { ref: { from: "main" } } } };
+  assert.ok(triggers(retarget), "a retarget to develop starts the trusted evaluation");
+  for (const action of ["opened", "synchronize", "reopened"]) assert.ok(triggers({ ...retarget, action }), action);
+  const conditions = [...wf.matchAll(/^\s+if: (.*)$/gm)].map((m) => m[1].trim());
+  assert.deepEqual(conditions, ["always()"], "only the artifact upload is conditional (always); nothing skips the evaluation");
 });
 
 // ---- real Docker (Linux CI): the container cannot see the host checkout, the network or write anywhere -------------

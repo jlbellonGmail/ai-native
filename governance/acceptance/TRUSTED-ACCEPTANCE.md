@@ -7,6 +7,9 @@ is only the system under test, and only in the paths BASE declares.
 ## How it works
 
 * **Workflow.** `.github/workflows/acceptance-trusted.yml`, `pull_request_target` on `develop`:
+  * it runs on `opened`, `synchronize`, `reopened`, `ready_for_review` and `edited`. A retarget to `develop` arrives
+    as `edited` with the head unchanged. Every edit re-runs the full evaluation: a skipped job would post a check that
+    counts as passing;
   * the workflow file and the evaluator are BASE's;
   * the token is read-only and no secret is used;
   * the candidate is fetched as Git objects, never checked out or executed on the runner.
@@ -16,7 +19,8 @@ is only the system under test, and only in the paths BASE declares.
 * **Staging, from Git objects.** It contains:
   * the BASE case root (`casePinning.root`), checked file by file against the BASE manifest digests;
   * the BASE configuration files of the runners and the BASE plan datasets;
-  * from the candidate, only the paths the BASE manifest declares (`sut` modules, `reads` prefixes).
+  * from the candidate, only the paths the BASE manifest declares (`sut` modules, `reads` prefixes). Each `sut` module
+    must be one regular file at exactly its path, also when a `reads` prefix covers it.
 
   Symlinks and submodules there are BLOCKED. Nothing else of the candidate exists.
 * **Container.** Image `node:24.11.1-bookworm`, pinned by digest. Isolation:
@@ -27,8 +31,8 @@ is only the system under test, and only in the paths BASE declares.
 * **Verdict.** PASS only when every mandatory case of every established feature is observed `ok`, once, without a SKIP
   or TODO directive, under exactly one matching TAP plan, and the runner exits 0. A `not ok` case is FAIL. Everything
   else is BLOCKED and fails the check: no Docker, BASE drift, a non-node or discovery runner, a missing case, a
-  bail-out, a non-file dataset, a SUT module replaced by a directory, an unreadable blob, or a container error. The
-  verdict artifact is written in every case.
+  bail-out, a non-file dataset, a SUT module missing or replaced by a directory, an unreadable blob, or a container
+  error. The verdict artifact is written in every case.
 
 A case that depends on an undeclared candidate file fails because the file does not exist in the container, whatever
 API it uses. No in-process hook is involved. The candidate's edits to its own copy of the cases, manifest, plans,
@@ -47,7 +51,7 @@ reviewed merge.
   post a passing check of that name. Today the `develop` ruleset requires no approval and no code-owner review. Two
   ways to make the identity hold:
   * require a code-owner review on `develop`, with CODEOWNERS owning `.github/workflows/`, so that such a workflow
-    cannot merge unreviewed. The verdict notes every workflow file the candidate changes, to help the review;
+    cannot merge unreviewed. The verdict names every workflow file the candidate changes, to help the review;
   * or publish the verdict under a distinct App identity, as `main` does. That uses an App secret: an authorization
     decision.
 * **Freshness.** The `develop` ruleset is not strict: a verdict computed on an older BASE stays green after `develop`

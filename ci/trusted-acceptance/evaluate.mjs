@@ -125,9 +125,13 @@ export function stage(repo, base, head, b, configFiles, datasets) {
   };
   // candidate: only the declared SUT modules and reads prefixes (regular blobs only)
   const declared = [...new Set([...b.manifest.sut, ...b.reads.map(prefixOf)])].sort();
-  const exact = new Set(b.manifest.sut.filter((x) => !b.reads.some((r) => (r.endsWith("/") ? x.startsWith(r) : x === r))));
+  // every declared SUT module is exactly one regular blob at its own path, also when a reads prefix covers it
+  const sutEntries = entries(repo, head, b.manifest.sut);
+  for (const x of b.manifest.sut) {
+    if (sutEntries.some((e) => e.path.startsWith(`${x}/`))) block(`candidate SUT module ${x} is a directory, not the declared file`);
+    if (!sutEntries.some((e) => e.path === x)) block(`candidate SUT module ${x} is not a file at the head`);
+  }
   const got = entries(repo, head, declared);
-  for (const e of got) if ([...exact].some((x) => e.path.startsWith(`${x}/`))) block(`candidate SUT module ${e.path.split("/").slice(0, -1).join("/")} is a directory, not the declared file`);
   for (const e of got) put(e.path, readBlob(repo, head, e.path), e.mode);
   // BASE: the pinned root (manifest-verified), its manifest, the runners' configuration and the plan datasets
   for (const p of Object.keys(b.manifest.files)) put(p, readBlob(repo, base, p));
@@ -225,7 +229,7 @@ export function evaluate({ repo, base, head, docker = "docker", run = spawnSync,
         work.push({ slug, runner: r, ids });
       }
     }
-    const changed = (git(repo, ["diff", "--name-only", "--no-renames", base, head]) ?? "").split("\n").filter(Boolean);
+    const changed = (git(repo, ["diff", "--name-only", "-z", "--no-renames", base, head]) ?? "").split("\0").filter(Boolean);
     const configFiles = work.flatMap((w) => (Array.isArray(w.runner.configFiles) ? w.runner.configFiles : []));
     const datasets = b.plans.flatMap((slug) => (json(repo, base, `specs/${slug}/acceptance/plan.json`)?.datasets ?? []).map((d) => {
       if (!isObj(d) || d.kind !== "file" || typeof d.path !== "string") block(`specs/${slug}: a dataset that is not a committed file cannot be staged (generator datasets are not supported by the trusted evaluator)`);
@@ -233,7 +237,7 @@ export function evaluate({ repo, base, head, docker = "docker", run = spawnSync,
     }));
     // the check name is produced by a workflow: a candidate that adds or changes workflows can post one too
     const wfs = changed.filter((p) => p.startsWith(".github/workflows/"));
-    if (wfs.length) v.notes.push(`the candidate changes ${wfs.length} workflow file(s) (${wfs.slice(0, 5).join(", ")}): a reviewer must check that none posts a check named trusted-acceptance`);
+    if (wfs.length) v.notes.push(`the candidate changes ${wfs.length} workflow file(s) (${wfs.join(", ")}): a reviewer must check that none posts a check named trusted-acceptance`);
     // informational: the candidate's edits of the case definitions (they change nothing that runs here)
     const defs = changed.filter((p) => p === CONTRACT || p.startsWith(`${b.pin.root}/`) || /^specs\/[^/]+\/acceptance\/plan\.json$/.test(p));
     if (defs.length) v.notes.push(`the candidate changes ${defs.length} case definition path(s) (${defs.slice(0, 5).join(", ")}): they are not used, the BASE bytes run; they become BASE only through a reviewed merge`);
