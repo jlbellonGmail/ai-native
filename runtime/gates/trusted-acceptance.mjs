@@ -16,7 +16,7 @@
 //            BASE is still the tip of develop, and that BASE is contained in the head (the tested tree is the merge result).
 //            Anything else is `failure`, never `neutral` (branch protection counts `neutral` as passing).
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, fstatSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -35,21 +35,27 @@ const git = (repo, args) => {
   return r.status === 0 ? r.stdout : null;
 };
 
-const blocked = (base, head, code, reason, extra = {}) => ({
-  schemaVersion: 1, evaluator: CALLER_ID, status: "BLOCKED", code, baseSha: base, headSha: head, features: [], reasons: [reason], notes: [], ...extra,
+const blockedVerdict = (base, head, code, reason, run = {}) => ({
+  schemaVersion: 1, evaluator: CALLER_ID, status: "BLOCKED", code, baseSha: base, headSha: head, features: [], reasons: [reason], notes: [],
+  caller: { id: CALLER_ID, runId: run.id ?? null, runAttempt: run.attempt ?? null },
 });
 
 /** A verdict object read as data: null when absent, unreadable, oversized or not the expected shape. */
 export function readVerdict(path) {
+  let fd = null;
   try {
-    if (!existsSync(path) || statSync(path).size > MAX_VERDICT_BYTES) return null;
-    const v = JSON.parse(readFileSync(path, "utf8"));
+    // one descriptor for the size check and the read (no check-then-use race on the path)
+    fd = openSync(path, "r");
+    if (fstatSync(fd).size > MAX_VERDICT_BYTES) return null;
+    const v = JSON.parse(readFileSync(fd, "utf8"));
     if (v === null || typeof v !== "object" || Array.isArray(v)) return null;
     if (!STATUSES.has(v.status) || !SHA.test(String(v.baseSha)) || !SHA.test(String(v.headSha))) return null;
     if (v.evaluator !== EVALUATOR_ID && v.evaluator !== CALLER_ID) return null;
     return v;
   } catch {
     return null;
+  } finally {
+    if (fd !== null) closeSync(fd);
   }
 }
 
@@ -57,8 +63,9 @@ export function readVerdict(path) {
  * Runs the BASE evaluator of `repo` (a checkout of exactly `base`) against `head`. Always writes `out`.
  * @returns the verdict written
  */
-export function runFromBase({ repo, base, head, out, spawn = spawnSync, node = process.execPath }) {
+export function runFromBase({ repo, base, head, out, run = {}, spawn = spawnSync, node = process.execPath }) {
   const write = (v) => { writeFileSync(out, `${JSON.stringify(v, null, 2)}\n`); return v; };
+  const blocked = (b, h, code, reason) => blockedVerdict(b, h, code, reason, run);
   if (!SHA.test(String(base)) || !SHA.test(String(head))) return write(blocked(String(base), String(head), "BAD_INPUT", "base and head must be full commit SHAs"));
   const at = git(repo, ["rev-parse", "HEAD"])?.trim();
   if (at !== base) return write(blocked(base, head, "BASE_CHECKOUT_MISMATCH", `the BASE checkout is at ${String(at).slice(0, 12)}, not at the event BASE ${base.slice(0, 12)}`));
@@ -75,15 +82,17 @@ export function runFromBase({ repo, base, head, out, spawn = spawnSync, node = p
   if (!v || v.evaluator !== EVALUATOR_ID) return write(blocked(base, head, "EVALUATOR_NO_VERDICT", `the BASE evaluator left no valid verdict (exit ${exit}${r.error ? `, ${r.error.code ?? r.error.message}` : ""})`));
   if (v.baseSha !== base || v.headSha !== head) return write(blocked(base, head, "VERDICT_MISMATCH", "the BASE evaluator verdict names another base or head"));
   if (v.status === "PASS" && exit !== 0) return write(blocked(base, head, "EVALUATOR_EXIT", `the BASE evaluator reported PASS but exited ${exit}`));
-  return write({ ...v, caller: { id: CALLER_ID, evaluatorExit: exit } });
+  return write({ ...v, caller: { id: CALLER_ID, evaluatorExit: exit, runId: run.id ?? null, runAttempt: run.attempt ?? null } });
 }
 
 /**
  * What to publish. event = { headSha, baseSha, baseRef } of the triggering event; live = { state, headSha, baseRef,
- * baseTipSha, baseInHead } read at publish time; verdict as read by readVerdict (null when missing).
+ * baseTipSha, baseInHead } read at publish time; verdict as read by readVerdict (null when missing); run = { id, attempt,
+ * evaluateResult } of THIS workflow run: a verdict from another run or attempt (an artifact replayed into a re-run) is
+ * rejected, and a PASS also needs the evaluate job to have succeeded.
  * @returns {{ publish: boolean, code: string, conclusion?: "success"|"failure", title: string, findings: string[] }}
  */
-export function decidePublication({ event, verdict, live }) {
+export function decidePublication({ event, verdict, live, run }) {
   const skip = (code, why) => ({ publish: false, code, title: `${code}: ${why}`, findings: [] });
   if (live.state !== "open") return skip("PR_NOT_OPEN", `the pull request is ${live.state}; nothing published`);
   if (live.headSha !== event.headSha) return skip("HEAD_MOVED", `evaluated ${short(event.headSha)}, the pull request head is now ${short(live.headSha)}; the newer event publishes for it`);
@@ -91,9 +100,13 @@ export function decidePublication({ event, verdict, live }) {
   const fail = (code, findings) => ({ publish: true, code, conclusion: "failure", title: `TRUSTED_ACCEPTANCE_${code}`, findings });
   if (!verdict) return fail("VERDICT_MISSING", ["the evaluation job left no readable verdict"]);
   if (verdict.headSha !== event.headSha || verdict.baseSha !== event.baseSha) return fail("VERDICT_MISMATCH", [`the verdict is for base ${short(verdict.baseSha)} head ${short(verdict.headSha)}, the event is base ${short(event.baseSha)} head ${short(event.headSha)}`]);
+  if (run && (String(verdict.caller?.runId) !== String(run.id) || String(verdict.caller?.runAttempt) !== String(run.attempt))) {
+    return fail("VERDICT_MISMATCH", [`the verdict is from run ${verdict.caller?.runId} attempt ${verdict.caller?.runAttempt}, this is run ${run.id} attempt ${run.attempt}`]);
+  }
   if (verdict.status === "FAIL") return fail("FAIL", ["a mandatory BASE case failed against the candidate"]);
   if (verdict.status !== "PASS") return fail(`BLOCKED${verdict.code ? `_${verdict.code}` : ""}`, ["the evaluation is BLOCKED: nothing was proven"]);
   if (verdict.evaluator !== EVALUATOR_ID) return fail("VERDICT_MISMATCH", ["a PASS must come from the BASE evaluator"]);
+  if (run && run.evaluateResult !== "success") return fail("EVALUATE_JOB_NOT_SUCCESS", [`the evaluate job ended ${run.evaluateResult}`]);
   if (live.baseTipSha !== event.baseSha) return fail("BASE_MOVED", [`evaluated with ${TARGET_BRANCH} at ${short(event.baseSha)}, ${TARGET_BRANCH} is now at ${short(live.baseTipSha)}: update the branch (or close and reopen it) to evaluate against the current BASE`]);
   if (live.baseInHead !== true) return fail("BASE_NOT_IN_HEAD", [`the head does not contain ${TARGET_BRANCH} ${short(event.baseSha)}: the tested tree is not the merge result; merge ${TARGET_BRANCH} into the branch`]);
   return { publish: true, code: "PASS", conclusion: "success", title: "TRUSTED_ACCEPTANCE_PASS", findings: [] };
@@ -160,9 +173,11 @@ export function publish({ env = process.env, gh = ghCli, log = console.log } = {
   const { GITHUB_REPOSITORY: repo, PR_NUMBER: number, EXPECTED_HEAD_SHA: headSha, BASE_SHA: baseSha, BASE_REF: baseRef } = env;
   if (!repo || !/^[0-9]+$/.test(String(number)) || !SHA.test(String(headSha)) || !SHA.test(String(baseSha))) throw new Error("publish: GITHUB_REPOSITORY, PR_NUMBER, EXPECTED_HEAD_SHA and BASE_SHA are required");
   const event = { headSha, baseSha, baseRef };
+  const run = { id: env.GITHUB_RUN_ID, attempt: env.GITHUB_RUN_ATTEMPT, evaluateResult: env.EVALUATE_RESULT };
+  if (!run.id || !run.attempt) throw new Error("publish: GITHUB_RUN_ID and GITHUB_RUN_ATTEMPT are required");
   const verdict = readVerdict(env.VERDICT ?? "verdict.json");
   const live = readLive(repo, number, baseSha, headSha, gh);
-  const decision = decidePublication({ event, verdict, live });
+  const decision = decidePublication({ event, verdict, live, run });
   log(decision.title.replace(/[\r\n]/g, " "));
   if (!decision.publish || env.DRY_RUN === "true") return decision;
   if (!env.POST_TOKEN) throw new Error("publish: POST_TOKEN (the ai-native-trust App token) is required to publish");
@@ -170,6 +185,18 @@ export function publish({ env = process.env, gh = ghCli, log = console.log } = {
   const res = gh(["api", `repos/${repo}/check-runs`, "--method", "POST", "--input", "-"], { input: JSON.stringify(body), token: env.POST_TOKEN });
   if (res?.app?.slug !== APP_SLUG) throw new Error(`publish: the check run was authored by '${res?.app?.slug}', expected '${APP_SLUG}'`);
   log(`check run ${res.id} '${CHECK_NAME}' ${decision.conclusion} on ${headSha.slice(0, 12)} by app '${res.app.slug}' (${res.app.id})`);
+  // The reads and the post are separate requests: re-read after posting. If the head, the target or the develop tip
+  // changed in between, the success becomes a failure. A change after this re-read is a post-publication change
+  // (governance/security/TRUSTED-ACCEPTANCE-DEPLOY.md, "Freshness").
+  if (decision.conclusion === "success") {
+    const after = decidePublication({ event, verdict, live: readLive(repo, number, baseSha, headSha, gh), run });
+    if (after.code !== "PASS") {
+      const title = `TRUSTED_ACCEPTANCE_CHANGED_DURING_PUBLICATION_${after.code}`;
+      gh(["api", `repos/${repo}/check-runs/${res.id}`, "--method", "PATCH", "--input", "-"], { input: JSON.stringify({ conclusion: "failure", output: { title, summary: `${title}: ${after.title}` } }), token: env.POST_TOKEN });
+      log(title);
+      return { ...after, publish: true, conclusion: "failure", title };
+    }
+  }
   return decision;
 }
 
@@ -177,7 +204,8 @@ function main() {
   const [cmd, ...a] = process.argv.slice(2);
   const opt = (n) => { const i = a.indexOf(n); return i >= 0 ? a[i + 1] : undefined; };
   if (cmd === "run") {
-    const v = runFromBase({ repo: resolve(opt("--repo") ?? "."), base: opt("--base"), head: opt("--head"), out: opt("--out") ?? "verdict.json" });
+    const run = { id: process.env.GITHUB_RUN_ID ?? null, attempt: process.env.GITHUB_RUN_ATTEMPT ?? null };
+    const v = runFromBase({ repo: resolve(opt("--repo") ?? "."), base: opt("--base"), head: opt("--head"), out: opt("--out") ?? "verdict.json", run });
     // only codes and SHAs reach the log: reasons may quote candidate output (they are in the verdict artifact)
     console.log(`trusted acceptance (caller): ${v.status}${v.code ? ` ${v.code}` : ""} base ${String(v.baseSha).slice(0, 12)} head ${String(v.headSha).slice(0, 12)}`);
     if (v.evaluator === CALLER_ID) console.log(v.reasons[0]);

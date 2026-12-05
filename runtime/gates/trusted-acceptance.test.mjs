@@ -66,9 +66,9 @@ test("a BASE without the evaluator is BLOCKED and diagnosed; nothing runs (initi
 test("the caller runs only the BASE evaluator of a clean checkout of exactly the event BASE", () => {
   const f = fixture(stub());
   try {
-    const v = runFromBase({ repo: f.dir, base: f.base, head: f.head, out: f.out });
+    const v = runFromBase({ repo: f.dir, base: f.base, head: f.head, out: f.out, run: { id: "9", attempt: "2" } });
     assert.equal(v.status, "PASS", JSON.stringify(v));
-    assert.deepEqual(v.caller, { id: CALLER_ID, evaluatorExit: 0 });
+    assert.deepEqual(v.caller, { id: CALLER_ID, evaluatorExit: 0, runId: "9", runAttempt: "2" }, "the verdict is bound to its run and attempt");
     // the checkout is not the event BASE
     git(f.dir, "checkout", "-q", "--detach", f.head);
     assert.equal(runFromBase({ repo: f.dir, base: f.base, head: f.head, out: f.out }).code, "BASE_CHECKOUT_MISMATCH");
@@ -98,10 +98,11 @@ test("an evaluator that leaves no verdict, names another head, or exits non-zero
   }
 });
 
-const PASS = { schemaVersion: 1, evaluator: EVALUATOR_ID, status: "PASS", baseSha: A, headSha: B, features: [{ slug: "001", exitCode: 0, cases: [{ id: "x", result: "PASS" }] }], reasons: [], notes: [] };
+const PASS = { schemaVersion: 1, evaluator: EVALUATOR_ID, status: "PASS", baseSha: A, headSha: B, features: [{ slug: "001", exitCode: 0, cases: [{ id: "x", result: "PASS" }] }], reasons: [], notes: [], caller: { id: CALLER_ID, evaluatorExit: 0, runId: "9", runAttempt: "1" } };
+const RUN = { id: "9", attempt: "1", evaluateResult: "success" };
 const EVENT = { headSha: B, baseSha: A, baseRef: "develop" };
 const LIVE = { state: "open", headSha: B, baseRef: "develop", baseTipSha: A, baseInHead: true };
-const decide = (o = {}) => decidePublication({ event: { ...EVENT, ...o.event }, verdict: "verdict" in o ? o.verdict : PASS, live: { ...LIVE, ...o.live } });
+const decide = (o = {}) => decidePublication({ event: { ...EVENT, ...o.event }, verdict: "verdict" in o ? o.verdict : PASS, live: { ...LIVE, ...o.live }, run: { ...RUN, ...o.run } });
 
 test("publication: success only for the current head, the current BASE tip, and a BASE contained in the head", () => {
   assert.deepEqual([decide().publish, decide().conclusion], [true, "success"]);
@@ -126,6 +127,12 @@ test("publication: success only for the current head, the current BASE tip, and 
   assert.equal(decide({ verdict: { ...PASS, baseSha: C } }).code, "VERDICT_MISMATCH");
   assert.equal(decide({ verdict: { ...PASS, evaluator: CALLER_ID } }).code, "VERDICT_MISMATCH", "a PASS must come from the BASE evaluator");
   for (const o of [{ live: { baseTipSha: C } }, { verdict: null }, { verdict: { ...PASS, status: "FAIL" } }]) assert.notEqual(decide(o).conclusion, "neutral");
+  // Codex review of 5257f2d: a verdict from another run or attempt (replayed artifact) is rejected; a PASS needs the
+  // evaluate job to have succeeded
+  assert.equal(decide({ run: { attempt: "2" } }).code, "VERDICT_MISMATCH");
+  assert.equal(decide({ run: { id: "10" } }).code, "VERDICT_MISMATCH");
+  assert.equal(decide({ verdict: { ...PASS, caller: undefined } }).code, "VERDICT_MISMATCH");
+  assert.equal(decide({ run: { evaluateResult: "failure" } }).code, "EVALUATE_JOB_NOT_SUCCESS");
 });
 
 test("publish: reads with the read-only token, posts with the App token, on the evaluated head, verifying the author App", () => {
@@ -133,11 +140,15 @@ test("publish: reads with the read-only token, posts with the App token, on the 
   try {
     const verdictPath = join(dir, "verdict.json");
     writeFileSync(verdictPath, JSON.stringify(PASS));
-    const env = { GITHUB_REPOSITORY: "o/r", PR_NUMBER: "190", EXPECTED_HEAD_SHA: B, BASE_SHA: A, BASE_REF: "develop", VERDICT: verdictPath, POST_TOKEN: "app-token", RUN_URL: "https://example.invalid/run/1" };
-    const fake = (live, slug = APP_SLUG) => {
+    const env = { GITHUB_REPOSITORY: "o/r", PR_NUMBER: "190", EXPECTED_HEAD_SHA: B, BASE_SHA: A, BASE_REF: "develop", VERDICT: verdictPath, POST_TOKEN: "app-token", RUN_URL: "https://example.invalid/run/1", GITHUB_RUN_ID: "9", GITHUB_RUN_ATTEMPT: "1", EVALUATE_RESULT: "success" };
+    // live: the state of the first read; later: the state of every read after the post (default: unchanged)
+    const fake = (live, slug = APP_SLUG, later = live) => {
       const calls = [];
       const gh = (args, opts = {}) => {
-        calls.push({ path: args[1], method: args.includes("POST") ? "POST" : "GET", token: opts.token ?? null, body: opts.input ? JSON.parse(opts.input) : null });
+        const posted = calls.some((c) => c.method === "POST");
+        live = posted ? later : live;
+        calls.push({ path: args[1], method: args.includes("PATCH") ? "PATCH" : args.includes("POST") ? "POST" : "GET", token: opts.token ?? null, body: opts.input ? JSON.parse(opts.input) : null });
+        if (args[1] === "repos/o/r/check-runs/7") return { id: 7, app: { slug, id: 5170488 } };
         if (args[1] === "repos/o/r/pulls/190") return { state: live.state, head: { sha: live.headSha }, base: { ref: live.baseRef } };
         if (args[1] === "repos/o/r/git/ref/heads/develop") return { object: { sha: live.baseTipSha } };
         if (args[1].startsWith("repos/o/r/compare/")) return { status: live.compare };
@@ -162,6 +173,17 @@ test("publish: reads with the read-only token, posts with the App token, on the 
     const diverged = fake({ ...LIVE, compare: "diverged" });
     assert.equal(publish({ env, gh: diverged.gh, log: () => {} }).code, "BASE_NOT_IN_HEAD");
     assert.equal(diverged.calls.find((c) => c.method === "POST").body.conclusion, "failure");
+    // Codex review of 5257f2d: the reads and the post are separate requests. A change between them (develop moves, the
+    // head moves, the target changes) turns the posted success into a failure, with the App token
+    for (const [name, later, code] of [["develop moves", { baseTipSha: C }, "BASE_MOVED"], ["head moves", { headSha: C }, "HEAD_MOVED"], ["retargeted away", { baseRef: "main" }, "NOT_TARGETING_DEVELOP"]]) {
+      const race = fake({ ...LIVE, compare: "ahead" }, APP_SLUG, { ...LIVE, compare: "ahead", ...later });
+      const d = publish({ env, gh: race.gh, log: () => {} });
+      assert.deepEqual([d.conclusion, d.title], ["failure", `TRUSTED_ACCEPTANCE_CHANGED_DURING_PUBLICATION_${code}`], name);
+      const patch = race.calls.filter((c) => c.method === "PATCH");
+      assert.equal(patch.length, 1, name);
+      assert.deepEqual([patch[0].path, patch[0].token, patch[0].body.conclusion], ["repos/o/r/check-runs/7", "app-token", "failure"], name);
+    }
+    assert.equal(ok.calls.filter((c) => c.method === "PATCH").length, 0, "no change: no patch");
     // a check authored by any other app is an error
     assert.throws(() => publish({ env, gh: fake({ ...LIVE, compare: "ahead" }, "github-actions").gh, log: () => {} }), /authored by 'github-actions'/);
     // the verdict text (candidate output may be quoted) never reaches the log
@@ -199,6 +221,9 @@ test("workflow: pull_request_target on develop from main, retarget included, the
   assert.doesNotMatch(PUBLISH_JOB, /refs\/pull|head\.sha \}\}\n\s+fetch|ref: \$\{\{ github\.event\.pull_request\.head/);
   assert.deepEqual([...PUBLISH_JOB.matchAll(/^\s+permission-([a-z-]+): (\w+)$/gm)].map((m) => `${m[1]}=${m[2]}`), ["checks=write"]);
   assert.match(PUBLISH_JOB, /node runtime\/gates\/trusted-acceptance\.mjs publish/);
+  // the verdict is bound to the attempt, and the publisher knows the evaluate job result
+  assert.equal((WF.match(/name: trusted-acceptance-verdict-attempt-\$\{\{ github\.run_attempt \}\}\n/g) ?? []).length, 2);
+  assert.match(PUBLISH_JOB, /EVALUATE_RESULT: \$\{\{ needs\.evaluate\.result \}\}\n/);
   // no expression is interpolated into a script, and no attacker-controlled text is read
   for (const line of WF.split("\n").filter((l) => /^\s+run: /.test(l))) assert.doesNotMatch(line, /\$\{\{/, line);
   assert.doesNotMatch(WF, /pull_request\.(title|body)|head\.ref|head_ref/);

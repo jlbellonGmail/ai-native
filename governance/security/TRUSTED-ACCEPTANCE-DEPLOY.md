@@ -4,6 +4,9 @@
 against the current `develop`), and a verified identity and freshness for the check. A prepared pull request or a green
 rehearsal does not close it.
 
+GitHub's default policy also blocks `pull_request_target` in this repository today (section below). That stops these
+gates and the existing `main` gates.
+
 ## Why the caller is on `main`
 
 GitHub runs `pull_request_target` with the workflow file and checkout of the repository's **default branch** (`main`),
@@ -47,6 +50,19 @@ The publisher's decision is in `runtime/gates/trusted-acceptance.mjs`, `decidePu
 It never publishes `neutral`, because branch protection counts it as passing. The check carries the BASE SHA as
 `external_id`, and the summary lists the live head and tip.
 
+* **Bound to its run.** The verdict artifact is named after the run attempt (`trusted-acceptance-verdict-attempt-N`),
+  and the verdict records the run id and attempt. The publisher rejects a verdict from another run or attempt as
+  `VERDICT_MISMATCH`. A PASS also requires the `evaluate` job to have ended `success`.
+* **Re-checked after posting.** The reads and the post are separate requests. After posting a success, the publisher
+  re-reads the pull request and `develop`. If anything changed, it patches the check to failure
+  (`TRUSTED_ACCEPTANCE_CHANGED_DURING_PUBLICATION_<code>`).
+
+**Stated limit, inherited from the evaluator (#194).** The cases import the system under test, so candidate code runs
+inside the case process, in the container. It can tamper with that process and forge the TAP output and exit status.
+That would produce an App-authored success. The container stops file and network dependencies, not this. The control
+is the human review of the product diff. See `governance/acceptance/TRUSTED-ACCEPTANCE.md` in #194, section "Limits".
+This deployment does not change it.
+
 ## Identity of the check
 
 * **Producer.** Only the `ai-native-trust` App posts the check. Its key lives only in the Environment `ai-native-trust`,
@@ -63,7 +79,7 @@ It never publishes `neutral`, because branch protection counts it as passing. Th
 
 | When | What holds |
 |---|---|
-| At publication | The evaluated head is the live PR head, the evaluated BASE is the live `develop` tip (`git/ref/heads/develop`), and the BASE is an ancestor of the head (`compare` = `ahead`/`identical`). So the tested tree is the merge result at that moment. |
+| At publication | Read before posting and re-read after posting: the evaluated head is the live PR head, the evaluated BASE is the live `develop` tip (`git/ref/heads/develop`), and the BASE is an ancestor of the head (`compare` = `ahead`/`identical`). If the re-read differs, the success is patched to failure. Any change after the re-read is a post-publication change (next rows). |
 | At merge, with only the App pin | **Not closed.** If `develop` moves after publication, the old success stays on the same head. |
 | At merge, plus `strict_required_status_checks_policy: true` | The head must contain the current `develop` tip, so an update is a new head and a new evaluation. **Remaining gap:** `develop` can advance to a commit the head already contains (a squash or rebase merge of shared commits, or stacked branches). Then strict is satisfied while the check was computed against the older BASE. |
 | Plus `allowed_merge_methods: ["merge"]` on `develop` | Every new `develop` tip is a fresh merge commit that no other head contains. The ruleset forbids direct pushes and has no bypass actors. This closes the gap above. **This reasoning is not verified live:** it needs the ruleset change and a real run. |
@@ -76,13 +92,37 @@ If it is stale, the publisher fails closed with `BASE_MOVED`, never a false succ
 GitHub blocks `pull_request_target` by default in affected public repositories that have no Actions event policy.
 Enforcement started on 2026-12-02 ([prt]).
 
-* `GET /repos/jlbellonGmail/ai-native/actions/policies?has_parents=true`, read on 2026-12-05, returned
-  `{"total_count":0}`. The default policy, if it applies, is not listed, so the API does not settle it.
-* The last `pull_request_target` runs were trust-gate and merge-gate on 2026-11-24, before enforcement.
-* The live evidence is in the body of the PR that adds this file. It is a pull request to `main` and triggers trust-gate
-  and merge-gate (`pull_request_target`).
-* If those runs are blocked, an Actions event policy that allows `pull_request_target` is a human authorization. Without
-  it, neither this evaluator nor the existing `main` gates run.
+**This repository is blocked: verified on 2026-12-05.**
+
+* `GET /repos/jlbellonGmail/ai-native/actions/policies?has_parents=true` returned `{"total_count":0}`, so no event
+  policy exists.
+* The pull request that adds this file (#195, head `5257f2d`) triggered trust-gate (run `47475663325`) and merge-gate
+  (run `47475664535`). Both ended in `startup_failure`, with no jobs. The run annotation says: "GitHub restricts
+  `pull_request_target` on public repositories by default. To allow the event trigger, configure an Actions policy."
+  The previous runs of those unchanged files, on 2026-11-24, succeeded.
+
+**Consequence.** No `pull_request_target` workflow starts:
+
+* not the existing `main` gates. The `main` ruleset requires their checks, so no pull request to `main` can merge,
+  #195 included;
+* not this evaluator.
+
+**Unblocking is a human authorization:** an Actions policy, which the rules of this task leave to the maintainer. A
+narrow proposal limits it to the four workflows that use `pull_request_target`:
+
+```sh
+gh api -X POST repos/jlbellonGmail/ai-native/actions/policies --input - <<'JSON'
+{"name": "allow pull_request_target for the trust gates", "enforcement": "active",
+ "conditions": {"workflow_path": {"include": [".github/workflows/trust-gate.yml", ".github/workflows/merge-gate.yml",
+   ".github/workflows/post-merge.yml", ".github/workflows/acceptance-trusted.yml"], "exclude": []}},
+ "rules": [{"type": "restrict_action_events", "parameters": {"allowed_events": ["pull_request_target"]}}]}
+JSON
+```
+
+Those four workflows use only `pull_request_target`. The other workflows use `pull_request`, `push`, `schedule`,
+`workflow_call` and `workflow_dispatch`, and fall outside this condition. The documentation does not state how
+`workflow_path` matches. **Verify the policy** by re-triggering #195 (push, or close and reopen) and checking that
+trust-gate and merge-gate start.
 
 ## Tests
 
@@ -90,12 +130,13 @@ Enforcement started on 2026-12-02 ([prt]).
 |---|---|
 | `runtime/gates/trusted-acceptance.test.mjs` (CI `validators`, every OS) | A BASE without the evaluator is BLOCKED and nothing runs. A misplaced or dirty BASE checkout, a head that is not fetched, and an evaluator that leaves no or a mismatched verdict are BLOCKED. Publication matrix: head moved, BASE moved, BASE not in the head, retarget without a head change, retarget away, closed PR, FAIL/BLOCKED/missing verdict. `publish` reads with the read-only token, posts only with the App token, and verifies the author App. Workflow shape. The repository's own secret-exposure and reserved-name gates. |
 | `trusted-acceptance-deploy-selftest` (real Docker, `pull_request` to `main`) | `develop` as it is: BLOCKED `BASE_WITHOUT_EVALUATOR`. **Simulated** with local merge commits: #194 merged into `develop`, then #190 merges that `develop`. The real evaluator and container give PASS, and the decision is success. `develop` moving: `BASE_MOVED`. Head moved: nothing. #190 not updated: never success. |
-| Only after the human merges | The real `pull_request_target` event on `main`; the Environment and App token; the check posted on #190's head and pinned by the ruleset; the real `synchronize` and `edited` payloads. |
+| Only after the Actions policy and the human merge | The real `pull_request_target` event on `main`; the Environment and App token; the check posted on #190's head and pinned by the ruleset; the real `synchronize` and `edited` payloads; the post-publication re-check against the real API. |
 
 ## Human steps, in order, and what to verify after each
 
-1. **Merge this PR into `main`** (trust-gate neutral → human review, then merge-gate). Verify that the `main` checks
-   ran, which shows `pull_request_target` is not blocked.
+0. **Allow `pull_request_target`** with an Actions policy (section above). Verify by re-triggering this PR: trust-gate
+   and merge-gate must start, not end in `startup_failure`.
+1. **Merge this PR into `main`** (trust-gate neutral → human review, then merge-gate).
 2. **Before merging #194, align its copy of the workflow.** Either delete `.github/workflows/acceptance-trusted.yml` from
    `develop`, or make it identical to `main`'s. GitHub never runs that copy, and a later release merge would otherwise
    overwrite `main`'s file. #194's `evaluate.test.mjs` asserts that file's shape and needs the same change. This is
