@@ -1,0 +1,58 @@
+# Tests of the trusted acceptance evaluator (ci/trusted-acceptance/) with real Docker on a Linux runner: the
+# adversarial suite, the container isolation probes and, on the prerequisite branch of v4.1.0, a rehearsal of the
+# evaluation of #190 with these BASE-pinned cases. This workflow runs the pull request's own definition
+# (pull_request): it exercises the evaluator with Docker. The official acceptance-trusted.yml workflow runs from main.
+name: trusted-acceptance-selftest
+
+on:
+  pull_request:
+    paths:
+      - "ci/trusted-acceptance/**"
+      - "acceptance/**"
+      - ".github/workflows/trusted-acceptance-selftest.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  selftest:
+    name: trusted-acceptance-selftest
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+      - name: Pull the pinned evaluation image
+        shell: bash
+        run: |
+          set -euo pipefail
+          image=$(node -e 'import("./ci/trusted-acceptance/evaluate.mjs").then((m) => console.log(m.IMAGE))')
+          docker pull "$image"
+      - name: Evaluator tests (adversarial, isolation probes with real Docker)
+        shell: bash
+        run: node --test --test-timeout=600000 --test-reporter=spec ci/trusted-acceptance/*.test.mjs
+      - name: Rehearsal (informational) - #190 evaluated with the BASE-pinned cases of this branch
+        if: github.head_ref == 'feature/acceptance-cases-v4.1.0'
+        continue-on-error: true
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "+refs/heads/feature/native-acceptance-v4.1.0:refs/ai-native/rehearsal"
+          node ci/trusted-acceptance/evaluate.mjs --repo . --base "$BASE_SHA" --head "$(git rev-parse refs/ai-native/rehearsal)" --out rehearsal-verdict.json
+      - name: Keep the rehearsal verdict
+        if: always() && github.head_ref == 'feature/acceptance-cases-v4.1.0'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rehearsal-verdict
+          path: rehearsal-verdict.json
+          retention-days: 30
+          if-no-files-found: warn
