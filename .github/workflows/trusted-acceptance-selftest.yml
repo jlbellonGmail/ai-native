@@ -1,7 +1,7 @@
 # Tests of the trusted acceptance evaluator (ci/trusted-acceptance/) with real Docker on a Linux runner: the
 # adversarial suite, the container isolation probes and, on the prerequisite branch of v4.1.0, a rehearsal of the
 # evaluation of #190 with these BASE-pinned cases. This workflow runs the pull request's own definition
-# (pull_request): it is evidence of the mechanics, not the trusted gate (that is acceptance-trusted.yml, from BASE).
+# (pull_request): it exercises the evaluator with Docker. The official acceptance-trusted.yml workflow runs from main.
 name: trusted-acceptance-selftest
 
 on:
@@ -9,7 +9,6 @@ on:
     paths:
       - "ci/trusted-acceptance/**"
       - "acceptance/**"
-      - ".github/workflows/acceptance-trusted.yml"
       - ".github/workflows/trusted-acceptance-selftest.yml"
 
 permissions:

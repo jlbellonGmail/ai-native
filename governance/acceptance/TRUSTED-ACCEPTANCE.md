@@ -6,13 +6,14 @@ is only the system under test, and only in the paths BASE declares.
 
 ## How it works
 
-* **Workflow.** `.github/workflows/acceptance-trusted.yml`, `pull_request_target` on `develop`:
-  * it runs on `opened`, `synchronize`, `reopened`, `ready_for_review` and `edited`. A retarget to `develop` arrives
-    as `edited` with the head unchanged. Every edit re-runs the full evaluation: a skipped job would post a check that
-    counts as passing;
-  * the workflow file and the evaluator are BASE's;
-  * the token is read-only and no secret is used;
-  * the candidate is fetched as Git objects, never checked out or executed on the runner.
+* **Workflow.** `.github/workflows/acceptance-trusted.yml` lives on `main` (#195) and listens for
+  `pull_request_target` events targeting `develop`, including `edited` for retargets.
+  The evaluation job uses a read-only token, checks out the event's exact `develop` commit and fetches the candidate
+  as Git objects. The publication job uses the `ai-native-trust` App to post `ai-native/trusted-acceptance` after
+  checking the verdict and the live refs. See `governance/security/TRUSTED-ACCEPTANCE-DEPLOY.md` on `main` for
+  deployment and ruleset details. The official workflow tests run from `main` in
+  `runtime/gates/trusted-acceptance.test.mjs`. This branch's `trusted-acceptance-selftest` exercises the evaluator
+  with Docker.
 * **Evaluator.** `ci/trusted-acceptance/evaluate.mjs`, node builtins only. For every feature established at BASE (its
   `specs/<slug>/acceptance/plan.json` exists at BASE), it runs the BASE plan's mandatory cases with the BASE contract's
   runners.
@@ -46,28 +47,20 @@ reviewed merge.
   network dependencies, not this. The human review of the product diff is the control.
 * **What the declaration trusts.** The BASE manifest's `sut` and `reads` name what of the candidate the tests may
   depend on. The review of a change to the manifest is the control.
-* **Check identity (open, needs a repository setting).** A required check is matched by name and app. Every workflow
-  job is a "GitHub Actions" check, so a pull request that adds a workflow with a job named `trusted-acceptance` can
-  post a passing check of that name. Today the `develop` ruleset requires no approval and no code-owner review. Two
-  ways to make the identity hold:
-  * require a code-owner review on `develop`, with CODEOWNERS owning `.github/workflows/`, so that such a workflow
-    cannot merge unreviewed. The verdict names every workflow file the candidate changes, to help the review;
-  * or publish the verdict under a distinct App identity, as `main` does. That uses an App secret: an authorization
-    decision.
-* **Freshness.** The `develop` ruleset is not strict: a verdict computed on an older BASE stays green after `develop`
-  moves. `strict_required_status_checks_policy: true` closes it.
-* **Rollout order.** Requiring the check before #190 merges would block every other `develop` pull request whose head
-  lacks the runtime the cases import. Require it after #190 is merged, or accept that block.
-* **Not required by itself.** The check is enforced only when the `develop` ruleset requires `trusted-acceptance`. That
-  is a repository setting the maintainer applies.
+* **Check identity and freshness.** The publisher on `main` posts the verdict under the App identity and checks that
+  the evaluated head is current and includes the evaluated `develop` tip. Merge-time enforcement depends on the
+  maintainer applying the App-pinned required check, strict status checks and merge-only rules described in the
+  deployment guide.
 
 ## Sequence for v4.1.0
 
-1. This prerequisite PR (cases, manifest, evaluator, workflow) is reviewed and merged by the maintainer into `develop`.
-2. #190 merges `develop` (merge commit). `acceptance-trusted` (from BASE) evaluates #190 with these BASE cases. R-1 can
-   be closed only with that run's evidence and with the check identity settled.
-3. The maintainer makes the gate binding on `develop`: required check `trusted-acceptance`, strict, and code-owner review
-   over `.github/workflows/` (or a distinct App identity).
+1. The maintainer reviews and merges #194 into `develop` to install the evaluator, cases, manifest and configuration.
+2. Update #190 with that `develop` tip. With the Actions event policy in place, the workflow on `main` evaluates #190
+   against the cases from that tip. R-1 requires evidence from the official run and verification of check identity
+   and freshness.
+3. The maintainer applies the required check and ruleset changes in the deployment guide after verifying the official
+   run. Making the check required before #190 merges can block other pull requests whose heads lack the runtime the
+   cases import.
 
 Rehearsal before the merge (informational, `trusted-acceptance-selftest`, run `47316104827`): #190 at `8ed49d5`,
 evaluated with the cases of `76be827` in the container, PASS on 001 11/11, 002 31/31 and 003 18/18.

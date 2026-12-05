@@ -258,36 +258,6 @@ test("the container argv carries every isolation control", () => {
   assert.match(IMAGE, /^node:24\.\d+\.\d+-bookworm@sha256:[0-9a-f]{64}$/);
 });
 
-test("the trusted workflow runs from BASE with a read-only token and never checks out or runs the candidate on the runner", () => {
-  const wf = readFileSync(new URL("../../.github/workflows/acceptance-trusted.yml", import.meta.url), "utf8").replaceAll("\r\n", "\n");
-  assert.match(wf, /\non:\n  pull_request_target:\n    branches: \[develop\]\n/);
-  assert.match(wf, /\npermissions:\n  contents: read\n/);
-  assert.doesNotMatch(wf, /secrets\.|write-all|: write|pull-requests:|id-token/);
-  assert.match(wf, /ref: \$\{\{ github\.event\.pull_request\.base\.sha \}\}/);
-  assert.match(wf, /persist-credentials: false/);
-  assert.equal((wf.match(/actions\/checkout@/g) ?? []).length, 1, "one checkout: the BASE");
-  assert.match(wf, /git -C base fetch --no-tags origin "\+refs\/pull\/\$\{PR\}\/head:refs\/ai-native\/candidate"/);
-  assert.match(wf, /node base\/ci\/trusted-acceptance\/evaluate\.mjs --repo base --base "\$BASE_SHA" --head "\$HEAD_SHA" --out verdict\.json/);
-  assert.match(wf, /timeout-minutes: \d+/);
-});
-
-test("a retargeted pull request (base changed, head unchanged) is evaluated again, never left without a verdict", () => {
-  // Final Codex review of 44c2bc9. GitHub reports a base change as pull_request_target action "edited" (payload
-  // changes.base); the head does not move, so no "synchronize" follows. The workflow must listen to "edited", and no
-  // job or step condition may skip the evaluation: a skipped job publishes a check that counts as passing.
-  const wf = readFileSync(new URL("../../.github/workflows/acceptance-trusted.yml", import.meta.url), "utf8").replaceAll("\r\n", "\n");
-  const on = /\non:\n  pull_request_target:\n    branches: \[([^\]]*)\]\n    types: \[([^\]]*)\]\n/.exec(wf);
-  assert.ok(on, "pull_request_target with branches and types");
-  const branches = on[1].split(",").map((x) => x.trim());
-  const types = on[2].split(",").map((x) => x.trim());
-  const triggers = (event) => event.name === "pull_request_target" && types.includes(event.action) && branches.includes(event.base);
-  const retarget = { name: "pull_request_target", action: "edited", base: "develop", changes: { base: { ref: { from: "main" } } } };
-  assert.ok(triggers(retarget), "a retarget to develop starts the trusted evaluation");
-  for (const action of ["opened", "synchronize", "reopened"]) assert.ok(triggers({ ...retarget, action }), action);
-  const conditions = [...wf.matchAll(/^\s+if: (.*)$/gm)].map((m) => m[1].trim());
-  assert.deepEqual(conditions, ["always()"], "only the artifact upload is conditional (always); nothing skips the evaluation");
-});
-
 // ---- real Docker (Linux CI): the container cannot see the host checkout, the network or write anywhere -------------
 const docker = process.platform === "linux" && dockerAvailable();
 test("real Docker: adversarial candidates against the pinned BASE cases", { skip: docker ? false : "Docker is not available here (the evaluator is BLOCKED without it, tested above)" }, () => {
