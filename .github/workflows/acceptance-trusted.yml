@@ -1,0 +1,135 @@
+# R-1 (v4.1.0): trusted acceptance of pull requests to develop, deployed on the DEFAULT branch.
+#
+# GitHub runs pull_request_target with the workflow file and the checkout of the default branch (main), whatever branch
+# the pull request targets. So this file lives on main and listens to pull requests to develop.
+#
+# Job evaluate: read-only token, no Environment, no App credential. It checks out the exact develop commit of the event
+# (BASE) and runs ITS evaluator, cases, manifest and configuration (ci/trusted-acceptance/evaluate.mjs) against the
+# candidate. The candidate is fetched as Git objects only, never checked out on the runner. Its code runs only inside the
+# evaluator's isolated container (no network, read-only, non-root, no Docker socket). A BASE without the evaluator is
+# BLOCKED, with its cause in the verdict (runtime/gates/trusted-acceptance.mjs run).
+#
+# Job publish: Environment ai-native-trust (restricted to main) and the ai-native-trust App token, checks: write only. It
+# never fetches, checks out or runs the candidate. It reads the verdict as data, re-reads the live pull request and
+# develop, and publishes the check on the evaluated head. A PASS is published as success only if that head is still the
+# pull request head, the evaluated BASE is still the develop tip, and it is contained in the head
+# (runtime/gates/trusted-acceptance.mjs publish). Anything else is failure, never neutral. The verdict is bound to this
+# run and attempt (artifact name and verdict fields), and a PASS needs the evaluate job to have succeeded.
+#
+# "edited" covers a retarget to develop (the base changes, the head does not, so no synchronize follows).
+name: acceptance-trusted
+
+on:
+  pull_request_target:
+    branches: [develop]
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: acceptance-trusted-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  evaluate:
+    name: trusted-acceptance-evaluate
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout the caller (main)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: caller
+
+      - name: Checkout BASE, the exact develop commit of the event (evaluator, cases, manifest)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+          path: base
+
+      - name: Setup Node (runs only the caller and the BASE evaluator)
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+
+      - name: Fetch the candidate as Git objects (never checked out, never run on the runner)
+        shell: bash
+        env:
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -uo pipefail
+          for attempt in 1 2 3 4 5; do
+            if git -C base fetch --no-tags origin "+refs/pull/${PR}/head:refs/ai-native/candidate"; then break; fi
+            sleep $((attempt * 5))
+          done
+          got="$(git -C base rev-parse --verify --quiet refs/ai-native/candidate || true)"
+          if [ "$got" != "$HEAD_SHA" ]; then echo "the pull request head is ${got:-unknown}, the event head is $HEAD_SHA: the publish job will not publish for a moved head"; fi
+
+      - name: Evaluate with the BASE evaluator in its isolated container
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: node caller/runtime/gates/trusted-acceptance.mjs run --repo base --base "$BASE_SHA" --head "$HEAD_SHA" --out verdict.json
+
+      - name: Keep the verdict
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trusted-acceptance-verdict-attempt-${{ github.run_attempt }}
+          path: verdict.json
+          retention-days: 30
+          if-no-files-found: warn
+
+  publish:
+    name: trusted-acceptance-publish
+    needs: evaluate
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: ai-native-trust
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Checkout the caller (main); the candidate is never fetched in this job
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read the verdict (data only)
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: trusted-acceptance-verdict-attempt-${{ github.run_attempt }}
+          path: verdict
+
+      - name: Mint the ai-native-trust installation token (checks write only)
+        id: app
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          app-id: ${{ secrets.TRUST_APP_ID }}
+          private-key: ${{ secrets.TRUST_APP_PRIVATE_KEY }}
+          permission-checks: write
+
+      - name: Verify the live head and BASE, then publish the check as ai-native-trust
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          POST_TOKEN: ${{ steps.app.outputs.token }}
+          VERDICT: verdict/verdict.json
+          EVALUATE_RESULT: ${{ needs.evaluate.result }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: node runtime/gates/trusted-acceptance.mjs publish
