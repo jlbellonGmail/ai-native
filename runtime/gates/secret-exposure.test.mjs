@@ -66,7 +66,9 @@ test("this repository's own workflows conform: secrets only behind pull_request_
     assert.deepEqual(checkSecretExposure(n, text), [], n);
     if (secretReferences(text).length) withSecrets.push(n);
   }
-  assert.deepEqual(withSecrets.sort(), ["merge-gate.yml", "trust-gate.yml"], "exactly the two gate workflows hold the App credentials");
+  // R-1 (v4.1.0): acceptance-trusted.yml holds them in its publish job only (checks: write; the candidate is never fetched
+  // there), see governance/security/TRUSTED-ACCEPTANCE-DEPLOY.md and runtime/gates/trusted-acceptance.test.mjs
+  assert.deepEqual(withSecrets.sort(), ["acceptance-trusted.yml", "merge-gate.yml", "trust-gate.yml"], "exactly the three gate workflows hold the App credentials");
 });
 
 const L = (...lines) => `${lines.join("\n")}\n`;

@@ -1,0 +1,56 @@
+# R-1 (v4.1.0): self-test of the main-side deployment of the trusted acceptance evaluator, with real Docker.
+# Runs the caller and the publication decision against the real refs: develop as it is (a BASE without the evaluator:
+# BLOCKED), and develop with PR #194 merged plus PR #190 updated with it, simulated with local merge commits (PASS in the
+# container). The live pull request API is simulated: the real publication runs only from main, after the human merge.
+# Read-only token, no App credential, no Environment.
+name: trusted-acceptance-deploy-selftest
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/acceptance-trusted.yml"
+      - ".github/workflows/trusted-acceptance-deploy-selftest.yml"
+      - "runtime/gates/trusted-acceptance.mjs"
+      - "runtime/gates/trusted-acceptance.test.mjs"
+      - "governance/gates/gates.json"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: trusted-acceptance-deploy-selftest-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  selftest:
+    name: trusted-acceptance-deploy-selftest
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+
+      - name: Fetch develop and the R-1 branches as Git objects
+        shell: bash
+        run: |
+          set -euo pipefail
+          for b in develop feature/acceptance-cases-v4.1.0 feature/native-acceptance-v4.1.0; do
+            git fetch --no-tags origin "+refs/heads/${b}:refs/remotes/origin/${b}"
+            echo "${b} $(git rev-parse "refs/remotes/origin/${b}")"
+          done
+          docker version --format '{{.Server.Version}}'
+
+      - name: Caller and publication tests, end to end with real Docker
+        shell: bash
+        env:
+          AI_NATIVE_TRUSTED_E2E: "1"
+        run: node --test --test-timeout=1800000 --test-reporter=spec runtime/gates/trusted-acceptance.test.mjs

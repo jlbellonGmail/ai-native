@@ -10,7 +10,7 @@
     "checkName": "ai-native/merge-gate",
     "callerWorkflow": ".github/workflows/merge-gate.yml"
   },
-  "reservedCheckNames": ["ai-native/trust-gate", "ai-native/merge-gate"],
+  "reservedCheckNames": ["ai-native/trust-gate", "ai-native/merge-gate", "ai-native/trusted-acceptance"],
   "requiredChecks": [
     { "name": "validators (ubuntu-latest)", "appSlug": "github-actions" },
     { "name": "validators (windows-latest)", "appSlug": "github-actions" },
