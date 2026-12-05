@@ -53,9 +53,15 @@ It never publishes `neutral`, because branch protection counts it as passing. Th
 * **Bound to its run.** The verdict artifact is named after the run attempt (`trusted-acceptance-verdict-attempt-N`),
   and the verdict records the run id and attempt. The publisher rejects a verdict from another run or attempt as
   `VERDICT_MISMATCH`. A PASS also requires the `evaluate` job to have ended `success`.
-* **Re-checked after posting.** The reads and the post are separate requests. After posting a success, the publisher
-  re-reads the pull request and `develop`. If anything changed, it patches the check to failure
-  (`TRUSTED_ACCEPTANCE_CHANGED_DURING_PUBLICATION_<code>`).
+  A partial re-run ("Re-run failed jobs") that repeats only `publish` finds no artifact for the new attempt and
+  publishes `VERDICT_MISSING`. Re-run all jobs instead.
+* **A success is never posted directly.** The check is created `in_progress`, which does not pass. The publisher then
+  re-reads the pull request and `develop`, and only after that completes the check:
+  * `success` if nothing changed;
+  * `failure` (`TRUSTED_ACCEPTANCE_CHANGED_DURING_PUBLICATION_<code>`) if something did.
+
+  If the re-read, the completion or the job fails or is cancelled, the check stays `in_progress`, and a required check
+  never accepts that. A failure is posted completed at once.
 
 **Stated limit, inherited from the evaluator (#194).** The cases import the system under test, so candidate code runs
 inside the case process, in the container. It can tamper with that process and forge the TAP output and exit status.
@@ -79,7 +85,7 @@ This deployment does not change it.
 
 | When | What holds |
 |---|---|
-| At publication | Read before posting and re-read after posting: the evaluated head is the live PR head, the evaluated BASE is the live `develop` tip (`git/ref/heads/develop`), and the BASE is an ancestor of the head (`compare` = `ahead`/`identical`). If the re-read differs, the success is patched to failure. Any change after the re-read is a post-publication change (next rows). |
+| At publication | Read before creating the check and read again before completing it. Both reads require: the evaluated head is the live PR head, the evaluated BASE is the live `develop` tip (`git/ref/heads/develop`), and the BASE is an ancestor of the head (`compare` = `ahead`/`identical`). Each read is several API requests, not an atomic snapshot. A change after the last read, including one between its requests, is a post-publication change (next rows). The publication step does not close that window; strict and merge-only do. |
 | At merge, with only the App pin | **Not closed.** If `develop` moves after publication, the old success stays on the same head. |
 | At merge, plus `strict_required_status_checks_policy: true` | The head must contain the current `develop` tip, so an update is a new head and a new evaluation. **Remaining gap:** `develop` can advance to a commit the head already contains (a squash or rebase merge of shared commits, or stacked branches). Then strict is satisfied while the check was computed against the older BASE. |
 | Plus `allowed_merge_methods: ["merge"]` on `develop` | Every new `develop` tip is a fresh merge commit that no other head contains. The ruleset forbids direct pushes and has no bypass actors. This closes the gap above. **This reasoning is not verified live:** it needs the ruleset change and a real run. |
@@ -156,6 +162,9 @@ trust-gate and merge-gate start.
 
 **R-1 can close** only with the run of step 4 on #190's head and the current `develop`, the ruleset of step 5, and the
 checks of step 6.
+
+The check does not replace the human review of #190's product diff, which is the control for the inherited in-process
+limit (above). None of these steps enforces that review: the maintainer has to record it.
 
 [chg]: https://github.blog/changelog/2025-11-07-actions-pull_request_target-and-environment-branch-protections-changes/
 [prt]: https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target

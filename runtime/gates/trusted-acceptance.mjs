@@ -182,22 +182,26 @@ export function publish({ env = process.env, gh = ghCli, log = console.log } = {
   if (!decision.publish || env.DRY_RUN === "true") return decision;
   if (!env.POST_TOKEN) throw new Error("publish: POST_TOKEN (the ai-native-trust App token) is required to publish");
   const body = checkRunBody({ event, verdict, decision, live, runUrl: env.RUN_URL });
-  const res = gh(["api", `repos/${repo}/check-runs`, "--method", "POST", "--input", "-"], { input: JSON.stringify(body), token: env.POST_TOKEN });
-  if (res?.app?.slug !== APP_SLUG) throw new Error(`publish: the check run was authored by '${res?.app?.slug}', expected '${APP_SLUG}'`);
-  log(`check run ${res.id} '${CHECK_NAME}' ${decision.conclusion} on ${headSha.slice(0, 12)} by app '${res.app.slug}' (${res.app.id})`);
-  // The reads and the post are separate requests: re-read after posting. If the head, the target or the develop tip
-  // changed in between, the success becomes a failure. A change after this re-read is a post-publication change
-  // (governance/security/TRUSTED-ACCEPTANCE-DEPLOY.md, "Freshness").
-  if (decision.conclusion === "success") {
-    const after = decidePublication({ event, verdict, live: readLive(repo, number, baseSha, headSha, gh), run });
-    if (after.code !== "PASS") {
-      const title = `TRUSTED_ACCEPTANCE_CHANGED_DURING_PUBLICATION_${after.code}`;
-      gh(["api", `repos/${repo}/check-runs/${res.id}`, "--method", "PATCH", "--input", "-"], { input: JSON.stringify({ conclusion: "failure", output: { title, summary: `${title}: ${after.title}` } }), token: env.POST_TOKEN });
-      log(title);
-      return { ...after, publish: true, conclusion: "failure", title };
-    }
+  const post = (b) => gh(["api", `repos/${repo}/check-runs`, "--method", "POST", "--input", "-"], { input: JSON.stringify(b), token: env.POST_TOKEN });
+  const author = (res) => { if (res?.app?.slug !== APP_SLUG) throw new Error(`publish: the check run was authored by '${res?.app?.slug}', expected '${APP_SLUG}'`); return res; };
+  if (decision.conclusion !== "success") {
+    const res = author(post(body));
+    log(`check run ${res.id} '${CHECK_NAME}' ${decision.conclusion} on ${headSha.slice(0, 12)} by app '${res.app.slug}' (${res.app.id})`);
+    return decision;
   }
-  return decision;
+  // A success is never posted directly. The check is created in_progress (not passing), the live state is read again,
+  // and only then is the check completed: success if nothing changed, failure otherwise. If the re-read, the completion
+  // or the job itself fails or is cancelled, the check stays in_progress, which a required check never accepts. A
+  // change after the final read is a post-publication change (TRUSTED-ACCEPTANCE-DEPLOY.md, "Freshness").
+  const { conclusion: _c, ...pendingBody } = body;
+  const res = author(post({ ...pendingBody, status: "in_progress", output: { title: "TRUSTED_ACCEPTANCE_VERIFYING", summary: "Re-reading the live head and BASE before completing." } }));
+  const after = decidePublication({ event, verdict, live: readLive(repo, number, baseSha, headSha, gh), run });
+  const final = after.code === "PASS"
+    ? { status: "completed", conclusion: "success", output: body.output }
+    : { status: "completed", conclusion: "failure", output: { title: `TRUSTED_ACCEPTANCE_CHANGED_DURING_PUBLICATION_${after.code}`, summary: `TRUSTED_ACCEPTANCE_CHANGED_DURING_PUBLICATION_${after.code}: ${after.title}` } };
+  author(gh(["api", `repos/${repo}/check-runs/${res.id}`, "--method", "PATCH", "--input", "-"], { input: JSON.stringify(final), token: env.POST_TOKEN }));
+  log(`check run ${res.id} '${CHECK_NAME}' ${final.conclusion} on ${headSha.slice(0, 12)} by app '${res.app.slug}' (${res.app.id}): ${final.output.title}`);
+  return after.code === "PASS" ? decision : { ...after, publish: true, conclusion: "failure", title: final.output.title };
 }
 
 function main() {

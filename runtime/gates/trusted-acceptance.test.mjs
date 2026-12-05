@@ -164,7 +164,18 @@ test("publish: reads with the read-only token, posts with the App token, on the 
     assert.equal(post.length, 1);
     assert.equal(post[0].token, "app-token");
     assert.ok(ok.calls.filter((c) => c.method === "GET").every((c) => c.token === null), "reads never use the App token");
-    assert.deepEqual([post[0].body.name, post[0].body.head_sha, post[0].body.external_id, post[0].body.conclusion], [CHECK_NAME, B, A, "success"]);
+    // Codex review of 4adecab: a success is never posted directly. The check is created in_progress, the live state is
+    // re-read, and only then is it completed (a failed re-read or completion leaves it in_progress, never green)
+    assert.deepEqual([post[0].body.name, post[0].body.head_sha, post[0].body.external_id, post[0].body.status, post[0].body.conclusion], [CHECK_NAME, B, A, "in_progress", undefined]);
+    const done = ok.calls.filter((c) => c.method === "PATCH");
+    assert.deepEqual(done.map((c) => [c.path, c.token, c.body.status, c.body.conclusion]), [["repos/o/r/check-runs/7", "app-token", "completed", "success"]]);
+    const order = ok.calls.map((c) => c.method);
+    assert.ok(order.lastIndexOf("GET") > order.indexOf("POST") && order.lastIndexOf("GET") < order.indexOf("PATCH"), "re-read between create and completion");
+    // the re-read or the completion fails: the check stays in_progress, the job fails
+    const broken = fake({ ...LIVE, compare: "ahead" });
+    const failingGh = (args, opts) => { if (args.includes("PATCH")) throw new Error("network"); return broken.gh(args, opts); };
+    assert.throws(() => publish({ env, gh: failingGh, log: () => {} }), /network/);
+    assert.equal(broken.calls.filter((c) => c.method === "POST" && c.body.conclusion === "success").length, 0);
     // head moved: no post at all
     const moved = fake({ ...LIVE, headSha: C, compare: "ahead" });
     assert.equal(publish({ env, gh: moved.gh, log: () => {} }).code, "HEAD_MOVED");
@@ -181,9 +192,13 @@ test("publish: reads with the read-only token, posts with the App token, on the 
       assert.deepEqual([d.conclusion, d.title], ["failure", `TRUSTED_ACCEPTANCE_CHANGED_DURING_PUBLICATION_${code}`], name);
       const patch = race.calls.filter((c) => c.method === "PATCH");
       assert.equal(patch.length, 1, name);
-      assert.deepEqual([patch[0].path, patch[0].token, patch[0].body.conclusion], ["repos/o/r/check-runs/7", "app-token", "failure"], name);
+      assert.deepEqual([patch[0].path, patch[0].token, patch[0].body.status, patch[0].body.conclusion], ["repos/o/r/check-runs/7", "app-token", "completed", "failure"], name);
+      assert.equal(race.calls.find((c) => c.method === "POST").body.status, "in_progress", name);
     }
-    assert.equal(ok.calls.filter((c) => c.method === "PATCH").length, 0, "no change: no patch");
+    // a failure is posted completed at once (it is safe), with no completion step
+    const failed = fake({ ...LIVE, compare: "diverged" });
+    publish({ env, gh: failed.gh, log: () => {} });
+    assert.deepEqual(failed.calls.filter((c) => c.method !== "GET").map((c) => [c.method, c.body.status, c.body.conclusion]), [["POST", "completed", "failure"]]);
     // a check authored by any other app is an error
     assert.throws(() => publish({ env, gh: fake({ ...LIVE, compare: "ahead" }, "github-actions").gh, log: () => {} }), /authored by 'github-actions'/);
     // the verdict text (candidate output may be quoted) never reaches the log
