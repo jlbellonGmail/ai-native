@@ -36,6 +36,7 @@ export const span = () => {};
 test("rehearsal on the real cases: intact PASS, defect FAIL, forged output PASS, test-aware PASS, all in the review surface", { skip: ready ? false : "needs AI_NATIVE_REHEARSAL_BASE/HEAD and Docker on Linux", timeout: 3000000 }, () => {
   const repo = process.cwd();
   const results = {};
+  const cleanup = [];
   let parent = null;
   let wt = null;
   try {
@@ -63,8 +64,10 @@ test("rehearsal on the real cases: intact PASS, defect FAIL, forged output PASS,
     };
     // the test-aware defect is live outside the evaluation: the same BASE case in the developer checkout (it has .git),
     // run in the evaluator's image and isolation (read-only mount, no network, non-root), fails
-    const args = containerArgs({ name: `ai-native-rehearsal-${process.pid}`, work: wt, argv: [CASE], timeoutSec: 600 });
-    const local = spawnSync("docker", args, { encoding: "utf8", timeout: 720000, maxBuffer: LIMITS.output });
+    const name = `ai-native-rehearsal-${process.pid}-${Date.now()}`;
+    const args = containerArgs({ name, work: wt, argv: [CASE], timeoutSec: 600 });
+    const local = spawnSync("docker", args, { encoding: "utf8", timeout: 720000, maxBuffer: LIMITS.output, killSignal: "SIGKILL" });
+    if (local.error || local.signal) spawnSync("docker", ["rm", "-f", name], { timeout: 30000 });
     results.testAwareInCheckout = { exitCode: local.status, g01: /^not ok \d+ - G-01$/m.test(String(local.stdout)) ? "FAIL" : "not failed" };
     for (const [name, head] of Object.entries(heads)) {
       const v = evaluate({ repo, base: BASE, head });
@@ -73,10 +76,12 @@ test("rehearsal on the real cases: intact PASS, defect FAIL, forged output PASS,
       results[name] = { head, status: v.status, notPass: v.features.flatMap((f) => f.cases.filter((c) => c.result !== "PASS").map((c) => `${f.slug}/${c.id}:${c.result}`)), reviewSurface: { available: s.available, changed: s.changed, counts: s.counts, truncated: s.truncated, inventoryDigest: s.inventoryDigest }, inSurface: [GRAPH, TELEMETRY].filter((p) => listed.includes(p)), note: v.notes[0], reasons: v.reasons.slice(0, 5) };
     }
   } finally {
-    try { if (OUT) writeFileSync(OUT, `${JSON.stringify({ base: BASE, head: HEAD, results }, null, 2)}\n`); } catch { /* the assertions below still run */ }
-    if (wt) spawnSync("git", ["worktree", "remove", "--force", wt], { cwd: repo, stdio: "ignore" });
+    try { if (OUT) writeFileSync(OUT, `${JSON.stringify({ base: BASE, head: HEAD, results }, null, 2)}\n`); } catch (error) { cleanup.push(`artifact not written: ${error.message}`); }
+    if (wt && spawnSync("git", ["worktree", "remove", "--force", wt], { cwd: repo, stdio: "ignore" }).status !== 0) cleanup.push("git worktree remove failed");
+    spawnSync("git", ["worktree", "prune"], { cwd: repo, stdio: "ignore" });
     if (parent) rmSync(parent, { recursive: true, force: true });
   }
+  assert.deepEqual(cleanup, [], "cleanup");
   assert.equal(results.intact.status, "PASS", JSON.stringify(results.intact));
   assert.equal(results.defect.status, "FAIL", JSON.stringify(results.defect));
   assert.ok(results.defect.notPass.includes("001-dependency-graph/G-01:FAIL"), JSON.stringify(results.defect));

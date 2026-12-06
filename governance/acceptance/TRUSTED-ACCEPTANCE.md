@@ -63,35 +63,44 @@ reviewed merge.
 
   Whether to accept the limit or build the boundary, in full or interface by interface, is a human decision. Its
   trade-off is recorded in the v4.1.0 governance.
-* **The review surface (evidence for a review, not a control by itself).** The verdict makes the code that ran
-  explicit. `reviewSurface` covers every staged candidate file under the declared `sut` and `reads` paths that differs
-  from BASE: added, modified (content, mode or type) and removed.
-  * The evaluator derives it from the same validated tree entries it stages, plus a BASE listing of the same paths.
-    The candidate cannot shape it.
-  * The counts and `inventoryDigest` cover every change. The path lists stop at 2 MiB of serialized paths and then
-    say `truncated`.
-  * A path that is not valid UTF-8 is BLOCKED, so no two Git paths can collapse into one staged file.
-  * If BASE cannot be listed, the surface is `available: false`. The status never changes because of the surface.
+* **The review surface (evidence for a review, not a control by itself).** It is a staged Git inventory, not an
+  execution trace. The verdict makes explicit the candidate code that was staged where the cases import it.
+  `reviewSurface` covers every staged candidate file under the declared `sut` and `reads` paths that differs from
+  BASE: added, modified (content, mode or type) and removed.
+  * The evaluator derives it from the same validated tree entries it stages, and reads those blobs by the listed
+    object id. It adds a BASE listing of the same paths. The candidate cannot shape it.
+  * Two staged files that would share a destination are BLOCKED: a candidate path that is also a BASE configuration
+    or dataset file, or a case-only difference on a case-insensitive host.
+  * The counts and `inventoryDigest` cover every change. The digest is sha256 of canonical JSON of the sorted
+    `[status, path]` pairs. The path lists stop at 2 MiB of serialized paths and then say `truncated`. The whole
+    verdict is kept under 6 MiB, below the caller's 8 MiB: notes are cut at 4,000 characters, then the path lists are
+    dropped, with the counts and the digest kept.
+  * A candidate path that is not valid UTF-8 is BLOCKED, so no two Git paths can collapse into one staged file.
+  * If the BASE listing fails, including a BASE name that is not valid UTF-8, the surface is `available: false`.
+    The note then asks for a review of the whole declared diff. The status never changes because of the surface.
 
   Its note is first, and the check summary shows it. The note carries no candidate path, because a path could spoof
-  Markdown or log lines; the paths are in the verdict artifact as JSON.
+  Markdown or log lines; the paths are in the verdict artifact as JSON. The workflow and case-definition notes still
+  quote candidate paths, as they did before.
 
-  When nothing differs, no code of the pull request ran inside the case process, and a PASS cannot come from it.
-  When something differs, a PASS is evidence only together with a review of those files.
-  **No control requires that review today.** `develop` requires no approving review, and the App check is published
-  before anyone reviews. The human merge is the only act. A review that compensates for this limit would need a
-  separate approval bound to the BASE, the head and the `inventoryDigest`. That is a human decision too. For a pull
-  request that brings a whole product, as #190 does for v4.1.0, the surface is that product.
+  When nothing differs, no code of the pull request was staged where the cases import it, and a PASS cannot come
+  from it. When something differs, a PASS is evidence only together with a review of those paths.
+  **No control requires that review today.** `develop` requires no approving review, and the App check can be
+  published before anyone reviews. The human merge is the only act. A review that compensates for this limit would
+  need a separate approval bound to the BASE, the head and the `inventoryDigest`. That is a human decision too. For a
+  pull request that brings a whole product, as #190 does for v4.1.0, the surface is that product's declared inputs.
 
   Tests (`ci/trusted-acceptance/evaluate.test.mjs`):
-  * the surface: changes, budget and truncation, digest, BASE not listable, a FAIL and a BLOCKED after staging;
-  * a path that is not valid UTF-8;
+  * the surface: changes, budget and truncation, canonical digest with delimiter-bearing paths, BASE not listable
+    (status unchanged), verdict budget, a FAIL and a BLOCKED after staging;
+  * a candidate path that is not valid UTF-8, and a destination collision;
   * both classes with a stand-in runner and in the real container.
 
   Rehearsal on the real cases: `ci/trusted-acceptance/attack-rehearsal.test.mjs`, the selftest step on pull requests
-  to `develop`. #190 is pinned at `ca1b229` and evaluated in the real container in four forms: intact PASS, defect
-  FAIL, defect with forged output PASS, test-aware defect PASS. The last one's BASE case fails in the same image over
-  the developer checkout. The product never runs on the runner host.
+  to `develop`. #190 is pinned at `ca1b229` and evaluated in the real container in four forms. The expected outcomes,
+  until a run is cited, are: intact PASS, defect FAIL, defect with forged output PASS, test-aware defect PASS. For the
+  last one, the BASE case should fail in the same image over the developer checkout. The product never runs on the
+  runner host.
 * **What the declaration trusts.** The BASE manifest's `sut` and `reads` name what of the candidate the tests may
   depend on. The review of a change to the manifest is the control.
 * **Check identity and freshness.** The publisher on `main` posts the verdict under the App identity and checks that

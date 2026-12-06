@@ -17,8 +17,8 @@
 // Stated limit: the system under test still runs inside the case process (it is what the cases import), so product
 // code can forge the case output, or hide a defect under test. This run detects neither; a process boundary between the
 // cases and the product would stop only the forgery. The verdict therefore lists the review surface: every candidate
-// file that runs inside the case process and differs from BASE, computed here from Git objects, outside the container.
-// It is evidence for a human review, which nothing here enforces; when it is empty, no code of the pull request ran there.
+// file staged where the cases import it that differs from BASE, computed here from Git objects, outside the container.
+// It is evidence for a human review, which nothing here enforces; when it is empty, no code of the pull request was staged.
 //
 // node ci/trusted-acceptance/evaluate.mjs --repo <git dir> --base <sha> --head <sha> [--out verdict.json]
 // Only node builtins: this file must not depend on anything the candidate could change.
@@ -136,13 +136,18 @@ export function runnerProblem(r, pin) {
 /** The candidate paths BASE declares (`sut` modules and `reads` prefixes): the only candidate paths that are staged. */
 const declaredPaths = (b) => [...new Set([...b.manifest.sut, ...b.reads.map(prefixOf)])].sort();
 
+/**
+ * sha256 of the canonical inventory: JSON of { v: 1, changes: [[status, path], ...] } sorted by path. JSON keeps a tab
+ * or a newline inside a path unambiguous (Codex review of 11e2c09).
+ */
+export const inventoryDigest = (changes) => sha256(JSON.stringify({ v: 1, changes }));
 /** Serialized bytes the path lists of the review surface may take in the verdict (the caller reads up to 8 MiB). */
 export const SURFACE_BUDGET = 2 * 1024 * 1024;
 /**
- * The review surface: the candidate files that run inside the case process (the staged `sut`/`reads` entries, exactly
+ * The review surface: the candidate files staged into the case process (the declared `sut`/`reads` entries, exactly
  * as `stage` validated and wrote them) and differ from BASE at the same paths: added, modified (content, mode or type),
  * removed. It is computed from Git objects, outside the container, so the candidate cannot shape it. The counts and the
- * `inventoryDigest` (sha256 of every "status TAB path LF" line, sorted by path) always cover every change; the path
+ * `inventoryDigest` (canonical JSON, see `inventoryDigest`) always cover every change; the path
  * lists stop at `budget` serialized bytes and then say `truncated`. It never changes the verdict status: if BASE cannot
  * be listed, the surface is `available: false` and its note says so.
  */
@@ -158,7 +163,7 @@ export function reviewSurface(repo, base, b, candidate, budget = SURFACE_BUDGET)
   for (const [p, id] of h) if (!o.has(p)) changes.push(["added", p]); else if (o.get(p) !== id) changes.push(["modified", p]);
   for (const p of o.keys()) if (!h.has(p)) changes.push(["removed", p]);
   changes.sort((x, y) => (x[1] < y[1] ? -1 : x[1] > y[1] ? 1 : 0));
-  const s = { available: true, files: h.size, changed: changes.length, counts: { added: 0, modified: 0, removed: 0 }, added: [], modified: [], removed: [], truncated: false, inventoryDigest: sha256(changes.map(([k, p]) => `${k}\t${p}\n`).join("")) };
+  const s = { available: true, files: h.size, changed: changes.length, counts: { added: 0, modified: 0, removed: 0 }, added: [], modified: [], removed: [], truncated: false, inventoryDigest: inventoryDigest(changes) };
   let used = 0;
   for (const [k, p] of changes) {
     s.counts[k] += 1;
@@ -174,9 +179,27 @@ export function reviewSurface(repo, base, b, candidate, budget = SURFACE_BUDGET)
  * with the caveat, so a cut at 500 characters keeps it.
  */
 export function surfaceNote(s) {
-  if (!s?.available) return "review surface: not computed (the BASE tree under the declared paths could not be listed). Code of this pull request may have run inside the case process: review the whole diff of the declared sut and reads paths";
-  if (!s.changed) return `review surface: no candidate file that runs inside the case process differs from BASE (${s.files} staged), so no code of this pull request ran there`;
-  return `review surface: code of this pull request ran inside the case process. It can forge the case output or hide a defect under test, and no acceptance run detects that. This verdict is evidence only together with a review of the ${s.changed} file(s) that differ from BASE (${s.counts.modified} modified, ${s.counts.added} added, ${s.counts.removed} removed${s.truncated ? "; the path list is truncated, the counts and inventoryDigest cover all" : ""}): reviewSurface in the verdict artifact`;
+  if (!s?.available) return "review surface: not computed (the BASE tree under the declared paths could not be listed). Code of this pull request may have been staged into the case process: review the whole diff of the declared sut and reads paths";
+  if (!s.changed) return `review surface: no staged candidate file differs from BASE (${s.files} staged), so no code of this pull request was staged into the case process`;
+  return `review surface: code of this pull request was staged into the case process, where the cases import it. It can forge the case output or hide a defect under test, and no acceptance run detects that. This verdict is evidence only together with a review of the ${s.changed} staged path(s) that differ from BASE (${s.counts.modified} modified, ${s.counts.added} added, ${s.counts.removed} removed${s.truncated ? "; the path list is truncated, the counts and inventoryDigest cover all" : ""}): reviewSurface in the verdict artifact`;
+}
+
+/** Serialized bytes the whole verdict file may take: the caller (main) rejects a verdict over 8 MiB as no verdict. */
+export const VERDICT_BUDGET = 6 * 1024 * 1024;
+export const NOTE_MAX = 4000;
+const verdictBytes = (v) => Buffer.byteLength(`${JSON.stringify(v, null, 2)}\n`);
+/**
+ * Keeps the verdict file under VERDICT_BUDGET without changing its status: each note is cut at NOTE_MAX characters (the
+ * check summary shows 500), then, if still too large, the surface path lists are dropped (its counts and
+ * inventoryDigest stay, `truncated` is set). Codex review of 11e2c09.
+ */
+export function fitVerdict(v, budget = VERDICT_BUDGET) {
+  v.notes = v.notes.map((n) => (n.length > NOTE_MAX ? `${n.slice(0, NOTE_MAX)} [cut]` : n));
+  if (verdictBytes(v) > budget && v.reviewSurface?.available) {
+    Object.assign(v.reviewSurface, { added: [], modified: [], removed: [], truncated: v.reviewSurface.changed > 0 });
+    if (String(v.notes[0]).startsWith("review surface:")) v.notes[0] = surfaceNote(v.reviewSurface);
+  }
+  return v;
 }
 
 /** Builds the read-only staging tree. @returns {{ dir, work, staged: string[], candidate: { path, mode, oid }[] }} */
@@ -187,7 +210,12 @@ export function stage(repo, base, head, b, configFiles, datasets) {
   let files = 0;
   let bytes = 0;
   const staged = [];
+  const dests = new Set();
+  const foldCase = process.platform === "win32" || process.platform === "darwin";
   const put = (rel, data, mode = "100644") => {
+    const key = foldCase ? rel.toLowerCase() : rel;
+    if (dests.has(key)) block(`two staged files resolve to one destination (${rel}): a candidate path overlaps another candidate, BASE configuration or dataset path`);
+    dests.add(key);
     files += 1;
     bytes += data.length;
     if (files > LIMITS.files || bytes > LIMITS.bytes) block("the staging tree exceeds its size bound");
@@ -205,7 +233,7 @@ export function stage(repo, base, head, b, configFiles, datasets) {
     if (!sutEntries.some((e) => e.path === x)) block(`candidate SUT module ${x} is not a file at the head`);
   }
   const got = entries(repo, head, declared);
-  for (const e of got) put(e.path, readBlob(repo, head, e.path), e.mode);
+  for (const e of got) { const data = git(repo, ["cat-file", "blob", e.oid], { text: false }); if (data === null) block(`${e.path} at ${head.slice(0, 12)} cannot be read (absent or over the size bound)`); put(e.path, data, e.mode); }
   // BASE: the pinned root (manifest-verified), its manifest, the runners' configuration and the plan datasets
   for (const p of Object.keys(b.manifest.files)) put(p, readBlob(repo, base, p));
   put(b.pin.manifest, readBlob(repo, base, b.pin.manifest));
@@ -341,6 +369,7 @@ export function evaluate({ repo, base, head, docker = "docker", run = spawnSync,
     if (st) { try { const unlock = (abs) => { chmodSync(abs, 0o755); for (const d of readdirSync(abs, { withFileTypes: true })) if (d.isDirectory()) unlock(join(abs, d.name)); else chmodSync(join(abs, d.name), 0o644); }; unlock(st.work); rmSync(st.dir, { recursive: true, force: true }); } catch { /* best effort */ } }
   }
   v.reasons = v.reasons.slice(0, 50);
+  fitVerdict(v);
   return v;
 }
 

@@ -9,7 +9,7 @@ import { createHash } from "node:crypto";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { containerArgs, dockerAvailable, evaluate, IMAGE, parseTap, reviewSurface, runnerProblem, surfaceNote } from "./evaluate.mjs";
+import { containerArgs, dockerAvailable, evaluate, fitVerdict, IMAGE, inventoryDigest, parseTap, reviewSurface, runnerProblem, surfaceNote } from "./evaluate.mjs";
 
 const sha = (b) => `sha256:${createHash("sha256").update(b).digest("hex")}`;
 const git = (dir, ...a) => execFileSync("git", a, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
@@ -270,8 +270,8 @@ test("review surface: every candidate file that runs in the case process and dif
     commit(dir, "docs only");
     const same = verdict(dir, fakeDocker());
     assert.equal(same.status, "PASS", JSON.stringify(same));
-    assert.deepEqual({ ...same.reviewSurface }, { available: true, files: 3, changed: 0, counts: { added: 0, modified: 0, removed: 0 }, added: [], modified: [], removed: [], truncated: false, inventoryDigest: sha("") });
-    assert.match(same.notes[0], /^review surface: no candidate file that runs inside the case process differs from BASE \(3 staged\), so no code of this pull request ran there$/);
+    assert.deepEqual({ ...same.reviewSurface }, { available: true, files: 3, changed: 0, counts: { added: 0, modified: 0, removed: 0 }, added: [], modified: [], removed: [], truncated: false, inventoryDigest: sha(JSON.stringify({ v: 1, changes: [] })) });
+    assert.match(same.notes[0], /^review surface: no staged candidate file differs from BASE \(3 staged\), so no code of this pull request was staged into the case process$/);
     put(dir, "src/slugify.mjs", `${GOOD}// refactor\n`);
     put(dir, "src/new.mjs", "export const n = 1;\n");
     rmSync(join(dir, "src/old.mjs"));
@@ -282,8 +282,8 @@ test("review surface: every candidate file that runs in the case process and dif
     assert.equal(v.status, "PASS", JSON.stringify(v));
     assert.deepEqual(v.reviewSurface.counts, { added: 1, modified: 2, removed: 1 });
     assert.deepEqual([v.reviewSurface.added, v.reviewSurface.modified, v.reviewSurface.removed], [["src/new.mjs"], ["src/slugify.mjs", "src/tool.mjs"], ["src/old.mjs"]]);
-    assert.equal(v.reviewSurface.inventoryDigest, sha("added\tsrc/new.mjs\nremoved\tsrc/old.mjs\nmodified\tsrc/slugify.mjs\nmodified\tsrc/tool.mjs\n"));
-    assert.match(v.notes[0], /^review surface: code of this pull request ran inside the case process\. It can forge the case output or hide a defect under test, .* review of the 4 file\(s\) that differ from BASE \(2 modified, 1 added, 1 removed\): reviewSurface in the verdict artifact$/);
+    assert.equal(v.reviewSurface.inventoryDigest, sha(JSON.stringify({ v: 1, changes: [["added", "src/new.mjs"], ["removed", "src/old.mjs"], ["modified", "src/slugify.mjs"], ["modified", "src/tool.mjs"]] })));
+    assert.match(v.notes[0], /^review surface: code of this pull request was staged into the case process, where the cases import it\. It can forge the case output or hide a defect under test, .* review of the 4 staged path\(s\) that differ from BASE \(2 modified, 1 added, 1 removed\): reviewSurface in the verdict artifact$/);
     assert.ok(!v.notes[0].includes("src/"), "no candidate path in the note");
     assert.ok(v.notes[0].length <= 500, "the publisher shows at most 500 characters of a note");
     // a FAIL and a BLOCKED verdict after staging carry it too
@@ -295,7 +295,7 @@ test("review surface: every candidate file that runs in the case process and dif
     const blocked = verdict(dir, () => ({ status: 0, stdout: "", stderr: "" }));
     assert.equal(blocked.status, "BLOCKED");
     assert.deepEqual(blocked.reviewSurface.modified, ["src/slugify.mjs", "src/tool.mjs"]);
-    assert.match(blocked.notes[0], /^review surface: code of this pull request ran inside the case process/);
+    assert.match(blocked.notes[0], /^review surface: code of this pull request was staged into the case process/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -310,7 +310,7 @@ test("stated limit: a defect plus a generic forgery of the case output gets PASS
     const v = verdict(dir, fakeDocker());
     assert.equal(v.status, "PASS", "the case process is the product's process: its output can be forged");
     assert.deepEqual(v.reviewSurface.modified, ["src/slugify.mjs"]);
-    assert.match(v.notes[0], /^review surface: code of this pull request ran inside the case process\. It can forge the case output .* review of the 1 file\(s\) that differ from BASE \(1 modified, 0 added, 0 removed\)/);
+    assert.match(v.notes[0], /^review surface: code of this pull request was staged into the case process, where the cases import it\. It can forge the case output .* review of the 1 staged path\(s\) that differ from BASE \(1 modified, 0 added, 0 removed\)/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -361,6 +361,51 @@ test("a candidate path that is not valid UTF-8 under a declared path is BLOCKED 
     assert.equal(v.status, "BLOCKED", JSON.stringify(v));
     assert.match(v.reasons.join("\n"), /is not valid UTF-8: it cannot be staged or listed without ambiguity/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("review surface round 2: canonical digest with delimiters, BASE not listable at evaluator level, verdict budget, destination collisions", () => {
+  // a path may hold a tab or a newline: the digest stays unambiguous
+  const dir = repo({ sut: ["src/slugify.mjs"], reads: ["src/"] });
+  try {
+    const base = git(dir, "rev-parse", "main");
+    const b = { manifest: { sut: ["src/slugify.mjs"] }, reads: ["src/"] };
+    const c = (paths) => paths.map((path) => ({ path, mode: "100644", oid: "1".repeat(40) }));
+    const one = reviewSurface(dir, base, b, c(["src/x\nadded\tsrc/y"]));
+    const two = reviewSurface(dir, base, b, c(["src/x", "src/y"]));
+    assert.notEqual(one.inventoryDigest, two.inventoryDigest);
+    assert.equal(two.inventoryDigest, inventoryDigest([["removed", "src/slugify.mjs"], ["added", "src/x"], ["added", "src/y"]]));
+
+    // BASE (valid: its cases, manifest and plans are intact) holds a non-UTF-8 name under a reads prefix that the head
+    // removes: the surface is not computed, the status is unchanged (PASS)
+    const rawTree = (spec) => execFileSync("git", ["ls-tree", "-z", spec], { cwd: dir });
+    const srcTree = execFileSync("git", ["mktree", "-z"], { cwd: dir, input: Buffer.concat([rawTree("main:src"), Buffer.from(`100644 blob ${git(dir, "rev-parse", "main:src/slugify.mjs")}\t`), Buffer.from([0xff, 0x2e, 0x6d, 0x6a, 0x73, 0])]) }).toString().trim();
+    const top = rawTree("main").toString("utf8").split("\0").filter(Boolean).map((e) => (e.endsWith("\tsrc") ? e.replace(/ tree [0-9a-f]+\t/, ` tree ${srcTree}\t`) : e));
+    const badBase = execFileSync("git", ["commit-tree", execFileSync("git", ["mktree", "-z"], { cwd: dir, input: `${top.join("\0")}\0` }).toString().trim(), "-p", "main", "-m", "BASE with a raw name"], { cwd: dir }).toString().trim();
+    const head = execFileSync("git", ["commit-tree", git(dir, "rev-parse", "main^{tree}"), "-p", badBase, "-m", "the head drops it"], { cwd: dir }).toString().trim();
+    const v = evaluate({ repo: dir, base: badBase, head, run: fakeDocker(), available: () => true });
+    assert.equal(v.status, "PASS", JSON.stringify(v));
+    assert.equal(v.reviewSurface.available, false);
+    assert.match(v.notes[0], /^review surface: not computed/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+
+  // the whole verdict fits the caller's bound; the status never changes
+  const big = { status: "PASS", notes: ["review surface: x", "y".repeat(7 * 1024 * 1024)], reasons: [], features: [], reviewSurface: { available: true, files: 1, changed: 2, counts: { added: 2, modified: 0, removed: 0 }, added: ["a".repeat(1024 * 1024), "b".repeat(1024 * 1024)], modified: [], removed: [], truncated: false, inventoryDigest: "sha256:x" } };
+  fitVerdict(big, 1024 * 1024);
+  assert.equal(big.status, "PASS");
+  assert.ok(big.notes[1].length <= 4000 + 6);
+  assert.deepEqual([big.reviewSurface.added, big.reviewSurface.truncated, big.reviewSurface.counts.added, big.reviewSurface.inventoryDigest], [[], true, 2, "sha256:x"]);
+  assert.match(big.notes[0], /the path list is truncated, the counts and inventoryDigest cover all/);
+  assert.ok(Buffer.byteLength(JSON.stringify(big, null, 2)) <= 1024 * 1024);
+
+  // a declared candidate path that is also a BASE configuration file: one destination, BLOCKED (no silent overwrite)
+  const clash = repo({ sut: ["src/slugify.mjs", "package.json"] });
+  try {
+    put(clash, "src/slugify.mjs", `${GOOD}// refactor\n`);
+    commit(clash, "refactor");
+    const x = verdict(clash, fakeDocker());
+    assert.equal(x.status, "BLOCKED", JSON.stringify(x));
+    assert.match(x.reasons.join("\n"), /two staged files resolve to one destination \(package\.json\)/);
+  } finally { rmSync(clash, { recursive: true, force: true }); }
 });
 
 test("the container argv carries every isolation control", () => {
