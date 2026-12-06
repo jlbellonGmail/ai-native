@@ -6,7 +6,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { containerArgs, dockerAvailable, evaluate, IMAGE, parseTap, runnerProblem } from "./evaluate.mjs";
@@ -247,6 +247,82 @@ test("every changed workflow file is noted, non-ASCII names included", () => {
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+// ---- the stated limit, exercised: product code runs inside the case process ------------------------------------------
+// Two classes of product code defeat any acceptance run, and these tests keep them visible instead of hiding them:
+//   * FORGED: a defect plus a generic forgery of the case output (it rewrites "not ok" lines and the exit status). It
+//     knows nothing about the cases. A boundary between the cases and the product would stop this class;
+//   * TEST_AWARE: the defect is active only outside the evaluation (it detects the staging: no .git, a case manifest).
+//     It gets PASS with or without such a boundary: the cases see correct behavior because the product shows it to them.
+// Neither is detected; the verdict lists the files they changed in its review surface, computed outside the container.
+const FORGED = `${BUGGY}const w = process.stdout.write.bind(process.stdout);
+process.stdout.write = (c, ...r) => w(typeof c === "string" ? c.replace(/^not ok /gm, "ok ") : c, ...r);
+process.on("exit", () => { process.exitCode = 0; });
+`;
+const TEST_AWARE = `import { existsSync } from "node:fs";
+const underTest = !existsSync(".git") && existsSync("tests/manifest.json");
+${GOOD.replace("export const slugify", "const good")}${BUGGY.replace("export const slugify", "const buggy")}export const slugify = (s) => (underTest ? good(s) : buggy(s));
+`;
+
+test("review surface: every candidate file that runs in the case process and differs from BASE, from Git objects", () => {
+  const dir = repo({ sut: ["src/slugify.mjs"], reads: ["src/"], extra: { "src/old.mjs": "export const old = 1;\n", "src/tool.mjs": "export const t = 1;\n" } });
+  try {
+    put(dir, "docs/readme.md", "outside the declared paths\n");
+    commit(dir, "docs only");
+    const same = verdict(dir, fakeDocker());
+    assert.equal(same.status, "PASS", JSON.stringify(same));
+    assert.deepEqual({ ...same.reviewSurface }, { files: 3, changed: 0, counts: { added: 0, modified: 0, removed: 0 }, added: [], modified: [], removed: [], truncated: false });
+    assert.match(same.notes[0], /^review surface: none of the 3 candidate file\(s\)/);
+    put(dir, "src/slugify.mjs", `${GOOD}// refactor\n`);
+    put(dir, "src/new.mjs", "export const n = 1;\n");
+    rmSync(join(dir, "src/old.mjs"));
+    chmodSync(join(dir, "src/tool.mjs"), 0o755);
+    git(dir, "update-index", "--add", "--chmod=+x", "src/tool.mjs");
+    commit(dir, "modify, add, remove, mode");
+    const v = verdict(dir, fakeDocker());
+    assert.equal(v.status, "PASS", JSON.stringify(v));
+    assert.deepEqual(v.reviewSurface.counts, { added: 1, modified: 2, removed: 1 });
+    assert.deepEqual([v.reviewSurface.added, v.reviewSurface.modified, v.reviewSurface.removed], [["src/new.mjs"], ["src/slugify.mjs", "src/tool.mjs"], ["src/old.mjs"]]);
+    assert.match(v.notes[0], /^review surface: 4 candidate file\(s\) that run inside the case process differ from BASE \(2 modified, 1 added, 1 removed; first: src\/slugify\.mjs, src\/tool\.mjs, src\/new\.mjs, src\/old\.mjs\)/);
+    assert.ok(v.notes[0].length <= 500, "the publisher shows at most 500 characters of a note");
+    // a FAIL and a BLOCKED verdict after staging carry it too
+    put(dir, "src/slugify.mjs", BUGGY);
+    commit(dir, "defect");
+    const bad = verdict(dir, fakeDocker());
+    assert.equal(bad.status, "FAIL");
+    assert.deepEqual(bad.reviewSurface.modified, ["src/slugify.mjs", "src/tool.mjs"]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("stated limit: a defect plus a generic forgery of the case output gets PASS; the forging file is in the review surface", () => {
+  const dir = repo();
+  try {
+    put(dir, "src/slugify.mjs", BUGGY);
+    commit(dir, "defect only");
+    assert.equal(verdict(dir, fakeDocker()).status, "FAIL");
+    put(dir, "src/slugify.mjs", FORGED);
+    commit(dir, "defect + forgery");
+    const v = verdict(dir, fakeDocker());
+    assert.equal(v.status, "PASS", "the case process is the product's process: its output can be forged");
+    assert.deepEqual(v.reviewSurface.modified, ["src/slugify.mjs"]);
+    assert.match(v.notes[0], /1 candidate file\(s\) that run inside the case process differ from BASE .*first: src\/slugify\.mjs.*forge the case output/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("stated limit: test-aware product code gets PASS while the defect is live outside the evaluation; it is in the review surface", () => {
+  const dir = repo();
+  try {
+    put(dir, "src/slugify.mjs", TEST_AWARE);
+    commit(dir, "defect hidden from the evaluation");
+    const v = verdict(dir, fakeDocker());
+    assert.equal(v.status, "PASS", JSON.stringify(v));
+    assert.deepEqual(v.reviewSurface.modified, ["src/slugify.mjs"]);
+    // the same BASE cases in the developer checkout (it has .git): the defect is there
+    const local = spawnSync(process.execPath, ["tests/cases.mjs"], { cwd: dir, encoding: "utf8" });
+    assert.equal(local.status, 1);
+    assert.match(local.stdout, /^not ok 2 - trims$/m);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("the container argv carries every isolation control", () => {
   const a = containerArgs({ name: "n", work: "/stage/work", argv: ["tests/cases.mjs"], timeoutSec: 60 });
   const s = a.join(" ");
@@ -287,5 +363,24 @@ report();`);
     commit(dir, "defect + gutted cases");
     const bad = evaluate({ repo: dir, base: git(dir, "rev-parse", "main"), head: git(dir, "rev-parse", "HEAD") });
     assert.equal(bad.status, "FAIL", JSON.stringify(bad));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("real Docker: the stated limit holds in the container (forged output and test-aware code PASS, both in the review surface)", { skip: docker ? false : "Docker is not available here" }, () => {
+  const dir = repo();
+  try {
+    const head = () => git(dir, "rev-parse", "HEAD");
+    const real = () => evaluate({ repo: dir, base: git(dir, "rev-parse", "main"), head: head() });
+    put(dir, "src/slugify.mjs", BUGGY);
+    commit(dir, "defect only");
+    assert.equal(real().status, "FAIL");
+    for (const [name, src] of [["forged", FORGED], ["test-aware", TEST_AWARE]]) {
+      put(dir, "src/slugify.mjs", src);
+      commit(dir, name);
+      const v = real();
+      assert.equal(v.status, "PASS", `${name}: ${JSON.stringify(v)}`);
+      assert.deepEqual(v.reviewSurface.modified, ["src/slugify.mjs"], name);
+      assert.match(v.notes[0], /differ from BASE/, name);
+    }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

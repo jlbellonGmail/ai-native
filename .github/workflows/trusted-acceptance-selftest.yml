@@ -38,6 +38,25 @@ jobs:
       - name: Evaluator tests (adversarial, isolation probes with real Docker)
         shell: bash
         run: node --test --test-timeout=600000 --test-reporter=spec ci/trusted-acceptance/*.test.mjs
+      - name: Rehearsal of the stated limit (informational) - #190 intact, defect, forged output, test-aware
+        if: github.event.pull_request.base.ref == 'develop'
+        continue-on-error: true
+        shell: bash
+        env:
+          AI_NATIVE_REHEARSAL_BASE: ${{ github.event.pull_request.head.sha }}
+          AI_NATIVE_REHEARSAL_OUT: rehearsal-limit.json
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "+refs/heads/feature/native-acceptance-v4.1.0:refs/ai-native/rehearsal-limit"
+          AI_NATIVE_REHEARSAL_HEAD="$(git rev-parse refs/ai-native/rehearsal-limit)" node --test --test-timeout=3000000 --test-reporter=spec ci/trusted-acceptance/attack-rehearsal.test.mjs
+      - name: Keep the rehearsal of the stated limit
+        if: always() && github.event.pull_request.base.ref == 'develop'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rehearsal-limit
+          path: rehearsal-limit.json
+          retention-days: 30
+          if-no-files-found: warn
       - name: Rehearsal (informational) - #190 evaluated with the BASE-pinned cases of this branch
         if: github.head_ref == 'feature/acceptance-cases-v4.1.0'
         continue-on-error: true

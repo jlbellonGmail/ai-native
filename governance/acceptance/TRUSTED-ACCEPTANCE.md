@@ -33,7 +33,8 @@ is only the system under test, and only in the paths BASE declares.
   or TODO directive, under exactly one matching TAP plan, and the runner exits 0. A `not ok` case is FAIL. Everything
   else is BLOCKED and fails the check: no Docker, BASE drift, a non-node or discovery runner, a missing case, a
   bail-out, a non-file dataset, a SUT module missing or replaced by a directory, an unreadable blob, or a container
-  error. The verdict artifact is written in every case.
+  error. The verdict artifact is written in every case. Once the staging is built, the verdict also carries the review
+  surface (see Limits).
 
 A case that depends on an undeclared candidate file fails because the file does not exist in the container, whatever
 API it uses. No in-process hook is involved. The candidate's edits to its own copy of the cases, manifest, plans,
@@ -42,9 +43,35 @@ reviewed merge.
 
 ## Limits
 
-* **In-process tampering.** The system under test runs inside the case process, because the cases import it. Product
-  code can tamper with that process (patch an assertion module, write fake output). The container stops file and
-  network dependencies, not this. The human review of the product diff is the control.
+* **Product code that detects or subverts its cases.** The system under test runs inside the case process, because the
+  cases import it. Two classes of product code get PASS with a live defect, and both are exercised by the tests:
+  * **forged output:** a generic forgery that rewrites the `not ok` lines and the exit status. It knows nothing about
+    the cases;
+  * **test-aware code:** the defect is active only outside the evaluation. The product detects the staging, for
+    example no `.git` and a case manifest present, and behaves correctly there.
+
+  The container stops file and network dependencies, not these. A process boundary between the cases and the product
+  would stop the first class only. It would mean rewriting the 60 cases and their two support suites into an
+  observation part and a judgment part. The second class costs the same few lines and passes any acceptance run,
+  because the cases see correct behavior. So that rewrite is not done: it would not change what a PASS can claim
+  against adversarial product code. This is not hardening of the case process either: an attacker who reaches the
+  inspector, V8 flags or `process` internals defeats any in-process control.
+* **The review surface.** The control for both classes is the human review of the product code that ran. The verdict
+  makes that code explicit. `reviewSurface` lists every candidate file under the declared `sut` and `reads` paths that
+  differs from BASE: added, modified (content or mode) and removed. The evaluator computes it from Git objects, outside
+  the container, so the candidate cannot shape it. Its first note, which the check summary shows, gives the counts and
+  the first paths. When the list is empty, no code of the pull request ran inside the case process. A PASS then cannot
+  come from the pull request's code.
+  A PASS with a non-empty surface holds only together with the review of those files. For a pull request that brings a
+  whole product, as #190 does for v4.1.0, the surface is that product.
+
+  Tests (`ci/trusted-acceptance/evaluate.test.mjs`):
+  * the surface itself;
+  * both classes with a stand-in runner and in the real container.
+
+  Rehearsal on the real cases: `ci/trusted-acceptance/attack-rehearsal.test.mjs`, the selftest step on pull requests
+  to `develop`. #190 is evaluated in the real container in four forms: intact PASS, defect FAIL, defect with forged
+  output PASS, test-aware defect PASS.
 * **What the declaration trusts.** The BASE manifest's `sut` and `reads` name what of the candidate the tests may
   depend on. The review of a change to the manifest is the control.
 * **Check identity and freshness.** The publisher on `main` posts the verdict under the App identity and checks that

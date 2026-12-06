@@ -15,7 +15,10 @@
 // Anything that cannot be built, pinned, verified or run (no Docker, a missing or mismatched BASE file, a symlink or
 // submodule in a staged path, a runner that is not node, a missing case in the output) is BLOCKED, never PASS.
 // Stated limit: the system under test still runs inside the case process (it is what the cases import), so product
-// code can tamper with that process; the human review of the product diff covers it.
+// code can detect or subvert the cases (forge their output, or behave differently under test). No acceptance run detects
+// that, with or without a process boundary between the cases and the product. The verdict therefore lists the review
+// surface: every candidate file that runs inside the case process and differs from BASE, computed here from Git objects,
+// outside the container. Its review is the control; when it is empty, no code of the pull request ran there.
 //
 // node ci/trusted-acceptance/evaluate.mjs --repo <git dir> --base <sha> --head <sha> [--out verdict.json]
 // Only node builtins: this file must not depend on anything the candidate could change.
@@ -58,6 +61,19 @@ function entries(repo, sha, paths) {
     if (!(m[2] === "blob" && (m[1] === "100644" || m[1] === "100755"))) block(`${m[3]} at ${sha.slice(0, 12)} is a symlink or submodule: it cannot be staged`);
     return { path: m[3], mode: m[1] };
   });
+}
+/** Every tree entry under the given paths, of any type: Map(path -> "mode type oid"). Used for the review surface. */
+function listing(repo, sha, paths) {
+  const m = new Map();
+  if (!paths.length) return m;
+  const out = git(repo, ["ls-tree", "-r", "-z", "--full-tree", sha, "--", ...paths]);
+  if (out === null) block(`the tree of ${sha.slice(0, 12)} could not be listed`);
+  for (const e of out.split("\0").filter(Boolean)) {
+    const x = /^(\d+) (\w+) ([0-9a-f]+)\t(.*)$/s.exec(e);
+    if (!x) block("an unreadable tree entry");
+    m.set(x[4], `${x[1]} ${x[2]} ${x[3]}`);
+  }
+  return m;
 }
 const blob = (repo, sha, path) => git(repo, ["cat-file", "blob", `${sha}:${path}`], { text: false });
 const readBlob = (repo, sha, path) => { const b = blob(repo, sha, path); if (b === null) block(`${path} at ${sha.slice(0, 12)} cannot be read (absent or over the size bound)`); return b; };
@@ -106,6 +122,36 @@ export function runnerProblem(r, pin) {
   return null;
 }
 
+/** The candidate paths BASE declares (`sut` modules and `reads` prefixes): the only candidate paths that are staged. */
+const declaredPaths = (b) => [...new Set([...b.manifest.sut, ...b.reads.map(prefixOf)])].sort();
+
+export const SURFACE_LIST = 500;
+/**
+ * The review surface: the candidate files that run inside the case process (the staged `sut`/`reads` paths) and differ
+ * from BASE at the same paths (added, modified: content or mode, removed). It is computed from Git objects, outside the
+ * container, so the candidate cannot shape it. Lists are bounded; the counts are not.
+ */
+export function reviewSurface(repo, base, head, b) {
+  const declared = declaredPaths(b);
+  const h = listing(repo, head, declared);
+  const o = listing(repo, base, declared);
+  const added = [];
+  const modified = [];
+  const removed = [];
+  for (const [p, id] of h) { if (!o.has(p)) added.push(p); else if (o.get(p) !== id) modified.push(p); }
+  for (const p of o.keys()) if (!h.has(p)) removed.push(p);
+  const cut = (xs) => xs.sort().slice(0, SURFACE_LIST);
+  const counts = { added: added.length, modified: modified.length, removed: removed.length };
+  return { files: h.size, changed: counts.added + counts.modified + counts.removed, counts, added: cut(added), modified: cut(modified), removed: cut(removed), truncated: Object.values(counts).some((n) => n > SURFACE_LIST) };
+}
+
+/** The note that states what a verdict means for this candidate (first note, shown in the check summary). */
+export function surfaceNote(s) {
+  if (!s.changed) return `review surface: none of the ${s.files} candidate file(s) that run inside the case process differs from BASE, so no code of this pull request ran there`;
+  const first = [...s.modified, ...s.added, ...s.removed].slice(0, 5).join(", ");
+  return `review surface: ${s.changed} candidate file(s) that run inside the case process differ from BASE (${s.counts.modified} modified, ${s.counts.added} added, ${s.counts.removed} removed; first: ${first}). Code there can forge the case output or behave differently under test, and no acceptance run detects that: the verdict holds only with the review of these files (full list: reviewSurface in the verdict)`;
+}
+
 /** Builds the read-only staging tree. @returns {{ dir, work, staged: string[] }} */
 export function stage(repo, base, head, b, configFiles, datasets) {
   const dir = mkdtempSync(join(tmpdir(), "ai-native-trusted-"));
@@ -124,7 +170,7 @@ export function stage(repo, base, head, b, configFiles, datasets) {
     staged.push(rel);
   };
   // candidate: only the declared SUT modules and reads prefixes (regular blobs only)
-  const declared = [...new Set([...b.manifest.sut, ...b.reads.map(prefixOf)])].sort();
+  const declared = declaredPaths(b);
   // every declared SUT module is exactly one regular blob at its own path, also when a reads prefix covers it
   const sutEntries = entries(repo, head, b.manifest.sut);
   for (const x of b.manifest.sut) {
@@ -206,7 +252,7 @@ function runOne({ work, runner, run, docker }) {
  * @returns verdict { schemaVersion, status: PASS|FAIL|BLOCKED, baseSha, headSha, image, manifestDigest, features, reasons, notes }
  */
 export function evaluate({ repo, base, head, docker = "docker", run = spawnSync, available = dockerAvailable }) {
-  const v = { schemaVersion: 1, evaluator: "ai-native-trusted-acceptance/1", status: "BLOCKED", baseSha: base, headSha: head, image: IMAGE, manifestDigest: null, features: [], reasons: [], notes: [] };
+  const v = { schemaVersion: 1, evaluator: "ai-native-trusted-acceptance/1", status: "BLOCKED", baseSha: base, headSha: head, image: IMAGE, manifestDigest: null, reviewSurface: null, features: [], reasons: [], notes: [] };
   let st = null;
   try {
     if (!SHA.test(String(base)) || !SHA.test(String(head))) block("base and head must be full commit SHAs");
@@ -243,6 +289,8 @@ export function evaluate({ repo, base, head, docker = "docker", run = spawnSync,
     if (defs.length) v.notes.push(`the candidate changes ${defs.length} case definition path(s) (${defs.slice(0, 5).join(", ")}): they are not used, the BASE bytes run; they become BASE only through a reviewed merge`);
     if (!available(docker)) block("Docker is not available: the trusted container cannot run (no fallback to an unisolated run)");
     st = stage(repo, base, head, b, configFiles, datasets);
+    v.reviewSurface = reviewSurface(repo, base, head, b);
+    v.notes.unshift(surfaceNote(v.reviewSurface));
     for (const w of work) {
       const r = runOne({ work: st.work, runner: w.runner, run, docker });
       const out = r.stdout.length > LIMITS.output ? "" : r.stdout;
