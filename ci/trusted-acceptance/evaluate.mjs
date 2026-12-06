@@ -352,7 +352,7 @@ function runOne({ work, runner, run, docker }) {
  * @returns verdict { schemaVersion, status: PASS|FAIL|BLOCKED, baseSha, headSha, image, manifestDigest, features, reasons, notes }
  */
 export function evaluate({ repo, base, head, docker = "docker", run = spawnSync, available = dockerAvailable }) {
-  const v = { schemaVersion: 1, evaluator: "ai-native-trusted-acceptance/1", status: "BLOCKED", baseSha: String(base).slice(0, 64), headSha: String(head).slice(0, 64), image: IMAGE, manifestDigest: null, reviewSurface: null, features: [], reasons: [], notes: [] };
+  const v = { schemaVersion: 1, evaluator: "ai-native-trusted-acceptance/1", status: "BLOCKED", baseSha: typeof base === "string" ? base.slice(0, 64) : null, headSha: typeof head === "string" ? head.slice(0, 64) : null, image: IMAGE, manifestDigest: null, reviewSurface: null, features: [], reasons: [], notes: [] };
   let st = null;
   try {
     if (!SHA.test(String(base)) || !SHA.test(String(head))) block("base and head must be full commit SHAs");

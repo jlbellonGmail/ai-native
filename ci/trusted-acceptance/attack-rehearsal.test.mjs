@@ -80,9 +80,13 @@ test("rehearsal on the real cases: intact PASS, defect FAIL, forged output PASS,
     failure = error;
   } finally {
     try { if (OUT) writeFileSync(OUT, `${JSON.stringify({ base: BASE, head: HEAD, results }, null, 2)}\n`); } catch (error) { cleanup.push(`artifact not written: ${error.message}`); }
-    if (wt && spawnSync("git", ["worktree", "remove", "--force", wt], { cwd: repo, stdio: "ignore" }).status !== 0) cleanup.push("git worktree remove failed");
+    const removed = !wt || spawnSync("git", ["worktree", "remove", "--force", wt], { cwd: repo, stdio: "ignore" }).status === 0;
     if (parent) { try { rmSync(parent, { recursive: true, force: true }); } catch (error) { cleanup.push(`temporary directory not removed: ${error.message}`); } }
-    if (spawnSync("git", ["worktree", "prune", "--expire", "now"], { cwd: repo, stdio: "ignore" }).status !== 0) cleanup.push("git worktree prune failed");
+    // no repository-wide prune: only this worktree's registration is checked
+    if (!removed) {
+      const listed = spawnSync("git", ["worktree", "list", "--porcelain"], { cwd: repo, encoding: "utf8" }).stdout ?? "";
+      cleanup.push(listed.split("\n").some((l) => l === `worktree ${wt.replaceAll("\\", "/")}` || l === `worktree ${wt}`) ? `git worktree remove failed; ${wt} is still registered` : "git worktree remove failed");
+    }
   }
   if (failure) { if (cleanup.length) failure.message = `${failure.message} (cleanup: ${cleanup.join("; ")})`; throw failure; }
   // the outcomes first, the cleanup after: a cleanup failure never hides a wrong outcome, and is reported with it

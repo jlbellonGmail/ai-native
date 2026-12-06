@@ -73,7 +73,8 @@ reviewed merge.
   * Every staged file is created exclusively, under the staging root, from a path made of plain names on this host.
     Two Git paths whose files this filesystem would alias are BLOCKED: a candidate path that is also a BASE
     configuration or dataset file, or a difference only in case or Unicode normalization. Directories that alias are
-    shared, which is harmless because only files carry content. A name with a backslash, `.`, `..` or NUL is BLOCKED
+    merged, not BLOCKED; on such a filesystem that can change module lookup or a directory listing. The official
+    evaluator runs on Linux, where names are case-sensitive. A name with a backslash, `.`, `..` or NUL is BLOCKED
     too, and on Windows a reserved device name or character.
   * The counts and `inventoryDigest` cover every change. The digest is sha256 of canonical JSON of the sorted
     `[status, path]` pairs. The path lists stop at 2 MiB of serialized paths and then say `truncated`.
