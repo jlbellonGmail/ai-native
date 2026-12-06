@@ -181,7 +181,9 @@ export function reviewSurface(repo, base, b, candidate, budget = SURFACE_BUDGET)
 export function surfaceNote(s) {
   if (!s?.available) return "review surface: not computed (the BASE tree under the declared paths could not be listed). Code of this pull request may have been staged into the case process: review the whole diff of the declared sut and reads paths";
   if (!s.changed) return `review surface: no staged candidate file differs from BASE (${s.files} staged), so no code of this pull request was staged into the case process`;
-  return `review surface: code of this pull request was staged into the case process, where the cases import it. It can forge the case output or hide a defect under test, and no acceptance run detects that. This verdict is evidence only together with a review of the ${s.changed} staged path(s) that differ from BASE (${s.counts.modified} modified, ${s.counts.added} added, ${s.counts.removed} removed${s.truncated ? "; the path list is truncated, the counts and inventoryDigest cover all" : ""}): reviewSurface in the verdict artifact`;
+  const cut = s.truncated ? "; the path list is truncated, the counts and inventoryDigest cover all" : "";
+  if (!s.counts.added && !s.counts.modified) return `review surface: no code of this pull request was staged into the case process; ${s.counts.removed} path(s) under the declared paths at BASE are absent from the candidate${cut}: reviewSurface in the verdict artifact`;
+  return `review surface: code of this pull request was staged into the case process, where the cases import it. It can forge the case output or hide a defect under test, and no acceptance run detects that. This verdict is evidence only together with a review of the ${s.changed} path(s) that differ from BASE (${s.counts.modified} modified and ${s.counts.added} added, staged; ${s.counts.removed} removed, absent${cut}): reviewSurface in the verdict artifact`;
 }
 
 /** Serialized bytes the whole verdict file may take: the caller (main) rejects a verdict over 8 MiB as no verdict. */
@@ -276,7 +278,7 @@ export function stage(repo, base, head, b, configFiles, datasets) {
 }
 
 /** A path component that is not a plain file or directory name on this host. */
-const WIN_RESERVED = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?$/i;
+const WIN_RESERVED = /^(con|prn|aux|nul|conin\$|conout\$|com[0-9\u00b9\u00b2\u00b3]|lpt[0-9\u00b9\u00b2\u00b3])(\..*)?$/i;
 function stagePartProblem(x) {
   if (!x || x === "." || x === ".." || /[\\\0]/.test(x)) return true;
   if (process.platform === "win32" && (/[<>:"|?*\x00-\x1f]/.test(x) || /[. ]$/.test(x) || WIN_RESERVED.test(x))) return true;
@@ -350,7 +352,7 @@ function runOne({ work, runner, run, docker }) {
  * @returns verdict { schemaVersion, status: PASS|FAIL|BLOCKED, baseSha, headSha, image, manifestDigest, features, reasons, notes }
  */
 export function evaluate({ repo, base, head, docker = "docker", run = spawnSync, available = dockerAvailable }) {
-  const v = { schemaVersion: 1, evaluator: "ai-native-trusted-acceptance/1", status: "BLOCKED", baseSha: base, headSha: head, image: IMAGE, manifestDigest: null, reviewSurface: null, features: [], reasons: [], notes: [] };
+  const v = { schemaVersion: 1, evaluator: "ai-native-trusted-acceptance/1", status: "BLOCKED", baseSha: String(base).slice(0, 64), headSha: String(head).slice(0, 64), image: IMAGE, manifestDigest: null, reviewSurface: null, features: [], reasons: [], notes: [] };
   let st = null;
   try {
     if (!SHA.test(String(base)) || !SHA.test(String(head))) block("base and head must be full commit SHAs");

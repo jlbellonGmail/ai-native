@@ -82,10 +82,15 @@ test("rehearsal on the real cases: intact PASS, defect FAIL, forged output PASS,
     try { if (OUT) writeFileSync(OUT, `${JSON.stringify({ base: BASE, head: HEAD, results }, null, 2)}\n`); } catch (error) { cleanup.push(`artifact not written: ${error.message}`); }
     if (wt && spawnSync("git", ["worktree", "remove", "--force", wt], { cwd: repo, stdio: "ignore" }).status !== 0) cleanup.push("git worktree remove failed");
     if (parent) { try { rmSync(parent, { recursive: true, force: true }); } catch (error) { cleanup.push(`temporary directory not removed: ${error.message}`); } }
-    if (spawnSync("git", ["worktree", "prune"], { cwd: repo, stdio: "ignore" }).status !== 0) cleanup.push("git worktree prune failed");
+    if (spawnSync("git", ["worktree", "prune", "--expire", "now"], { cwd: repo, stdio: "ignore" }).status !== 0) cleanup.push("git worktree prune failed");
   }
   if (failure) { if (cleanup.length) failure.message = `${failure.message} (cleanup: ${cleanup.join("; ")})`; throw failure; }
+  // the outcomes first, the cleanup after: a cleanup failure never hides a wrong outcome, and is reported with it
+  try { outcomes(results); } catch (error) { if (cleanup.length) error.message = `${error.message} (cleanup: ${cleanup.join("; ")})`; throw error; }
   assert.deepEqual(cleanup, [], "cleanup");
+});
+
+function outcomes(results) {
   assert.equal(results.intact.status, "PASS", JSON.stringify(results.intact));
   assert.equal(results.defect.status, "FAIL", JSON.stringify(results.defect));
   assert.ok(results.defect.notPass.includes("001-dependency-graph/G-01:FAIL"), JSON.stringify(results.defect));
@@ -96,4 +101,4 @@ test("rehearsal on the real cases: intact PASS, defect FAIL, forged output PASS,
     assert.deepEqual(results[name].inSurface, name === "forged" ? [GRAPH, TELEMETRY] : [GRAPH], name);
   }
   assert.deepEqual(results.testAwareInCheckout, { exitCode: 1, g01: "FAIL" });
-});
+}

@@ -49,7 +49,8 @@ jobs:
           AI_NATIVE_REHEARSAL_OUT: rehearsal-limit.json
         run: |
           set -euo pipefail
-          git fetch --no-tags origin "$AI_NATIVE_REHEARSAL_HEAD"
+          # the full-history checkout already holds it on this public repository; fetch only if absent
+          git cat-file -e "$AI_NATIVE_REHEARSAL_HEAD^{commit}" 2>/dev/null || git fetch --no-tags origin "$AI_NATIVE_REHEARSAL_HEAD"
           test "$(git rev-parse --verify "$AI_NATIVE_REHEARSAL_HEAD^{commit}")" = "$AI_NATIVE_REHEARSAL_HEAD"
           node --test --test-timeout=3000000 --test-reporter=spec ci/trusted-acceptance/attack-rehearsal.test.mjs
       - name: Keep the rehearsal of the stated limit

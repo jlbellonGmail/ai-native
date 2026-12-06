@@ -283,7 +283,7 @@ test("review surface: every candidate file that runs in the case process and dif
     assert.deepEqual(v.reviewSurface.counts, { added: 1, modified: 2, removed: 1 });
     assert.deepEqual([v.reviewSurface.added, v.reviewSurface.modified, v.reviewSurface.removed], [["src/new.mjs"], ["src/slugify.mjs", "src/tool.mjs"], ["src/old.mjs"]]);
     assert.equal(v.reviewSurface.inventoryDigest, sha(JSON.stringify({ v: 1, changes: [["added", "src/new.mjs"], ["removed", "src/old.mjs"], ["modified", "src/slugify.mjs"], ["modified", "src/tool.mjs"]] })));
-    assert.match(v.notes[0], /^review surface: code of this pull request was staged into the case process, where the cases import it\. It can forge the case output or hide a defect under test, .* review of the 4 staged path\(s\) that differ from BASE \(2 modified, 1 added, 1 removed\): reviewSurface in the verdict artifact$/);
+    assert.match(v.notes[0], /^review surface: code of this pull request was staged into the case process, where the cases import it\. It can forge the case output or hide a defect under test, .* review of the 4 path\(s\) that differ from BASE \(2 modified and 1 added, staged; 1 removed, absent\): reviewSurface in the verdict artifact$/);
     assert.ok(!v.notes[0].includes("src/"), "no candidate path in the note");
     assert.ok(v.notes[0].length <= 500, "the publisher shows at most 500 characters of a note");
     // a FAIL and a BLOCKED verdict after staging carry it too
@@ -310,7 +310,7 @@ test("stated limit: a defect plus a generic forgery of the case output gets PASS
     const v = verdict(dir, fakeDocker());
     assert.equal(v.status, "PASS", "the case process is the product's process: its output can be forged");
     assert.deepEqual(v.reviewSurface.modified, ["src/slugify.mjs"]);
-    assert.match(v.notes[0], /^review surface: code of this pull request was staged into the case process, where the cases import it\. It can forge the case output .* review of the 1 staged path\(s\) that differ from BASE \(1 modified, 0 added, 0 removed\)/);
+    assert.match(v.notes[0], /^review surface: code of this pull request was staged into the case process, where the cases import it\. It can forge the case output .* review of the 1 path\(s\) that differ from BASE \(1 modified and 0 added, staged; 0 removed, absent\)/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -387,6 +387,17 @@ test("review surface round 2: canonical digest with delimiters, BASE not listabl
     assert.equal(v.reviewSurface.available, false);
     assert.match(v.notes[0], /^review surface: not computed/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+
+  // a removal-only change stages nothing of the pull request
+  const removedOnly = surfaceNote({ available: true, files: 2, changed: 1, counts: { added: 0, modified: 0, removed: 1 }, truncated: false });
+  assert.match(removedOnly, /^review surface: no code of this pull request was staged into the case process; 1 path\(s\) under the declared paths at BASE are absent from the candidate: reviewSurface in the verdict artifact$/);
+
+  // the final fallback: per-feature detail dropped, status, SHAs, counts and digest kept, the bound held
+  const huge = { status: "FAIL", baseSha: "a".repeat(40), headSha: "b".repeat(40), notes: ["review surface: x"], reasons: [], reviewSurface: { available: true, files: 1, changed: 1, counts: { added: 0, modified: 1, removed: 0 }, added: [], modified: ["m"], removed: [], truncated: false, inventoryDigest: "sha256:y" }, features: Array.from({ length: 4000 }, (_, i) => ({ slug: `f${i}`, status: "FAIL", cases: Array.from({ length: 50 }, (_, j) => ({ id: `c${j}`, result: "FAIL" })), reasons: [], stderrTail: "z".repeat(600) })) };
+  fitVerdict(huge, 1024 * 1024);
+  assert.deepEqual([huge.status, huge.features.length, huge.reviewSurface.counts.modified, huge.reviewSurface.inventoryDigest, huge.baseSha], ["FAIL", 0, 1, "sha256:y", "a".repeat(40)]);
+  assert.match(huge.notes.at(-1), /per-feature detail dropped, status unchanged/);
+  assert.ok(Buffer.byteLength(JSON.stringify(huge, null, 2)) <= 1024 * 1024);
 
   // the whole verdict fits the caller's bound; the status never changes
   const big = { status: "PASS", notes: ["review surface: x", "y".repeat(7 * 1024 * 1024)], reasons: [], features: [], reviewSurface: { available: true, files: 1, changed: 2, counts: { added: 2, modified: 0, removed: 0 }, added: ["a".repeat(1024 * 1024), "b".repeat(1024 * 1024)], modified: [], removed: [], truncated: false, inventoryDigest: "sha256:x" } };

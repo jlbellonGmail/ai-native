@@ -71,9 +71,10 @@ reviewed merge.
     object id. It adds a BASE listing of the same paths. It is computed on the host from Git objects, so the
     candidate's process cannot rewrite it.
   * Every staged file is created exclusively, under the staging root, from a path made of plain names on this host.
-    Two Git paths that this filesystem would alias are BLOCKED: a candidate path that is also a BASE configuration or
-    dataset file, or a difference only in case or Unicode normalization. So is a name with a backslash, `.`, `..` or
-    NUL, and on Windows a reserved name or character.
+    Two Git paths whose files this filesystem would alias are BLOCKED: a candidate path that is also a BASE
+    configuration or dataset file, or a difference only in case or Unicode normalization. Directories that alias are
+    shared, which is harmless because only files carry content. A name with a backslash, `.`, `..` or NUL is BLOCKED
+    too, and on Windows a reserved device name or character.
   * The counts and `inventoryDigest` cover every change. The digest is sha256 of canonical JSON of the sorted
     `[status, path]` pairs. The path lists stop at 2 MiB of serialized paths and then say `truncated`.
   * The verdict is fitted to 6 MiB, below the caller's 8 MiB. TAP diagnostics are deduplicated and capped when they
