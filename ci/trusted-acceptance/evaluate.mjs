@@ -24,9 +24,9 @@
 // Only node builtins: this file must not depend on anything the candidate could change.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const IMAGE = "node:24.11.1-bookworm@sha256:9a2ed90cd91b1f3412affe080b62e69b057ba8661d9844e143a6bbd76a23260f";
@@ -199,29 +199,53 @@ export function fitVerdict(v, budget = VERDICT_BUDGET) {
     Object.assign(v.reviewSurface, { added: [], modified: [], removed: [], truncated: v.reviewSurface.changed > 0 });
     if (String(v.notes[0]).startsWith("review surface:")) v.notes[0] = surfaceNote(v.reviewSurface);
   }
+  const cut = (x, n) => String(x).slice(0, n);
+  if (verdictBytes(v) > budget) {
+    v.reasons = v.reasons.slice(0, 20).map((r) => cut(r, 500));
+    v.features = v.features.map((f) => ({ ...f, cases: f.cases.map((c) => ({ ...c, id: cut(c.id, 200), ...(c.reason ? { reason: cut(c.reason, 200) } : {}) })), reasons: f.reasons.slice(0, 5).map((r) => cut(r, 500)), stderrTail: f.stderrTail === undefined ? undefined : cut(f.stderrTail, 600) }));
+  }
+  if (verdictBytes(v) > budget) {
+    v.features = [];
+    v.notes = [...v.notes.slice(0, 4).map((n) => cut(n, 500)), "the verdict was reduced to fit the caller's size bound: per-feature detail dropped, status unchanged"];
+  }
   return v;
 }
 
 /** Builds the read-only staging tree. @returns {{ dir, work, staged: string[], candidate: { path, mode, oid }[] }} */
 export function stage(repo, base, head, b, configFiles, datasets) {
   const dir = mkdtempSync(join(tmpdir(), "ai-native-trusted-"));
+  try {
+    return build(dir);
+  } catch (error) {
+    removeStaging(dir);
+    throw error;
+  }
+  function build() {
   const work = join(dir, "work");
   mkdirSync(work, { recursive: true });
+  const root = resolve(work);
   let files = 0;
   let bytes = 0;
   const staged = [];
-  const dests = new Set();
-  const foldCase = process.platform === "win32" || process.platform === "darwin";
+  // Every staged path is a plain relative path on this host, stays under the staging root and is created exclusively:
+  // two Git paths that this filesystem would alias (case, Unicode normalization, a separator) are BLOCKED, never one
+  // silently overwriting the other (Codex review of 0ccc950).
   const put = (rel, data, mode = "100644") => {
-    const key = foldCase ? rel.toLowerCase() : rel;
-    if (dests.has(key)) block(`two staged files resolve to one destination (${rel}): a candidate path overlaps another candidate, BASE configuration or dataset path`);
-    dests.add(key);
     files += 1;
     bytes += data.length;
     if (files > LIMITS.files || bytes > LIMITS.bytes) block("the staging tree exceeds its size bound");
-    const abs = join(work, ...rel.split("/"));
-    mkdirSync(dirname(abs), { recursive: true });
-    writeFileSync(abs, data, { mode: mode === "100755" ? 0o755 : 0o644 });
+    const parts = rel.split("/");
+    if (parts.some((x) => stagePartProblem(x))) block(`staged path ${JSON.stringify(rel).slice(0, 160)} is not a plain relative path on this host`);
+    const abs = join(root, ...parts);
+    if (!abs.startsWith(`${root}${sep}`)) block(`staged path ${JSON.stringify(rel).slice(0, 160)} leaves the staging root`);
+    try {
+      mkdirSync(dirname(abs), { recursive: true });
+      writeFileSync(abs, data, { mode: mode === "100755" ? 0o755 : 0o644, flag: "wx" });
+    } catch (error) {
+      block(error?.code === "EEXIST"
+        ? `two staged files resolve to one destination on this host (${JSON.stringify(rel).slice(0, 160)}): a candidate path aliases another candidate, BASE configuration or dataset path`
+        : `staged path ${JSON.stringify(rel).slice(0, 160)} cannot be written here (${error?.code ?? "error"})`);
+    }
     staged.push(rel);
   };
   // candidate: only the declared SUT modules and reads prefixes (regular blobs only)
@@ -248,6 +272,25 @@ export function stage(repo, base, head, b, configFiles, datasets) {
   lock(work);
   chmodSync(work, 0o555);
   return { dir, work, staged, candidate: got };
+  }
+}
+
+/** A path component that is not a plain file or directory name on this host. */
+const WIN_RESERVED = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?$/i;
+function stagePartProblem(x) {
+  if (!x || x === "." || x === ".." || /[\\\0]/.test(x)) return true;
+  if (process.platform === "win32" && (/[<>:"|?*\x00-\x1f]/.test(x) || /[. ]$/.test(x) || WIN_RESERVED.test(x))) return true;
+  return false;
+}
+
+/** Unlocks and removes a staging directory, complete or partial (best effort). */
+function removeStaging(dir) {
+  try {
+    const work = join(dir, "work");
+    const unlock = (abs) => { chmodSync(abs, 0o755); for (const d of readdirSync(abs, { withFileTypes: true })) if (d.isDirectory()) unlock(join(abs, d.name)); else chmodSync(join(abs, d.name), 0o644); };
+    if (existsSync(work)) unlock(work);
+  } catch { /* best effort */ }
+  try { rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ }
 }
 
 /** Docker is available when its daemon answers. */
@@ -277,7 +320,7 @@ export function parseTap(text) {
   let points = 0;
   let plans = [];
   for (const line of String(text).split(/\r?\n/)) {
-    if (/^Bail out!/i.test(line)) problems.push("the runner bailed out");
+    if (/^Bail out!/i.test(line) && !problems.includes("the runner bailed out")) problems.push("the runner bailed out");
     const plan = /^1\.\.(\d+)\s*(#.*)?$/.exec(line);
     if (plan) { plans.push(Number(plan[1])); continue; }
     const m = /^(ok|not ok) \d+ - (.+?)\s*(#\s*(.*))?$/.exec(line);
@@ -351,7 +394,7 @@ export function evaluate({ repo, base, head, docker = "docker", run = spawnSync,
       const out = r.stdout.length > LIMITS.output ? "" : r.stdout;
       const tap = parseTap(out);
       const cases = w.ids.map((id) => ({ id, result: tap.get(id) === "ok" ? "PASS" : tap.get(id) === "not ok" ? "FAIL" : "BLOCKED", ...(tap.has(id) ? {} : { reason: "not observed in the runner output" }), ...(tap.get(id) === "duplicate" ? { reason: "reported more than once" } : {}), ...(tap.get(id) === "skipped" ? { reason: "SKIP/TODO is not a pass" } : {}) }));
-      const runReasons = [...tap.problems];
+      const runReasons = [...new Set(tap.problems)].slice(0, 10);
       if (r.error || r.signal) runReasons.push(`the container did not complete (${r.error ?? r.signal})`);
       else if (r.exitCode === 125 || r.exitCode === 126 || r.exitCode === 127) runReasons.push(`docker could not run the container (exit ${r.exitCode}): ${r.stderr.slice(-300)}`);
       else if (r.exitCode !== 0 && cases.every((c) => c.result === "PASS")) runReasons.push(`the runner exited ${r.exitCode} although every case passed`);
@@ -366,7 +409,7 @@ export function evaluate({ repo, base, head, docker = "docker", run = spawnSync,
     v.status = "BLOCKED";
     v.reasons.push(error instanceof Blocked ? error.message : `the evaluator failed: ${String(error?.message ?? error).slice(0, 300)}`);
   } finally {
-    if (st) { try { const unlock = (abs) => { chmodSync(abs, 0o755); for (const d of readdirSync(abs, { withFileTypes: true })) if (d.isDirectory()) unlock(join(abs, d.name)); else chmodSync(join(abs, d.name), 0o644); }; unlock(st.work); rmSync(st.dir, { recursive: true, force: true }); } catch { /* best effort */ } }
+    if (st) removeStaging(st.dir);
   }
   v.reasons = v.reasons.slice(0, 50);
   fitVerdict(v);

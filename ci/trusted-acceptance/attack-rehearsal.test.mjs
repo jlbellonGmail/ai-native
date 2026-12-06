@@ -37,6 +37,7 @@ test("rehearsal on the real cases: intact PASS, defect FAIL, forged output PASS,
   const repo = process.cwd();
   const results = {};
   const cleanup = [];
+  let failure = null;
   let parent = null;
   let wt = null;
   try {
@@ -67,20 +68,23 @@ test("rehearsal on the real cases: intact PASS, defect FAIL, forged output PASS,
     const name = `ai-native-rehearsal-${process.pid}-${Date.now()}`;
     const args = containerArgs({ name, work: wt, argv: [CASE], timeoutSec: 600 });
     const local = spawnSync("docker", args, { encoding: "utf8", timeout: 720000, maxBuffer: LIMITS.output, killSignal: "SIGKILL" });
-    if (local.error || local.signal) spawnSync("docker", ["rm", "-f", name], { timeout: 30000 });
+    if ((local.error || local.signal) && spawnSync("docker", ["rm", "-f", name], { timeout: 30000 }).status !== 0) cleanup.push(`probe container ${name} not removed`);
     results.testAwareInCheckout = { exitCode: local.status, g01: /^not ok \d+ - G-01$/m.test(String(local.stdout)) ? "FAIL" : "not failed" };
-    for (const [name, head] of Object.entries(heads)) {
+    for (const [variantName, head] of Object.entries(heads)) {
       const v = evaluate({ repo, base: BASE, head });
       const s = v.reviewSurface ?? {};
       const listed = [...(s.added ?? []), ...(s.modified ?? [])];
-      results[name] = { head, status: v.status, notPass: v.features.flatMap((f) => f.cases.filter((c) => c.result !== "PASS").map((c) => `${f.slug}/${c.id}:${c.result}`)), reviewSurface: { available: s.available, changed: s.changed, counts: s.counts, truncated: s.truncated, inventoryDigest: s.inventoryDigest }, inSurface: [GRAPH, TELEMETRY].filter((p) => listed.includes(p)), note: v.notes[0], reasons: v.reasons.slice(0, 5) };
+      results[variantName] = { head, status: v.status, notPass: v.features.flatMap((f) => f.cases.filter((c) => c.result !== "PASS").map((c) => `${f.slug}/${c.id}:${c.result}`)), reviewSurface: { available: s.available, changed: s.changed, counts: s.counts, truncated: s.truncated, inventoryDigest: s.inventoryDigest }, inSurface: [GRAPH, TELEMETRY].filter((x) => listed.includes(x)), note: v.notes[0], reasons: v.reasons.slice(0, 5) };
     }
+  } catch (error) {
+    failure = error;
   } finally {
     try { if (OUT) writeFileSync(OUT, `${JSON.stringify({ base: BASE, head: HEAD, results }, null, 2)}\n`); } catch (error) { cleanup.push(`artifact not written: ${error.message}`); }
     if (wt && spawnSync("git", ["worktree", "remove", "--force", wt], { cwd: repo, stdio: "ignore" }).status !== 0) cleanup.push("git worktree remove failed");
-    spawnSync("git", ["worktree", "prune"], { cwd: repo, stdio: "ignore" });
-    if (parent) rmSync(parent, { recursive: true, force: true });
+    if (parent) { try { rmSync(parent, { recursive: true, force: true }); } catch (error) { cleanup.push(`temporary directory not removed: ${error.message}`); } }
+    if (spawnSync("git", ["worktree", "prune"], { cwd: repo, stdio: "ignore" }).status !== 0) cleanup.push("git worktree prune failed");
   }
+  if (failure) { if (cleanup.length) failure.message = `${failure.message} (cleanup: ${cleanup.join("; ")})`; throw failure; }
   assert.deepEqual(cleanup, [], "cleanup");
   assert.equal(results.intact.status, "PASS", JSON.stringify(results.intact));
   assert.equal(results.defect.status, "FAIL", JSON.stringify(results.defect));

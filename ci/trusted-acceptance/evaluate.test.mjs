@@ -6,7 +6,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { containerArgs, dockerAvailable, evaluate, fitVerdict, IMAGE, inventoryDigest, parseTap, reviewSurface, runnerProblem, surfaceNote } from "./evaluate.mjs";
@@ -404,8 +404,45 @@ test("review surface round 2: canonical digest with delimiters, BASE not listabl
     commit(clash, "refactor");
     const x = verdict(clash, fakeDocker());
     assert.equal(x.status, "BLOCKED", JSON.stringify(x));
-    assert.match(x.reasons.join("\n"), /two staged files resolve to one destination \(package\.json\)/);
+    assert.match(x.reasons.join("\n"), /two staged files resolve to one destination on this host \("package\.json"\)/);
   } finally { rmSync(clash, { recursive: true, force: true }); }
+});
+
+test("round 3: bail-out diagnostics are bounded; aliases and non-plain names are BLOCKED by exclusive creation and path checks", () => {
+  const dir = repo();
+  try {
+    put(dir, "src/slugify.mjs", `${GOOD}// refactor\n`);
+    commit(dir, "refactor");
+    const flood = verdict(dir, () => ({ status: 0, stdout: "Bail out! x\n".repeat(300000), stderr: "" }));
+    assert.equal(flood.status, "BLOCKED");
+    assert.deepEqual(flood.features[0].reasons.filter((r) => /bailed out/.test(r)), ["the runner bailed out"]);
+    assert.ok(Buffer.byteLength(JSON.stringify(flood, null, 2)) < 64 * 1024);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+
+  const alias = repo({ sut: ["src/slugify.mjs"], reads: ["src/"] });
+  try {
+    const probe = mkdtempSync(join(tmpdir(), "case-"));
+    let caseInsensitive;
+    try { writeFileSync(join(probe, "A"), "x"); caseInsensitive = existsSync(join(probe, "a")); } finally { rmSync(probe, { recursive: true, force: true }); }
+    const rawTree = (spec) => execFileSync("git", ["ls-tree", "-z", spec], { cwd: alias });
+    const blobId = git(alias, "rev-parse", "HEAD:src/slugify.mjs");
+    const withNames = (names) => {
+      const extra = names.map((n) => Buffer.concat([Buffer.from(`100644 blob ${blobId}\t`), Buffer.from(n, "utf8"), Buffer.from([0])]));
+      const srcTree = execFileSync("git", ["mktree", "-z"], { cwd: alias, input: Buffer.concat([rawTree("HEAD:src"), ...extra]) }).toString().trim();
+      const top = rawTree("HEAD").toString("utf8").split("\0").filter(Boolean).map((e) => (e.endsWith("\tsrc") ? e.replace(/ tree [0-9a-f]+\t/, ` tree ${srcTree}\t`) : e));
+      const tree = execFileSync("git", ["mktree", "-z"], { cwd: alias, input: `${top.join("\0")}\0` }).toString().trim();
+      return execFileSync("git", ["commit-tree", tree, "-p", "HEAD", "-m", names.join(",")], { cwd: alias }).toString().trim();
+    };
+    const run = (head) => evaluate({ repo: alias, base: git(alias, "rev-parse", "main"), head, run: fakeDocker(), available: () => true });
+    const twin = run(withNames(["Dup.mjs", "dup.mjs"]));
+    if (caseInsensitive) {
+      assert.equal(twin.status, "BLOCKED", JSON.stringify(twin));
+      assert.match(twin.reasons.join("\n"), /two staged files resolve to one destination on this host/);
+    } else assert.equal(twin.status, "PASS", JSON.stringify(twin));
+    const slash = run(withNames(["a\\b.mjs"]));
+    assert.equal(slash.status, "BLOCKED", JSON.stringify(slash));
+    assert.match(slash.reasons.join("\n"), /is not a plain relative path on this host/);
+  } finally { rmSync(alias, { recursive: true, force: true }); }
 });
 
 test("the container argv carries every isolation control", () => {

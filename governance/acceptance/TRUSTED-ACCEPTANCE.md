@@ -33,7 +33,7 @@ is only the system under test, and only in the paths BASE declares.
   or TODO directive, under exactly one matching TAP plan, and the runner exits 0. A `not ok` case is FAIL. Everything
   else is BLOCKED and fails the check: no Docker, BASE drift, a non-node or discovery runner, a missing case, a
   bail-out, a non-file dataset, a SUT module missing or replaced by a directory, an unreadable blob, or a container
-  error. The verdict artifact is written in every case. Once the staging is built, the verdict also carries the review
+  error. The evaluator writes the verdict file whenever it can run, and the workflow uploads it. Once the staging is built, the verdict also carries the review
   surface (see Limits).
 
 A case that depends on an undeclared candidate file fails because the file does not exist in the container, whatever
@@ -68,13 +68,17 @@ reviewed merge.
   `reviewSurface` covers every staged candidate file under the declared `sut` and `reads` paths that differs from
   BASE: added, modified (content, mode or type) and removed.
   * The evaluator derives it from the same validated tree entries it stages, and reads those blobs by the listed
-    object id. It adds a BASE listing of the same paths. The candidate cannot shape it.
-  * Two staged files that would share a destination are BLOCKED: a candidate path that is also a BASE configuration
-    or dataset file, or a case-only difference on a case-insensitive host.
+    object id. It adds a BASE listing of the same paths. It is computed on the host from Git objects, so the
+    candidate's process cannot rewrite it.
+  * Every staged file is created exclusively, under the staging root, from a path made of plain names on this host.
+    Two Git paths that this filesystem would alias are BLOCKED: a candidate path that is also a BASE configuration or
+    dataset file, or a difference only in case or Unicode normalization. So is a name with a backslash, `.`, `..` or
+    NUL, and on Windows a reserved name or character.
   * The counts and `inventoryDigest` cover every change. The digest is sha256 of canonical JSON of the sorted
-    `[status, path]` pairs. The path lists stop at 2 MiB of serialized paths and then say `truncated`. The whole
-    verdict is kept under 6 MiB, below the caller's 8 MiB: notes are cut at 4,000 characters, then the path lists are
-    dropped, with the counts and the digest kept.
+    `[status, path]` pairs. The path lists stop at 2 MiB of serialized paths and then say `truncated`.
+  * The verdict is fitted to 6 MiB, below the caller's 8 MiB. TAP diagnostics are deduplicated and capped when they
+    are collected, and notes are cut at 4,000 characters. If the verdict is still too large, the surface path lists
+    are dropped, then the per-feature detail is cut, then dropped. The status, the SHAs, the counts and the digest stay.
   * A candidate path that is not valid UTF-8 is BLOCKED, so no two Git paths can collapse into one staged file.
   * If the BASE listing fails, including a BASE name that is not valid UTF-8, the surface is `available: false`.
     The note then asks for a review of the whole declared diff. The status never changes because of the surface.
@@ -93,7 +97,8 @@ reviewed merge.
   Tests (`ci/trusted-acceptance/evaluate.test.mjs`):
   * the surface: changes, budget and truncation, canonical digest with delimiter-bearing paths, BASE not listable
     (status unchanged), verdict budget, a FAIL and a BLOCKED after staging;
-  * a candidate path that is not valid UTF-8, and a destination collision;
+  * a candidate path that is not valid UTF-8, a destination collision, a filesystem alias, a non-plain name, and a
+    flood of TAP bail-outs;
   * both classes with a stand-in runner and in the real container.
 
   Rehearsal on the real cases: `ci/trusted-acceptance/attack-rehearsal.test.mjs`, the selftest step on pull requests
