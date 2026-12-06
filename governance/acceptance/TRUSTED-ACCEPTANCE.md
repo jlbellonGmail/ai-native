@@ -50,28 +50,48 @@ reviewed merge.
   * **test-aware code:** the defect is active only outside the evaluation. The product detects the staging, for
     example no `.git` and a case manifest present, and behaves correctly there.
 
-  The container stops file and network dependencies, not these. A process boundary between the cases and the product
-  would stop the first class only. It would mean rewriting the 60 cases and their two support suites into an
-  observation part and a judgment part. The second class costs the same few lines and passes any acceptance run,
-  because the cases see correct behavior. So that rewrite is not done: it would not change what a PASS can claim
-  against adversarial product code. This is not hardening of the case process either: an attacker who reaches the
-  inspector, V8 flags or `process` internals defeats any in-process control.
-* **The review surface.** The control for both classes is the human review of the product code that ran. The verdict
-  makes that code explicit. `reviewSurface` lists every candidate file under the declared `sut` and `reads` paths that
-  differs from BASE: added, modified (content or mode) and removed. The evaluator computes it from Git objects, outside
-  the container, so the candidate cannot shape it. Its first note, which the check summary shows, gives the counts and
-  the first paths. When the list is empty, no code of the pull request ran inside the case process. A PASS then cannot
-  come from the pull request's code.
-  A PASS with a non-empty surface holds only together with the review of those files. For a pull request that brings a
-  whole product, as #190 does for v4.1.0, the surface is that product.
+  The container stops file and network dependencies, not these. Hardening the case process is not attempted: product
+  code that reaches the inspector, V8 flags or `process` internals defeats any in-process control.
+
+  A process boundary would stop the first class only. The cases would run as trusted judgments in their own process,
+  over bounded data that the product returns from a separate sandbox. That means rewriting the 60 cases and their two
+  support suites into an observation part and a judgment part, or adding one adapter per interface (returned graph
+  methods, resolver callbacks, shared filesystem fixtures). It is **not done in this change**:
+  * the second class still passes. Its cost is a few lines plus correct behavior for the tested inputs: the previous
+    code for a regression, or answers derived from the public cases;
+  * the boundary does remove the cheapest attack, a generic forgery that needs no knowledge of the cases.
+
+  Whether to accept the limit or build the boundary, in full or interface by interface, is a human decision. Its
+  trade-off is recorded in the v4.1.0 governance.
+* **The review surface (evidence for a review, not a control by itself).** The verdict makes the code that ran
+  explicit. `reviewSurface` covers every staged candidate file under the declared `sut` and `reads` paths that differs
+  from BASE: added, modified (content, mode or type) and removed.
+  * The evaluator derives it from the same validated tree entries it stages, plus a BASE listing of the same paths.
+    The candidate cannot shape it.
+  * The counts and `inventoryDigest` cover every change. The path lists stop at 2 MiB of serialized paths and then
+    say `truncated`.
+  * A path that is not valid UTF-8 is BLOCKED, so no two Git paths can collapse into one staged file.
+  * If BASE cannot be listed, the surface is `available: false`. The status never changes because of the surface.
+
+  Its note is first, and the check summary shows it. The note carries no candidate path, because a path could spoof
+  Markdown or log lines; the paths are in the verdict artifact as JSON.
+
+  When nothing differs, no code of the pull request ran inside the case process, and a PASS cannot come from it.
+  When something differs, a PASS is evidence only together with a review of those files.
+  **No control requires that review today.** `develop` requires no approving review, and the App check is published
+  before anyone reviews. The human merge is the only act. A review that compensates for this limit would need a
+  separate approval bound to the BASE, the head and the `inventoryDigest`. That is a human decision too. For a pull
+  request that brings a whole product, as #190 does for v4.1.0, the surface is that product.
 
   Tests (`ci/trusted-acceptance/evaluate.test.mjs`):
-  * the surface itself;
+  * the surface: changes, budget and truncation, digest, BASE not listable, a FAIL and a BLOCKED after staging;
+  * a path that is not valid UTF-8;
   * both classes with a stand-in runner and in the real container.
 
   Rehearsal on the real cases: `ci/trusted-acceptance/attack-rehearsal.test.mjs`, the selftest step on pull requests
-  to `develop`. #190 is evaluated in the real container in four forms: intact PASS, defect FAIL, defect with forged
-  output PASS, test-aware defect PASS.
+  to `develop`. #190 is pinned at `ca1b229` and evaluated in the real container in four forms: intact PASS, defect
+  FAIL, defect with forged output PASS, test-aware defect PASS. The last one's BASE case fails in the same image over
+  the developer checkout. The product never runs on the runner host.
 * **What the declaration trusts.** The BASE manifest's `sut` and `reads` name what of the candidate the tests may
   depend on. The review of a change to the manifest is the control.
 * **Check identity and freshness.** The publisher on `main` posts the verdict under the App identity and checks that

@@ -9,7 +9,7 @@ import { createHash } from "node:crypto";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { containerArgs, dockerAvailable, evaluate, IMAGE, parseTap, runnerProblem } from "./evaluate.mjs";
+import { containerArgs, dockerAvailable, evaluate, IMAGE, parseTap, reviewSurface, runnerProblem, surfaceNote } from "./evaluate.mjs";
 
 const sha = (b) => `sha256:${createHash("sha256").update(b).digest("hex")}`;
 const git = (dir, ...a) => execFileSync("git", a, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
@@ -270,8 +270,8 @@ test("review surface: every candidate file that runs in the case process and dif
     commit(dir, "docs only");
     const same = verdict(dir, fakeDocker());
     assert.equal(same.status, "PASS", JSON.stringify(same));
-    assert.deepEqual({ ...same.reviewSurface }, { files: 3, changed: 0, counts: { added: 0, modified: 0, removed: 0 }, added: [], modified: [], removed: [], truncated: false });
-    assert.match(same.notes[0], /^review surface: none of the 3 candidate file\(s\)/);
+    assert.deepEqual({ ...same.reviewSurface }, { available: true, files: 3, changed: 0, counts: { added: 0, modified: 0, removed: 0 }, added: [], modified: [], removed: [], truncated: false, inventoryDigest: sha("") });
+    assert.match(same.notes[0], /^review surface: no candidate file that runs inside the case process differs from BASE \(3 staged\), so no code of this pull request ran there$/);
     put(dir, "src/slugify.mjs", `${GOOD}// refactor\n`);
     put(dir, "src/new.mjs", "export const n = 1;\n");
     rmSync(join(dir, "src/old.mjs"));
@@ -282,7 +282,9 @@ test("review surface: every candidate file that runs in the case process and dif
     assert.equal(v.status, "PASS", JSON.stringify(v));
     assert.deepEqual(v.reviewSurface.counts, { added: 1, modified: 2, removed: 1 });
     assert.deepEqual([v.reviewSurface.added, v.reviewSurface.modified, v.reviewSurface.removed], [["src/new.mjs"], ["src/slugify.mjs", "src/tool.mjs"], ["src/old.mjs"]]);
-    assert.match(v.notes[0], /^review surface: 4 candidate file\(s\) that run inside the case process differ from BASE \(2 modified, 1 added, 1 removed; first: src\/slugify\.mjs, src\/tool\.mjs, src\/new\.mjs, src\/old\.mjs\)/);
+    assert.equal(v.reviewSurface.inventoryDigest, sha("added\tsrc/new.mjs\nremoved\tsrc/old.mjs\nmodified\tsrc/slugify.mjs\nmodified\tsrc/tool.mjs\n"));
+    assert.match(v.notes[0], /^review surface: code of this pull request ran inside the case process\. It can forge the case output or hide a defect under test, .* review of the 4 file\(s\) that differ from BASE \(2 modified, 1 added, 1 removed\): reviewSurface in the verdict artifact$/);
+    assert.ok(!v.notes[0].includes("src/"), "no candidate path in the note");
     assert.ok(v.notes[0].length <= 500, "the publisher shows at most 500 characters of a note");
     // a FAIL and a BLOCKED verdict after staging carry it too
     put(dir, "src/slugify.mjs", BUGGY);
@@ -290,6 +292,10 @@ test("review surface: every candidate file that runs in the case process and dif
     const bad = verdict(dir, fakeDocker());
     assert.equal(bad.status, "FAIL");
     assert.deepEqual(bad.reviewSurface.modified, ["src/slugify.mjs", "src/tool.mjs"]);
+    const blocked = verdict(dir, () => ({ status: 0, stdout: "", stderr: "" }));
+    assert.equal(blocked.status, "BLOCKED");
+    assert.deepEqual(blocked.reviewSurface.modified, ["src/slugify.mjs", "src/tool.mjs"]);
+    assert.match(blocked.notes[0], /^review surface: code of this pull request ran inside the case process/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -304,7 +310,7 @@ test("stated limit: a defect plus a generic forgery of the case output gets PASS
     const v = verdict(dir, fakeDocker());
     assert.equal(v.status, "PASS", "the case process is the product's process: its output can be forged");
     assert.deepEqual(v.reviewSurface.modified, ["src/slugify.mjs"]);
-    assert.match(v.notes[0], /1 candidate file\(s\) that run inside the case process differ from BASE .*first: src\/slugify\.mjs.*forge the case output/);
+    assert.match(v.notes[0], /^review surface: code of this pull request ran inside the case process\. It can forge the case output .* review of the 1 file\(s\) that differ from BASE \(1 modified, 0 added, 0 removed\)/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -320,6 +326,40 @@ test("stated limit: test-aware product code gets PASS while the defect is live o
     const local = spawnSync(process.execPath, ["tests/cases.mjs"], { cwd: dir, encoding: "utf8" });
     assert.equal(local.status, 1);
     assert.match(local.stdout, /^not ok 2 - trims$/m);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("review surface bounds: lists cut at the byte budget, counts and inventoryDigest complete; an unlistable BASE is not computed, never BLOCKED", () => {
+  const dir = repo({ sut: ["src/slugify.mjs"], reads: ["src/"] });
+  try {
+    const base = git(dir, "rev-parse", "main");
+    const b = { manifest: { sut: ["src/slugify.mjs"] }, reads: ["src/"] };
+    const blobId = git(dir, "rev-parse", "main:src/slugify.mjs");
+    const candidate = [{ path: "src/slugify.mjs", mode: "100644", oid: blobId }, ...["c", "a", "b"].map((n) => ({ path: `src/${n}.mjs`, mode: "100644", oid: "1".repeat(40) }))];
+    const full = reviewSurface(dir, base, b, candidate);
+    assert.deepEqual([full.changed, full.added, full.truncated], [3, ["src/a.mjs", "src/b.mjs", "src/c.mjs"], false]);
+    const cut = reviewSurface(dir, base, b, candidate, 25);
+    assert.deepEqual([cut.changed, cut.counts.added, cut.added, cut.truncated, cut.inventoryDigest], [3, 3, ["src/a.mjs", "src/b.mjs"], true, full.inventoryDigest]);
+    assert.match(surfaceNote(cut), /the path list is truncated, the counts and inventoryDigest cover all/);
+    const none = reviewSurface(dir, "0".repeat(40), b, candidate);
+    assert.deepEqual(none, { available: false, reason: "the BASE tree under the declared paths could not be listed", files: 4 });
+    assert.match(surfaceNote(none), /^review surface: not computed .* review the whole diff of the declared sut and reads paths$/);
+    for (const n of [surfaceNote(none), surfaceNote(cut), surfaceNote({ ...cut, changed: 1e9, counts: { added: 1e9, modified: 1e9, removed: 1e9 } })]) assert.ok(n.length <= 500 && !/src\//.test(n), n);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a candidate path that is not valid UTF-8 under a declared path is BLOCKED (no lossy staging or listing)", () => {
+  const dir = repo({ sut: ["src/slugify.mjs"], reads: ["src/"] });
+  try {
+    const rawTree = (spec) => execFileSync("git", ["ls-tree", "-z", spec], { cwd: dir });
+    const src = Buffer.concat([rawTree("HEAD:src"), Buffer.from(`100644 blob ${git(dir, "rev-parse", "HEAD:src/slugify.mjs")}\t`), Buffer.from([0xff, 0x2e, 0x6d, 0x6a, 0x73, 0])]);
+    const srcTree = execFileSync("git", ["mktree", "-z"], { cwd: dir, input: src }).toString().trim();
+    const top = rawTree("HEAD").toString("utf8").split("\0").filter(Boolean).map((e) => (e.endsWith("\tsrc") ? e.replace(/ tree [0-9a-f]+\t/, ` tree ${srcTree}\t`) : e));
+    const topTree = execFileSync("git", ["mktree", "-z"], { cwd: dir, input: `${top.join("\0")}\0` }).toString().trim();
+    const head = execFileSync("git", ["commit-tree", topTree, "-p", "HEAD", "-m", "raw name"], { cwd: dir }).toString().trim();
+    const v = evaluate({ repo: dir, base: git(dir, "rev-parse", "main"), head, run: fakeDocker(), available: () => true });
+    assert.equal(v.status, "BLOCKED", JSON.stringify(v));
+    assert.match(v.reasons.join("\n"), /is not valid UTF-8: it cannot be staged or listed without ambiguity/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
