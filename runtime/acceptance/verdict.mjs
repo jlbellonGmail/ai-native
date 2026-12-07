@@ -150,6 +150,19 @@ export function deriveClosure({ repo, base = null, head, slugs, closureDir, run,
     const src = pinned ? base : head;
     // deleting a REQUIRED feature (its spec or plan) stays BLOCKED with no human path, pinned or not (R5-1, R5-7)
     if (pinned && (read(`specs/${slug}/acceptance/plan.json`).text === undefined || read(`specs/${slug}/spec.md`).text === undefined)) { features.push({ slug, classification: "REQUIRED", status: "BLOCKED", pinned, reasons: ["the candidate deletes the spec or plan of a REQUIRED feature established at BASE"] }); continue; }
+    // the candidate's own spec, plan and contract must still be coherent, as r3 required of every head: the BASE cases
+    // run, but a head that adds a criterion its plan does not cover is BLOCKED, never merged on the old plan (Codex
+    // pre-merge review of 6b77785). Parsed and validated only; nothing of the head runs here.
+    if (pinned) {
+      const headPlan = asJson(read(`specs/${slug}/acceptance/plan.json`));
+      const headCls = classifyFeature({ slug, specText: read(`specs/${slug}/spec.md`).text ?? "", legacySlugs: Array.isArray(cutoff?.slugs) ? cutoff.slugs : [] });
+      const headVc = contract && !contract.__invalid ? validateContract(contract) : { ok: false, errors: ["no valid validation contract at the head SHA"], runners: new Map() };
+      const headProblems = headCls.kind !== "REQUIRED" ? [`the head spec of ${slug}, established at BASE as REQUIRED, is not a REQUIRED feature: ${headCls.reasons?.[0] ?? headCls.kind}`]
+        : !headVc.ok ? headVc.errors.slice(0, 5)
+          : !headPlan || headPlan.__invalid ? ["no valid acceptance plan at the head SHA"]
+            : validatePlan(headPlan, { spec: headCls.parsed, runners: headVc.runners, readFile: (rel) => gitBytes(repo, head, rel) }).errors.slice(0, 10);
+      if (headProblems.length) { features.push({ slug, classification: "REQUIRED", status: "BLOCKED", pinned, reasons: headProblems.map((e) => `head plan: ${e}`) }); continue; }
+    }
     const plan = asJson(gitBlob(repo, src, `specs/${slug}/acceptance/plan.json`));
     const ruleContract = pinned ? pinnedBase.contract : contract;
     const vc = ruleContract && !ruleContract.__invalid ? validateContract(ruleContract) : { ok: false, errors: [`no valid validation contract at the ${pinned ? "BASE" : "head"} SHA`], runners: new Map() };

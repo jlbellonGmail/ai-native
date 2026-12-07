@@ -345,6 +345,8 @@ export function caseDefinitionFindings({ changed, baseContract, headContract, es
   if (paths.length > 20) out.push({ kind: "CASE_DEFINITION_CHANGED", detail: `${paths.length - 20} more changed path(s) under the pinned case root` });
   if (JSON.stringify(bp) !== JSON.stringify(hp)) out.push({ kind: "CASE_DEFINITION_CHANGED", detail: "acceptance/validation-contract.json: casePinning differs from BASE" });
   if (bp) for (const s of establishedAtBase) if (changed.includes(`specs/${s}/acceptance/plan.json`)) out.push({ kind: "CASE_DEFINITION_CHANGED", slug: s, detail: `specs/${s}/acceptance/plan.json: the plan of a BASE-pinned feature (a pinned closure runs the BASE plan)` });
+  // the spec too: a pinned closure judges the BASE spec, so a changed criterion is not proven by this verdict
+  if (bp) for (const s of establishedAtBase) if (changed.includes(`specs/${s}/spec.md`)) out.push({ kind: "CASE_DEFINITION_CHANGED", slug: s, detail: `specs/${s}/spec.md: the spec of a BASE-pinned feature (a pinned closure judges the BASE spec; a changed criterion is proven only when it becomes the BASE)` });
   return out;
 }
 

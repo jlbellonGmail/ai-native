@@ -13,7 +13,7 @@ import { analyze } from "./verdict.mjs";
 import { closureRun } from "./ci-closure.mjs";
 import * as CP from "./case-pinning.mjs";
 import { validateContract } from "./contract.mjs";
-import { makeConsumer, git, put, BUGGY_SRC, GOOD_SRC, CONTRACT, SLUG, buildPlan, sha } from "./acceptance.fixture.mjs";
+import { makeConsumer, git, put, BUGGY_SRC, GOOD_SRC, CONTRACT, SLUG, SPEC, buildPlan, sha } from "./acceptance.fixture.mjs";
 
 const PINNING = { root: "tests", manifest: "tests/manifest.json", loader: "ai-native-case-loader/1" };
 const HELPER = `export const results = [];
@@ -578,4 +578,24 @@ test("R-1 (Codex 79b8f00): the closure job runs the BASE producer and loader whe
   assert.match(job, /git archive "origin\/\$\{BASE_REF\}" \| tar -x -C "\$tools"/);
   assert.match(job, /\[ -f "\$tools\/runtime\/acceptance\/ci-closure\.mjs" \] && \[ -f "\$tools\/runtime\/acceptance\/case-loader\.mjs" \] && producer="\$tools\/runtime\/acceptance\/ci-closure\.mjs"/);
   assert.match(job, /node "\$producer" --project \. --base "origin\/\$\{BASE_REF\}" --out acceptance-closure/);
+});
+
+// ---- Codex pre-merge review of 6b77785 ------------------------------------------------------------------------------
+
+test("R-1 (Codex 6b77785): a head spec with a criterion its plan does not cover is BLOCKED; a coherent spec change is a finding", async () => {
+  const dir = pinnedConsumer();
+  try {
+    // r3 behavior kept: the BASE cases run, but the candidate's own spec/plan must be coherent
+    put(dir, `specs/${SLUG}/spec.md`, SPEC.replace("- AC-2 (RF-2): a non-string input is rejected.\n", "- AC-2 (RF-2): a non-string input is rejected.\n- AC-3 (RF-1): an empty title is rejected.\n"));
+    commit(dir, "add AC-3 without a case");
+    const v = await verdictOf(dir);
+    assert.equal(v.status, "BLOCKED", JSON.stringify(v.closure));
+    assert.equal(feature(v).status, "BLOCKED");
+    assert.match(feature(v).reasons.join("\n"), /^head plan: .*AC-3/m);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+
+  // a spec edit that keeps every criterion covered is not BLOCKED, and the human is told the BASE spec was judged
+  const f = CP.caseDefinitionFindings({ changed: [`specs/${SLUG}/spec.md`], baseContract: CONTRACT_PINNED, headContract: CONTRACT_PINNED, establishedAtBase: [SLUG] });
+  assert.deepEqual(f.map((x) => [x.kind, x.slug]), [["CASE_DEFINITION_CHANGED", SLUG]]);
+  assert.match(f[0].detail, /judges the BASE spec/);
 });
