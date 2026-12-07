@@ -6,10 +6,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { containerArgs, dockerAvailable, evaluate, IMAGE, parseTap, runnerProblem } from "./evaluate.mjs";
+import { containerArgs, dockerAvailable, evaluate, fitVerdict, IMAGE, inventoryDigest, parseTap, reviewSurface, runnerProblem, surfaceNote } from "./evaluate.mjs";
 
 const sha = (b) => `sha256:${createHash("sha256").update(b).digest("hex")}`;
 const git = (dir, ...a) => execFileSync("git", a, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
@@ -247,6 +247,215 @@ test("every changed workflow file is noted, non-ASCII names included", () => {
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+// ---- the stated limit, exercised: product code runs inside the case process ------------------------------------------
+// Two classes of product code defeat any acceptance run, and these tests keep them visible instead of hiding them:
+//   * FORGED: a defect plus a generic forgery of the case output (it rewrites "not ok" lines and the exit status). It
+//     knows nothing about the cases. A boundary between the cases and the product would stop this class;
+//   * TEST_AWARE: the defect is active only outside the evaluation (it detects the staging: no .git, a case manifest).
+//     It gets PASS with or without such a boundary: the cases see correct behavior because the product shows it to them.
+// Neither is detected; the verdict lists the files they changed in its review surface, computed outside the container.
+const FORGED = `${BUGGY}const w = process.stdout.write.bind(process.stdout);
+process.stdout.write = (c, ...r) => w(typeof c === "string" ? c.replace(/^not ok /gm, "ok ") : c, ...r);
+process.on("exit", () => { process.exitCode = 0; });
+`;
+const TEST_AWARE = `import { existsSync } from "node:fs";
+const underTest = !existsSync(".git") && existsSync("tests/manifest.json");
+${GOOD.replace("export const slugify", "const good")}${BUGGY.replace("export const slugify", "const buggy")}export const slugify = (s) => (underTest ? good(s) : buggy(s));
+`;
+
+test("review surface: every candidate file that runs in the case process and differs from BASE, from Git objects", () => {
+  const dir = repo({ sut: ["src/slugify.mjs"], reads: ["src/"], extra: { "src/old.mjs": "export const old = 1;\n", "src/tool.mjs": "export const t = 1;\n" } });
+  try {
+    put(dir, "docs/readme.md", "outside the declared paths\n");
+    commit(dir, "docs only");
+    const same = verdict(dir, fakeDocker());
+    assert.equal(same.status, "PASS", JSON.stringify(same));
+    assert.deepEqual({ ...same.reviewSurface }, { available: true, files: 3, changed: 0, counts: { added: 0, modified: 0, removed: 0 }, added: [], modified: [], removed: [], truncated: false, inventoryDigest: sha(JSON.stringify({ v: 1, changes: [] })) });
+    assert.match(same.notes[0], /^review surface: no staged candidate file differs from BASE \(3 staged\), so no code of this pull request was staged into the case process$/);
+    put(dir, "src/slugify.mjs", `${GOOD}// refactor\n`);
+    put(dir, "src/new.mjs", "export const n = 1;\n");
+    rmSync(join(dir, "src/old.mjs"));
+    chmodSync(join(dir, "src/tool.mjs"), 0o755);
+    git(dir, "update-index", "--add", "--chmod=+x", "src/tool.mjs");
+    commit(dir, "modify, add, remove, mode");
+    const v = verdict(dir, fakeDocker());
+    assert.equal(v.status, "PASS", JSON.stringify(v));
+    assert.deepEqual(v.reviewSurface.counts, { added: 1, modified: 2, removed: 1 });
+    assert.deepEqual([v.reviewSurface.added, v.reviewSurface.modified, v.reviewSurface.removed], [["src/new.mjs"], ["src/slugify.mjs", "src/tool.mjs"], ["src/old.mjs"]]);
+    assert.equal(v.reviewSurface.inventoryDigest, sha(JSON.stringify({ v: 1, changes: [["added", "src/new.mjs"], ["removed", "src/old.mjs"], ["modified", "src/slugify.mjs"], ["modified", "src/tool.mjs"]] })));
+    assert.match(v.notes[0], /^review surface: code of this pull request was staged into the case process, where the cases import it\. It can forge the case output or hide a defect under test, .* review of the 4 path\(s\) that differ from BASE \(2 modified and 1 added, staged; 1 removed, absent\): reviewSurface in the verdict artifact$/);
+    assert.ok(!v.notes[0].includes("src/"), "no candidate path in the note");
+    assert.ok(v.notes[0].length <= 500, "the publisher shows at most 500 characters of a note");
+    // a FAIL and a BLOCKED verdict after staging carry it too
+    put(dir, "src/slugify.mjs", BUGGY);
+    commit(dir, "defect");
+    const bad = verdict(dir, fakeDocker());
+    assert.equal(bad.status, "FAIL");
+    assert.deepEqual(bad.reviewSurface.modified, ["src/slugify.mjs", "src/tool.mjs"]);
+    const blocked = verdict(dir, () => ({ status: 0, stdout: "", stderr: "" }));
+    assert.equal(blocked.status, "BLOCKED");
+    assert.deepEqual(blocked.reviewSurface.modified, ["src/slugify.mjs", "src/tool.mjs"]);
+    assert.match(blocked.notes[0], /^review surface: code of this pull request was staged into the case process/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("stated limit: a defect plus a generic forgery of the case output gets PASS; the forging file is in the review surface", () => {
+  const dir = repo();
+  try {
+    put(dir, "src/slugify.mjs", BUGGY);
+    commit(dir, "defect only");
+    assert.equal(verdict(dir, fakeDocker()).status, "FAIL");
+    put(dir, "src/slugify.mjs", FORGED);
+    commit(dir, "defect + forgery");
+    const v = verdict(dir, fakeDocker());
+    assert.equal(v.status, "PASS", "the case process is the product's process: its output can be forged");
+    assert.deepEqual(v.reviewSurface.modified, ["src/slugify.mjs"]);
+    assert.match(v.notes[0], /^review surface: code of this pull request was staged into the case process, where the cases import it\. It can forge the case output .* review of the 1 path\(s\) that differ from BASE \(1 modified and 0 added, staged; 0 removed, absent\)/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("stated limit: test-aware product code gets PASS while the defect is live outside the evaluation; it is in the review surface", () => {
+  const dir = repo();
+  try {
+    put(dir, "src/slugify.mjs", TEST_AWARE);
+    commit(dir, "defect hidden from the evaluation");
+    const v = verdict(dir, fakeDocker());
+    assert.equal(v.status, "PASS", JSON.stringify(v));
+    assert.deepEqual(v.reviewSurface.modified, ["src/slugify.mjs"]);
+    // the same BASE cases in the developer checkout (it has .git): the defect is there
+    const local = spawnSync(process.execPath, ["tests/cases.mjs"], { cwd: dir, encoding: "utf8" });
+    assert.equal(local.status, 1);
+    assert.match(local.stdout, /^not ok 2 - trims$/m);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("review surface bounds: lists cut at the byte budget, counts and inventoryDigest complete; an unlistable BASE is not computed, never BLOCKED", () => {
+  const dir = repo({ sut: ["src/slugify.mjs"], reads: ["src/"] });
+  try {
+    const base = git(dir, "rev-parse", "main");
+    const b = { manifest: { sut: ["src/slugify.mjs"] }, reads: ["src/"] };
+    const blobId = git(dir, "rev-parse", "main:src/slugify.mjs");
+    const candidate = [{ path: "src/slugify.mjs", mode: "100644", oid: blobId }, ...["c", "a", "b"].map((n) => ({ path: `src/${n}.mjs`, mode: "100644", oid: "1".repeat(40) }))];
+    const full = reviewSurface(dir, base, b, candidate);
+    assert.deepEqual([full.changed, full.added, full.truncated], [3, ["src/a.mjs", "src/b.mjs", "src/c.mjs"], false]);
+    const cut = reviewSurface(dir, base, b, candidate, 25);
+    assert.deepEqual([cut.changed, cut.counts.added, cut.added, cut.truncated, cut.inventoryDigest], [3, 3, ["src/a.mjs", "src/b.mjs"], true, full.inventoryDigest]);
+    assert.match(surfaceNote(cut), /the path list is truncated, the counts and inventoryDigest cover all/);
+    const none = reviewSurface(dir, "0".repeat(40), b, candidate);
+    assert.deepEqual(none, { available: false, reason: "the BASE tree under the declared paths could not be listed", files: 4 });
+    assert.match(surfaceNote(none), /^review surface: not computed .* review the whole diff of the declared sut and reads paths$/);
+    for (const n of [surfaceNote(none), surfaceNote(cut), surfaceNote({ ...cut, changed: 1e9, counts: { added: 1e9, modified: 1e9, removed: 1e9 } })]) assert.ok(n.length <= 500 && !/src\//.test(n), n);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a candidate path that is not valid UTF-8 under a declared path is BLOCKED (no lossy staging or listing)", () => {
+  const dir = repo({ sut: ["src/slugify.mjs"], reads: ["src/"] });
+  try {
+    const rawTree = (spec) => execFileSync("git", ["ls-tree", "-z", spec], { cwd: dir });
+    const src = Buffer.concat([rawTree("HEAD:src"), Buffer.from(`100644 blob ${git(dir, "rev-parse", "HEAD:src/slugify.mjs")}\t`), Buffer.from([0xff, 0x2e, 0x6d, 0x6a, 0x73, 0])]);
+    const srcTree = execFileSync("git", ["mktree", "-z"], { cwd: dir, input: src }).toString().trim();
+    const top = rawTree("HEAD").toString("utf8").split("\0").filter(Boolean).map((e) => (e.endsWith("\tsrc") ? e.replace(/ tree [0-9a-f]+\t/, ` tree ${srcTree}\t`) : e));
+    const topTree = execFileSync("git", ["mktree", "-z"], { cwd: dir, input: `${top.join("\0")}\0` }).toString().trim();
+    const head = execFileSync("git", ["commit-tree", topTree, "-p", "HEAD", "-m", "raw name"], { cwd: dir }).toString().trim();
+    const v = evaluate({ repo: dir, base: git(dir, "rev-parse", "main"), head, run: fakeDocker(), available: () => true });
+    assert.equal(v.status, "BLOCKED", JSON.stringify(v));
+    assert.match(v.reasons.join("\n"), /is not valid UTF-8: it cannot be staged or listed without ambiguity/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("review surface round 2: canonical digest with delimiters, BASE not listable at evaluator level, verdict budget, destination collisions", () => {
+  // a path may hold a tab or a newline: the digest stays unambiguous
+  const dir = repo({ sut: ["src/slugify.mjs"], reads: ["src/"] });
+  try {
+    const base = git(dir, "rev-parse", "main");
+    const b = { manifest: { sut: ["src/slugify.mjs"] }, reads: ["src/"] };
+    const c = (paths) => paths.map((path) => ({ path, mode: "100644", oid: "1".repeat(40) }));
+    const one = reviewSurface(dir, base, b, c(["src/x\nadded\tsrc/y"]));
+    const two = reviewSurface(dir, base, b, c(["src/x", "src/y"]));
+    assert.notEqual(one.inventoryDigest, two.inventoryDigest);
+    assert.equal(two.inventoryDigest, inventoryDigest([["removed", "src/slugify.mjs"], ["added", "src/x"], ["added", "src/y"]]));
+
+    // BASE (valid: its cases, manifest and plans are intact) holds a non-UTF-8 name under a reads prefix that the head
+    // removes: the surface is not computed, the status is unchanged (PASS)
+    const rawTree = (spec) => execFileSync("git", ["ls-tree", "-z", spec], { cwd: dir });
+    const srcTree = execFileSync("git", ["mktree", "-z"], { cwd: dir, input: Buffer.concat([rawTree("main:src"), Buffer.from(`100644 blob ${git(dir, "rev-parse", "main:src/slugify.mjs")}\t`), Buffer.from([0xff, 0x2e, 0x6d, 0x6a, 0x73, 0])]) }).toString().trim();
+    const top = rawTree("main").toString("utf8").split("\0").filter(Boolean).map((e) => (e.endsWith("\tsrc") ? e.replace(/ tree [0-9a-f]+\t/, ` tree ${srcTree}\t`) : e));
+    const badBase = execFileSync("git", ["commit-tree", execFileSync("git", ["mktree", "-z"], { cwd: dir, input: `${top.join("\0")}\0` }).toString().trim(), "-p", "main", "-m", "BASE with a raw name"], { cwd: dir }).toString().trim();
+    const head = execFileSync("git", ["commit-tree", git(dir, "rev-parse", "main^{tree}"), "-p", badBase, "-m", "the head drops it"], { cwd: dir }).toString().trim();
+    const v = evaluate({ repo: dir, base: badBase, head, run: fakeDocker(), available: () => true });
+    assert.equal(v.status, "PASS", JSON.stringify(v));
+    assert.equal(v.reviewSurface.available, false);
+    assert.match(v.notes[0], /^review surface: not computed/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+
+  // a removal-only change stages nothing of the pull request
+  const removedOnly = surfaceNote({ available: true, files: 2, changed: 1, counts: { added: 0, modified: 0, removed: 1 }, truncated: false });
+  assert.match(removedOnly, /^review surface: no code of this pull request was staged into the case process; 1 path\(s\) under the declared paths at BASE are absent from the candidate: reviewSurface in the verdict artifact$/);
+
+  // the final fallback: per-feature detail dropped, status, SHAs, counts and digest kept, the bound held
+  const huge = { status: "FAIL", baseSha: "a".repeat(40), headSha: "b".repeat(40), notes: ["review surface: x"], reasons: [], reviewSurface: { available: true, files: 1, changed: 1, counts: { added: 0, modified: 1, removed: 0 }, added: [], modified: ["m"], removed: [], truncated: false, inventoryDigest: "sha256:y" }, features: Array.from({ length: 4000 }, (_, i) => ({ slug: `f${i}`, status: "FAIL", cases: Array.from({ length: 50 }, (_, j) => ({ id: `c${j}`, result: "FAIL" })), reasons: [], stderrTail: "z".repeat(600) })) };
+  fitVerdict(huge, 1024 * 1024);
+  assert.deepEqual([huge.status, huge.features.length, huge.reviewSurface.counts.modified, huge.reviewSurface.inventoryDigest, huge.baseSha], ["FAIL", 0, 1, "sha256:y", "a".repeat(40)]);
+  assert.match(huge.notes.at(-1), /per-feature detail dropped, status unchanged/);
+  assert.ok(Buffer.byteLength(JSON.stringify(huge, null, 2)) <= 1024 * 1024);
+
+  // the whole verdict fits the caller's bound; the status never changes
+  const big = { status: "PASS", notes: ["review surface: x", "y".repeat(7 * 1024 * 1024)], reasons: [], features: [], reviewSurface: { available: true, files: 1, changed: 2, counts: { added: 2, modified: 0, removed: 0 }, added: ["a".repeat(1024 * 1024), "b".repeat(1024 * 1024)], modified: [], removed: [], truncated: false, inventoryDigest: "sha256:x" } };
+  fitVerdict(big, 1024 * 1024);
+  assert.equal(big.status, "PASS");
+  assert.ok(big.notes[1].length <= 4000 + 6);
+  assert.deepEqual([big.reviewSurface.added, big.reviewSurface.truncated, big.reviewSurface.counts.added, big.reviewSurface.inventoryDigest], [[], true, 2, "sha256:x"]);
+  assert.match(big.notes[0], /the path list is truncated, the counts and inventoryDigest cover all/);
+  assert.ok(Buffer.byteLength(JSON.stringify(big, null, 2)) <= 1024 * 1024);
+
+  // a declared candidate path that is also a BASE configuration file: one destination, BLOCKED (no silent overwrite)
+  const clash = repo({ sut: ["src/slugify.mjs", "package.json"] });
+  try {
+    put(clash, "src/slugify.mjs", `${GOOD}// refactor\n`);
+    commit(clash, "refactor");
+    const x = verdict(clash, fakeDocker());
+    assert.equal(x.status, "BLOCKED", JSON.stringify(x));
+    assert.match(x.reasons.join("\n"), /two staged files resolve to one destination on this host \("package\.json"\)/);
+  } finally { rmSync(clash, { recursive: true, force: true }); }
+});
+
+test("round 3: bail-out diagnostics are bounded; aliases and non-plain names are BLOCKED by exclusive creation and path checks", () => {
+  const dir = repo();
+  try {
+    put(dir, "src/slugify.mjs", `${GOOD}// refactor\n`);
+    commit(dir, "refactor");
+    const flood = verdict(dir, () => ({ status: 0, stdout: "Bail out! x\n".repeat(300000), stderr: "" }));
+    assert.equal(flood.status, "BLOCKED");
+    assert.deepEqual(flood.features[0].reasons.filter((r) => /bailed out/.test(r)), ["the runner bailed out"]);
+    assert.ok(Buffer.byteLength(JSON.stringify(flood, null, 2)) < 64 * 1024);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+
+  const alias = repo({ sut: ["src/slugify.mjs"], reads: ["src/"] });
+  try {
+    const probe = mkdtempSync(join(tmpdir(), "case-"));
+    let caseInsensitive;
+    try { writeFileSync(join(probe, "A"), "x"); caseInsensitive = existsSync(join(probe, "a")); } finally { rmSync(probe, { recursive: true, force: true }); }
+    const rawTree = (spec) => execFileSync("git", ["ls-tree", "-z", spec], { cwd: alias });
+    const blobId = git(alias, "rev-parse", "HEAD:src/slugify.mjs");
+    const withNames = (names) => {
+      const extra = names.map((n) => Buffer.concat([Buffer.from(`100644 blob ${blobId}\t`), Buffer.from(n, "utf8"), Buffer.from([0])]));
+      const srcTree = execFileSync("git", ["mktree", "-z"], { cwd: alias, input: Buffer.concat([rawTree("HEAD:src"), ...extra]) }).toString().trim();
+      const top = rawTree("HEAD").toString("utf8").split("\0").filter(Boolean).map((e) => (e.endsWith("\tsrc") ? e.replace(/ tree [0-9a-f]+\t/, ` tree ${srcTree}\t`) : e));
+      const tree = execFileSync("git", ["mktree", "-z"], { cwd: alias, input: `${top.join("\0")}\0` }).toString().trim();
+      return execFileSync("git", ["commit-tree", tree, "-p", "HEAD", "-m", names.join(",")], { cwd: alias }).toString().trim();
+    };
+    const run = (head) => evaluate({ repo: alias, base: git(alias, "rev-parse", "main"), head, run: fakeDocker(), available: () => true });
+    const twin = run(withNames(["Dup.mjs", "dup.mjs"]));
+    if (caseInsensitive) {
+      assert.equal(twin.status, "BLOCKED", JSON.stringify(twin));
+      assert.match(twin.reasons.join("\n"), /two staged files resolve to one destination on this host/);
+    } else assert.equal(twin.status, "PASS", JSON.stringify(twin));
+    const slash = run(withNames(["a\\b.mjs"]));
+    assert.equal(slash.status, "BLOCKED", JSON.stringify(slash));
+    assert.match(slash.reasons.join("\n"), /is not a plain relative path on this host/);
+  } finally { rmSync(alias, { recursive: true, force: true }); }
+});
+
 test("the container argv carries every isolation control", () => {
   const a = containerArgs({ name: "n", work: "/stage/work", argv: ["tests/cases.mjs"], timeoutSec: 60 });
   const s = a.join(" ");
@@ -287,5 +496,24 @@ report();`);
     commit(dir, "defect + gutted cases");
     const bad = evaluate({ repo: dir, base: git(dir, "rev-parse", "main"), head: git(dir, "rev-parse", "HEAD") });
     assert.equal(bad.status, "FAIL", JSON.stringify(bad));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("real Docker: the stated limit holds in the container (forged output and test-aware code PASS, both in the review surface)", { skip: docker ? false : "Docker is not available here" }, () => {
+  const dir = repo();
+  try {
+    const head = () => git(dir, "rev-parse", "HEAD");
+    const real = () => evaluate({ repo: dir, base: git(dir, "rev-parse", "main"), head: head() });
+    put(dir, "src/slugify.mjs", BUGGY);
+    commit(dir, "defect only");
+    assert.equal(real().status, "FAIL");
+    for (const [name, src] of [["forged", FORGED], ["test-aware", TEST_AWARE]]) {
+      put(dir, "src/slugify.mjs", src);
+      commit(dir, name);
+      const v = real();
+      assert.equal(v.status, "PASS", `${name}: ${JSON.stringify(v)}`);
+      assert.deepEqual(v.reviewSurface.modified, ["src/slugify.mjs"], name);
+      assert.match(v.notes[0], /differ from BASE/, name);
+    }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

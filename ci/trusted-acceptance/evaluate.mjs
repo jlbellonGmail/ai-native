@@ -15,15 +15,18 @@
 // Anything that cannot be built, pinned, verified or run (no Docker, a missing or mismatched BASE file, a symlink or
 // submodule in a staged path, a runner that is not node, a missing case in the output) is BLOCKED, never PASS.
 // Stated limit: the system under test still runs inside the case process (it is what the cases import), so product
-// code can tamper with that process; the human review of the product diff covers it.
+// code can forge the case output, or hide a defect under test. This run detects neither; a process boundary between the
+// cases and the product would stop only the forgery. The verdict therefore lists the review surface: every candidate
+// file staged where the cases import it that differs from BASE, computed here from Git objects, outside the container.
+// It is evidence for a human review, which nothing here enforces; when it is empty, no code of the pull request was staged.
 //
 // node ci/trusted-acceptance/evaluate.mjs --repo <git dir> --base <sha> --head <sha> [--out verdict.json]
 // Only node builtins: this file must not depend on anything the candidate could change.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const IMAGE = "node:24.11.1-bookworm@sha256:9a2ed90cd91b1f3412affe080b62e69b057ba8661d9844e143a6bbd76a23260f";
@@ -47,16 +50,40 @@ function git(repo, args, { text = true, max = LIMITS.output * 4 } = {}) {
   if (r.status !== 0) return null;
   return r.stdout;
 }
-/** Regular blob entries of a tree under the given paths: [{ path, mode }], or BLOCKED on a symlink or submodule. */
-function entries(repo, sha, paths) {
+/**
+ * Every tree entry under the given paths, of any type: [{ path, mode, type, oid }]. The listing is parsed as bytes: a
+ * name that is not valid UTF-8, or that two entries share once decoded, is BLOCKED, because a lossy decoding would let
+ * two Git paths become one staged file and hide one of them (Codex review of eb15a29).
+ */
+function treeEntries(repo, sha, paths) {
   if (!paths.length) return [];
-  const out = git(repo, ["ls-tree", "-r", "-z", "--full-tree", sha, "--", ...paths]);
+  const out = git(repo, ["ls-tree", "-r", "-z", "--full-tree", sha, "--", ...paths], { text: false });
   if (out === null) block(`the tree of ${sha.slice(0, 12)} could not be listed`);
-  return out.split("\0").filter(Boolean).map((e) => {
-    const m = /^(\d+) (\w+) [0-9a-f]+\t(.*)$/s.exec(e);
+  const list = [];
+  const seen = new Set();
+  let start = 0;
+  for (let i = 0; i < out.length; i += 1) {
+    if (out[i] !== 0) continue;
+    const raw = out.subarray(start, i);
+    start = i + 1;
+    const tab = raw.indexOf(9);
+    const m = tab > 0 ? /^(\d+) (\w+) ([0-9a-f]+)$/.exec(raw.subarray(0, tab).toString("latin1")) : null;
     if (!m) block("an unreadable tree entry");
-    if (!(m[2] === "blob" && (m[1] === "100644" || m[1] === "100755"))) block(`${m[3]} at ${sha.slice(0, 12)} is a symlink or submodule: it cannot be staged`);
-    return { path: m[3], mode: m[1] };
+    const name = raw.subarray(tab + 1);
+    const path = name.toString("utf8");
+    if (!name.length || !Buffer.from(path, "utf8").equals(name)) block(`a path at ${sha.slice(0, 12)} is not valid UTF-8: it cannot be staged or listed without ambiguity`);
+    if (seen.has(path)) block(`a path at ${sha.slice(0, 12)} is listed twice`);
+    seen.add(path);
+    list.push({ path, mode: m[1], type: m[2], oid: m[3] });
+  }
+  if (start !== out.length) block("an unreadable tree entry");
+  return list;
+}
+/** Regular blob entries of a tree under the given paths: [{ path, mode, oid }], or BLOCKED on a symlink or submodule. */
+function entries(repo, sha, paths) {
+  return treeEntries(repo, sha, paths).map((e) => {
+    if (!(e.type === "blob" && (e.mode === "100644" || e.mode === "100755"))) block(`${e.path} at ${sha.slice(0, 12)} is a symlink or submodule: it cannot be staged`);
+    return { path: e.path, mode: e.mode, oid: e.oid };
   });
 }
 const blob = (repo, sha, path) => git(repo, ["cat-file", "blob", `${sha}:${path}`], { text: false });
@@ -106,25 +133,125 @@ export function runnerProblem(r, pin) {
   return null;
 }
 
-/** Builds the read-only staging tree. @returns {{ dir, work, staged: string[] }} */
+/** The candidate paths BASE declares (`sut` modules and `reads` prefixes): the only candidate paths that are staged. */
+const declaredPaths = (b) => [...new Set([...b.manifest.sut, ...b.reads.map(prefixOf)])].sort();
+
+/**
+ * sha256 of the canonical inventory: JSON of { v: 1, changes: [[status, path], ...] } sorted by path. JSON keeps a tab
+ * or a newline inside a path unambiguous (Codex review of 11e2c09).
+ */
+export const inventoryDigest = (changes) => sha256(JSON.stringify({ v: 1, changes }));
+/** Serialized bytes the path lists of the review surface may take in the verdict (the caller reads up to 8 MiB). */
+export const SURFACE_BUDGET = 2 * 1024 * 1024;
+/**
+ * The review surface: the candidate files staged into the case process (the declared `sut`/`reads` entries, exactly
+ * as `stage` validated and wrote them) and differ from BASE at the same paths: added, modified (content, mode or type),
+ * removed. It is computed from Git objects, outside the container, so the candidate cannot shape it. The counts and the
+ * `inventoryDigest` (canonical JSON, see `inventoryDigest`) always cover every change; the path
+ * lists stop at `budget` serialized bytes and then say `truncated`. It never changes the verdict status: if BASE cannot
+ * be listed, the surface is `available: false` and its note says so.
+ */
+export function reviewSurface(repo, base, b, candidate, budget = SURFACE_BUDGET) {
+  let o;
+  try {
+    o = new Map(treeEntries(repo, base, declaredPaths(b)).map((e) => [e.path, `${e.mode} ${e.type} ${e.oid}`]));
+  } catch {
+    return { available: false, reason: "the BASE tree under the declared paths could not be listed", files: candidate.length };
+  }
+  const h = new Map(candidate.map((e) => [e.path, `${e.mode} blob ${e.oid}`]));
+  const changes = [];
+  for (const [p, id] of h) if (!o.has(p)) changes.push(["added", p]); else if (o.get(p) !== id) changes.push(["modified", p]);
+  for (const p of o.keys()) if (!h.has(p)) changes.push(["removed", p]);
+  changes.sort((x, y) => (x[1] < y[1] ? -1 : x[1] > y[1] ? 1 : 0));
+  const s = { available: true, files: h.size, changed: changes.length, counts: { added: 0, modified: 0, removed: 0 }, added: [], modified: [], removed: [], truncated: false, inventoryDigest: inventoryDigest(changes) };
+  let used = 0;
+  for (const [k, p] of changes) {
+    s.counts[k] += 1;
+    const cost = Buffer.byteLength(JSON.stringify(p)) + 1;
+    if (!s.truncated && used + cost <= budget) { s[k].push(p); used += cost; } else s.truncated = true;
+  }
+  return s;
+}
+
+/**
+ * The note that states what the verdict means for this candidate. It is the first note (the check summary shows it),
+ * it carries no candidate path (paths could spoof Markdown or log lines; they are in the verdict as JSON) and it starts
+ * with the caveat, so a cut at 500 characters keeps it.
+ */
+export function surfaceNote(s) {
+  if (!s?.available) return "review surface: not computed (the BASE tree under the declared paths could not be listed). Code of this pull request may have been staged into the case process: review the whole diff of the declared sut and reads paths";
+  if (!s.changed) return `review surface: no staged candidate file differs from BASE (${s.files} staged), so no code of this pull request was staged into the case process`;
+  const cut = s.truncated ? "; the path list is truncated, the counts and inventoryDigest cover all" : "";
+  if (!s.counts.added && !s.counts.modified) return `review surface: no code of this pull request was staged into the case process; ${s.counts.removed} path(s) under the declared paths at BASE are absent from the candidate${cut}: reviewSurface in the verdict artifact`;
+  return `review surface: code of this pull request was staged into the case process, where the cases import it. It can forge the case output or hide a defect under test, and no acceptance run detects that. This verdict is evidence only together with a review of the ${s.changed} path(s) that differ from BASE (${s.counts.modified} modified and ${s.counts.added} added, staged; ${s.counts.removed} removed, absent${cut}): reviewSurface in the verdict artifact`;
+}
+
+/** Serialized bytes the whole verdict file may take: the caller (main) rejects a verdict over 8 MiB as no verdict. */
+export const VERDICT_BUDGET = 6 * 1024 * 1024;
+export const NOTE_MAX = 4000;
+const verdictBytes = (v) => Buffer.byteLength(`${JSON.stringify(v, null, 2)}\n`);
+/**
+ * Keeps the verdict file under VERDICT_BUDGET without changing its status: each note is cut at NOTE_MAX characters (the
+ * check summary shows 500), then, if still too large, the surface path lists are dropped (its counts and
+ * inventoryDigest stay, `truncated` is set). Codex review of 11e2c09.
+ */
+export function fitVerdict(v, budget = VERDICT_BUDGET) {
+  v.notes = v.notes.map((n) => (n.length > NOTE_MAX ? `${n.slice(0, NOTE_MAX)} [cut]` : n));
+  if (verdictBytes(v) > budget && v.reviewSurface?.available) {
+    Object.assign(v.reviewSurface, { added: [], modified: [], removed: [], truncated: v.reviewSurface.changed > 0 });
+    if (String(v.notes[0]).startsWith("review surface:")) v.notes[0] = surfaceNote(v.reviewSurface);
+  }
+  const cut = (x, n) => String(x).slice(0, n);
+  if (verdictBytes(v) > budget) {
+    v.reasons = v.reasons.slice(0, 20).map((r) => cut(r, 500));
+    v.features = v.features.map((f) => ({ ...f, cases: f.cases.map((c) => ({ ...c, id: cut(c.id, 200), ...(c.reason ? { reason: cut(c.reason, 200) } : {}) })), reasons: f.reasons.slice(0, 5).map((r) => cut(r, 500)), stderrTail: f.stderrTail === undefined ? undefined : cut(f.stderrTail, 600) }));
+  }
+  if (verdictBytes(v) > budget) {
+    v.features = [];
+    v.notes = [...v.notes.slice(0, 4).map((n) => cut(n, 500)), "the verdict was reduced to fit the caller's size bound: per-feature detail dropped, status unchanged"];
+  }
+  return v;
+}
+
+/** Builds the read-only staging tree. @returns {{ dir, work, staged: string[], candidate: { path, mode, oid }[] }} */
 export function stage(repo, base, head, b, configFiles, datasets) {
   const dir = mkdtempSync(join(tmpdir(), "ai-native-trusted-"));
+  try {
+    return build(dir);
+  } catch (error) {
+    removeStaging(dir);
+    throw error;
+  }
+  function build() {
   const work = join(dir, "work");
   mkdirSync(work, { recursive: true });
+  const root = resolve(work);
   let files = 0;
   let bytes = 0;
   const staged = [];
+  // Every staged path is a plain relative path on this host, stays under the staging root and is created exclusively:
+  // two Git paths that this filesystem would alias (case, Unicode normalization, a separator) are BLOCKED, never one
+  // silently overwriting the other (Codex review of 0ccc950).
   const put = (rel, data, mode = "100644") => {
     files += 1;
     bytes += data.length;
     if (files > LIMITS.files || bytes > LIMITS.bytes) block("the staging tree exceeds its size bound");
-    const abs = join(work, ...rel.split("/"));
-    mkdirSync(dirname(abs), { recursive: true });
-    writeFileSync(abs, data, { mode: mode === "100755" ? 0o755 : 0o644 });
+    const parts = rel.split("/");
+    if (parts.some((x) => stagePartProblem(x))) block(`staged path ${JSON.stringify(rel).slice(0, 160)} is not a plain relative path on this host`);
+    const abs = join(root, ...parts);
+    if (!abs.startsWith(`${root}${sep}`)) block(`staged path ${JSON.stringify(rel).slice(0, 160)} leaves the staging root`);
+    try {
+      mkdirSync(dirname(abs), { recursive: true });
+      writeFileSync(abs, data, { mode: mode === "100755" ? 0o755 : 0o644, flag: "wx" });
+    } catch (error) {
+      block(error?.code === "EEXIST"
+        ? `two staged files resolve to one destination on this host (${JSON.stringify(rel).slice(0, 160)}): a candidate path aliases another candidate, BASE configuration or dataset path`
+        : `staged path ${JSON.stringify(rel).slice(0, 160)} cannot be written here (${error?.code ?? "error"})`);
+    }
     staged.push(rel);
   };
   // candidate: only the declared SUT modules and reads prefixes (regular blobs only)
-  const declared = [...new Set([...b.manifest.sut, ...b.reads.map(prefixOf)])].sort();
+  const declared = declaredPaths(b);
   // every declared SUT module is exactly one regular blob at its own path, also when a reads prefix covers it
   const sutEntries = entries(repo, head, b.manifest.sut);
   for (const x of b.manifest.sut) {
@@ -132,7 +259,7 @@ export function stage(repo, base, head, b, configFiles, datasets) {
     if (!sutEntries.some((e) => e.path === x)) block(`candidate SUT module ${x} is not a file at the head`);
   }
   const got = entries(repo, head, declared);
-  for (const e of got) put(e.path, readBlob(repo, head, e.path), e.mode);
+  for (const e of got) { const data = git(repo, ["cat-file", "blob", e.oid], { text: false }); if (data === null) block(`${e.path} at ${head.slice(0, 12)} cannot be read (absent or over the size bound)`); put(e.path, data, e.mode); }
   // BASE: the pinned root (manifest-verified), its manifest, the runners' configuration and the plan datasets
   for (const p of Object.keys(b.manifest.files)) put(p, readBlob(repo, base, p));
   put(b.pin.manifest, readBlob(repo, base, b.pin.manifest));
@@ -146,7 +273,26 @@ export function stage(repo, base, head, b, configFiles, datasets) {
   const lock = (abs) => { for (const d of readdirSync(abs, { withFileTypes: true })) { const p = join(abs, d.name); if (d.isDirectory()) { lock(p); chmodSync(p, 0o555); } else chmodSync(p, 0o444); } };
   lock(work);
   chmodSync(work, 0o555);
-  return { dir, work, staged };
+  return { dir, work, staged, candidate: got };
+  }
+}
+
+/** A path component that is not a plain file or directory name on this host. */
+const WIN_RESERVED = /^(con|prn|aux|nul|conin\$|conout\$|com[0-9\u00b9\u00b2\u00b3]|lpt[0-9\u00b9\u00b2\u00b3])(\..*)?$/i;
+function stagePartProblem(x) {
+  if (!x || x === "." || x === ".." || /[\\\0]/.test(x)) return true;
+  if (process.platform === "win32" && (/[<>:"|?*\x00-\x1f]/.test(x) || /[. ]$/.test(x) || WIN_RESERVED.test(x))) return true;
+  return false;
+}
+
+/** Unlocks and removes a staging directory, complete or partial (best effort). */
+function removeStaging(dir) {
+  try {
+    const work = join(dir, "work");
+    const unlock = (abs) => { chmodSync(abs, 0o755); for (const d of readdirSync(abs, { withFileTypes: true })) if (d.isDirectory()) unlock(join(abs, d.name)); else chmodSync(join(abs, d.name), 0o644); };
+    if (existsSync(work)) unlock(work);
+  } catch { /* best effort */ }
+  try { rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ }
 }
 
 /** Docker is available when its daemon answers. */
@@ -176,7 +322,7 @@ export function parseTap(text) {
   let points = 0;
   let plans = [];
   for (const line of String(text).split(/\r?\n/)) {
-    if (/^Bail out!/i.test(line)) problems.push("the runner bailed out");
+    if (/^Bail out!/i.test(line) && !problems.includes("the runner bailed out")) problems.push("the runner bailed out");
     const plan = /^1\.\.(\d+)\s*(#.*)?$/.exec(line);
     if (plan) { plans.push(Number(plan[1])); continue; }
     const m = /^(ok|not ok) \d+ - (.+?)\s*(#\s*(.*))?$/.exec(line);
@@ -206,7 +352,7 @@ function runOne({ work, runner, run, docker }) {
  * @returns verdict { schemaVersion, status: PASS|FAIL|BLOCKED, baseSha, headSha, image, manifestDigest, features, reasons, notes }
  */
 export function evaluate({ repo, base, head, docker = "docker", run = spawnSync, available = dockerAvailable }) {
-  const v = { schemaVersion: 1, evaluator: "ai-native-trusted-acceptance/1", status: "BLOCKED", baseSha: base, headSha: head, image: IMAGE, manifestDigest: null, features: [], reasons: [], notes: [] };
+  const v = { schemaVersion: 1, evaluator: "ai-native-trusted-acceptance/1", status: "BLOCKED", baseSha: typeof base === "string" ? base.slice(0, 64) : null, headSha: typeof head === "string" ? head.slice(0, 64) : null, image: IMAGE, manifestDigest: null, reviewSurface: null, features: [], reasons: [], notes: [] };
   let st = null;
   try {
     if (!SHA.test(String(base)) || !SHA.test(String(head))) block("base and head must be full commit SHAs");
@@ -243,12 +389,14 @@ export function evaluate({ repo, base, head, docker = "docker", run = spawnSync,
     if (defs.length) v.notes.push(`the candidate changes ${defs.length} case definition path(s) (${defs.slice(0, 5).join(", ")}): they are not used, the BASE bytes run; they become BASE only through a reviewed merge`);
     if (!available(docker)) block("Docker is not available: the trusted container cannot run (no fallback to an unisolated run)");
     st = stage(repo, base, head, b, configFiles, datasets);
+    v.reviewSurface = reviewSurface(repo, base, b, st.candidate);
+    v.notes.unshift(surfaceNote(v.reviewSurface));
     for (const w of work) {
       const r = runOne({ work: st.work, runner: w.runner, run, docker });
       const out = r.stdout.length > LIMITS.output ? "" : r.stdout;
       const tap = parseTap(out);
       const cases = w.ids.map((id) => ({ id, result: tap.get(id) === "ok" ? "PASS" : tap.get(id) === "not ok" ? "FAIL" : "BLOCKED", ...(tap.has(id) ? {} : { reason: "not observed in the runner output" }), ...(tap.get(id) === "duplicate" ? { reason: "reported more than once" } : {}), ...(tap.get(id) === "skipped" ? { reason: "SKIP/TODO is not a pass" } : {}) }));
-      const runReasons = [...tap.problems];
+      const runReasons = [...new Set(tap.problems)].slice(0, 10);
       if (r.error || r.signal) runReasons.push(`the container did not complete (${r.error ?? r.signal})`);
       else if (r.exitCode === 125 || r.exitCode === 126 || r.exitCode === 127) runReasons.push(`docker could not run the container (exit ${r.exitCode}): ${r.stderr.slice(-300)}`);
       else if (r.exitCode !== 0 && cases.every((c) => c.result === "PASS")) runReasons.push(`the runner exited ${r.exitCode} although every case passed`);
@@ -263,9 +411,10 @@ export function evaluate({ repo, base, head, docker = "docker", run = spawnSync,
     v.status = "BLOCKED";
     v.reasons.push(error instanceof Blocked ? error.message : `the evaluator failed: ${String(error?.message ?? error).slice(0, 300)}`);
   } finally {
-    if (st) { try { const unlock = (abs) => { chmodSync(abs, 0o755); for (const d of readdirSync(abs, { withFileTypes: true })) if (d.isDirectory()) unlock(join(abs, d.name)); else chmodSync(join(abs, d.name), 0o644); }; unlock(st.work); rmSync(st.dir, { recursive: true, force: true }); } catch { /* best effort */ } }
+    if (st) removeStaging(st.dir);
   }
   v.reasons = v.reasons.slice(0, 50);
+  fitVerdict(v);
   return v;
 }
 
