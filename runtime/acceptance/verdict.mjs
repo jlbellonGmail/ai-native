@@ -316,8 +316,9 @@ export function analyze({ repo, base, head, closureDir = null, run = null, closu
   // a malformed BASE or head document that the comparison cannot read is BLOCKED with a reason, never a crash without
   // a verdict (Codex review of ecd85d6)
   const downgrades = (what, b, h) => {
-    try { return detectDowngrades(b, h).findings; } catch (error) {
-      reasons.push(`${what}: the downgrade comparison cannot read it (${String(error?.message ?? error).slice(0, 120)})`);
+    try { return detectDowngrades(b, h).findings; } catch {
+      // a fixed message: the exception text can carry candidate data (Codex review of 1d916a1)
+      reasons.push(`${what}: the downgrade comparison cannot read it`);
       return [];
     }
   };
@@ -341,7 +342,7 @@ export function analyze({ repo, base, head, closureDir = null, run = null, closu
     const sh = read(head, `specs/${slug}/spec.md`);
     if (ph.tooLarge || sh.tooLarge) { reasons.push(`specs/${slug} acceptance data exceeds the size bound`); continue; }
     if (asJson(ph)?.__invalid) reasons.push(`specs/${slug}/acceptance/plan.json is not valid JSON`);
-    const own = downgrades(`specs/${slug}/acceptance/plan.json`, { contract: null, cutoff: null, plan: asJson(pb), specText: sb.text ?? null }, { contract: null, cutoff: null, plan: asJson(ph), specText: sh.text ?? null });
+    const own = downgrades(SLUG.test(slug) ? `specs/${slug}/acceptance/plan.json` : "an acceptance plan with an invalid feature slug", { contract: null, cutoff: null, plan: asJson(pb), specText: sb.text ?? null }, { contract: null, cutoff: null, plan: asJson(ph), specText: sh.text ?? null });
     findings.push(...own.map((f) => ({ ...f, slug })));
   }
   // 003 RF-2: consumers affected by a declared provider contract change need their own closure, each once.

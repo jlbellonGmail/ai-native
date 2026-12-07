@@ -670,5 +670,7 @@ test("R-1 (Codex ecd85d6): more head-plan errors than the cap never push the BAS
     assert.ok(f.reasons.length <= 10);
     assert.doesNotMatch(f.reasons[0], /^head plan: /);
     assert.ok(f.reasons.some((r) => r.startsWith("head plan: ")), f.reasons.join("\n"));
+    // the failing BASE case itself survives the cap (Codex review of 1d916a1)
+    assert.ok(f.reasons.some((r) => /slug-trims-edges.*FAIL/.test(r)), f.reasons.join("\n"));
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
