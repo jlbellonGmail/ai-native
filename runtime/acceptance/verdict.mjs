@@ -313,7 +313,15 @@ export function analyze({ repo, base, head, closureDir = null, run = null, closu
   for (const s of featuresCoveringChanges([...plansAt(base, b0.contract), ...plansAt(head, h0.contract)], changed)) if (!featureSlugs.includes(s)) featureSlugs.push(s);
   featureSlugs.sort();
   if (h0.contract?.__invalid || h0.cutoff?.__invalid) reasons.push("candidate acceptance governance data is not valid JSON");
-  findings.push(...detectDowngrades({ ...b0, plan: null, specText: null }, { ...h0, plan: null, specText: null }).findings);
+  // a malformed BASE or head document that the comparison cannot read is BLOCKED with a reason, never a crash without
+  // a verdict (Codex review of ecd85d6)
+  const downgrades = (what, b, h) => {
+    try { return detectDowngrades(b, h).findings; } catch (error) {
+      reasons.push(`${what}: the downgrade comparison cannot read it (${String(error?.message ?? error).slice(0, 120)})`);
+      return [];
+    }
+  };
+  findings.push(...downgrades("acceptance governance data", { ...b0, plan: null, specText: null }, { ...h0, plan: null, specText: null }));
   // R-1: the case definitions (pinned root, its manifest, the pinning, the plan of a BASE-pinned feature) of the BASE
   // and the candidate. The verdict runs the BASE bytes, so a candidate edit cannot change this verdict; it becomes the
   // BASE of the next one, so it is a governance finding (a path test over declared roots, not a discovery)
@@ -333,7 +341,7 @@ export function analyze({ repo, base, head, closureDir = null, run = null, closu
     const sh = read(head, `specs/${slug}/spec.md`);
     if (ph.tooLarge || sh.tooLarge) { reasons.push(`specs/${slug} acceptance data exceeds the size bound`); continue; }
     if (asJson(ph)?.__invalid) reasons.push(`specs/${slug}/acceptance/plan.json is not valid JSON`);
-    const own = detectDowngrades({ contract: null, cutoff: null, plan: asJson(pb), specText: sb.text ?? null }, { contract: null, cutoff: null, plan: asJson(ph), specText: sh.text ?? null }).findings;
+    const own = downgrades(`specs/${slug}/acceptance/plan.json`, { contract: null, cutoff: null, plan: asJson(pb), specText: sb.text ?? null }, { contract: null, cutoff: null, plan: asJson(ph), specText: sh.text ?? null });
     findings.push(...own.map((f) => ({ ...f, slug })));
   }
   // 003 RF-2: consumers affected by a declared provider contract change need their own closure, each once.

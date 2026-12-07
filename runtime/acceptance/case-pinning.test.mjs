@@ -610,6 +610,8 @@ test("R-1 (Codex c5c17bd): an incoherent head never hides a BASE FAIL; a head ca
     assert.equal(feature(v).status, "FAIL", JSON.stringify(v.closure));
     assert.equal(v.status, "FAIL");
     assert.match(feature(v).reasons.join("\n"), /^head plan: .*AC-3/m);
+    // the BASE case reasons come first; the head-plan reasons never crowd them out (Codex review of 6c0b55b)
+    assert.doesNotMatch(feature(v).reasons[0], /^head plan: /);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 
   const tier = pinnedConsumer();
@@ -623,4 +625,50 @@ test("R-1 (Codex c5c17bd): an incoherent head never hides a BASE FAIL; a head ca
     assert.equal(feature(v).status, "BLOCKED", JSON.stringify(v.closure));
     assert.match(feature(v).reasons.join("\n"), /^head plan: case .* needs tier container, above its runner's restricted/m);
   } finally { rmSync(tier, { recursive: true, force: true }); }
+});
+
+test("R-1 (Codex 6c0b55b): a head case the plan schema rejects is BLOCKED with the schema diagnostic; the tier check never reads it", async () => {
+  // a JSON value with no usable string conversion: reading it as a tier (property key or String()) throws
+  const UNREADABLE = { toString: 0, valueOf: 0 };
+  const dir = pinnedConsumer();
+  try {
+    // a newly added case: the downgrade comparison walks only the BASE cases, so only the head-plan check reads it
+    const plan = JSON.parse(readFileSync(join(dir, "specs", SLUG, "acceptance", "plan.json"), "utf8"));
+    plan.cases.push({ ...plan.cases.find((c) => c.mandatory), id: "added-malformed", minTier: UNREADABLE });
+    put(dir, `specs/${SLUG}/acceptance/plan.json`, JSON.stringify(plan, null, 2));
+    commit(dir, "a malformed added head case");
+    const v = await verdictOf(dir);
+    assert.equal(feature(v).status, "BLOCKED", JSON.stringify(v.closure));
+    const reasons = feature(v).reasons.join("\n");
+    assert.match(reasons, /^head plan: schema: .*minTier/m);
+    assert.doesNotMatch(reasons, /needs tier/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+
+  // an existing case made malformed: the comparison with BASE cannot read it; BLOCKED with a reason, not a crash
+  const changed = pinnedConsumer();
+  try {
+    const plan = JSON.parse(readFileSync(join(changed, "specs", SLUG, "acceptance", "plan.json"), "utf8"));
+    plan.cases.find((c) => c.mandatory).minTier = UNREADABLE;
+    put(changed, `specs/${SLUG}/acceptance/plan.json`, JSON.stringify(plan, null, 2));
+    commit(changed, "a malformed existing head case");
+    const v = await verdictOf(changed);
+    assert.equal(v.status, "BLOCKED");
+    assert.match(v.reasons.join("\n"), new RegExp(`^specs/${SLUG}/acceptance/plan\\.json: the downgrade comparison cannot read it`, "m"));
+  } finally { rmSync(changed, { recursive: true, force: true }); }
+});
+
+test("R-1 (Codex ecd85d6): more head-plan errors than the cap never push the BASE failure reason out", async () => {
+  const dir = pinnedConsumer();
+  try {
+    put(dir, "src/slugify.mjs", BUGGY_SRC);
+    const extra = Array.from({ length: 8 }, (_, i) => `- AC-${i + 3} (RF-1): an extra uncovered criterion ${i + 3}.\n`).join("");
+    put(dir, `specs/${SLUG}/spec.md`, SPEC.replace("- AC-2 (RF-2): a non-string input is rejected.\n", `- AC-2 (RF-2): a non-string input is rejected.\n${extra}`));
+    commit(dir, "defect + eight uncovered criteria");
+    const v = await verdictOf(dir);
+    const f = feature(v);
+    assert.equal(f.status, "FAIL", JSON.stringify(v.closure));
+    assert.ok(f.reasons.length <= 10);
+    assert.doesNotMatch(f.reasons[0], /^head plan: /);
+    assert.ok(f.reasons.some((r) => r.startsWith("head plan: ")), f.reasons.join("\n"));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
