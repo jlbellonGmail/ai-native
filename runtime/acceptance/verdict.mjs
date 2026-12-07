@@ -135,6 +135,22 @@ export function deriveClosure({ repo, base = null, head, slugs, closureDir, run,
   const baseCutoff = base ? asJson(gitBlob(repo, base, CUTOFF)) : null;
   const ownLoader = loaderDigest();
   const features = [];
+  const headVc = contract && !contract.__invalid ? validateContract(contract) : { ok: false, errors: ["no valid validation contract at the head SHA"], runners: new Map() };
+  // the head's spec judged as a spec (no cutoff: reclassification is a downgrade, decided elsewhere), its plan against
+  // it, and every mandatory case's minimum tier against its head runner's tier
+  const headPlanProblems = (slug) => {
+    const headCls = classifyFeature({ slug, specText: read(`specs/${slug}/spec.md`).text ?? "", legacySlugs: [] });
+    if (headCls.kind !== "REQUIRED") return [];
+    if (!headVc.ok) return headVc.errors.slice(0, 5);
+    const headPlan = asJson(read(`specs/${slug}/acceptance/plan.json`));
+    if (!headPlan || headPlan.__invalid) return ["no valid acceptance plan at the head SHA"];
+    const out = validatePlan(headPlan, { spec: headCls.parsed, runners: headVc.runners, readFile: (rel) => gitBytes(repo, head, rel) }).errors.slice(0, 10);
+    for (const k of (Array.isArray(headPlan.cases) ? headPlan.cases : []).filter((x) => x?.mandatory)) {
+      const tier = headVc.runners.get(k.runner)?.isolation;
+      if (tier && !(TIER_RANK[tier] >= TIER_RANK[k.minTier ?? "restricted"])) out.push(`case ${String(k.id).slice(0, 80)} needs tier ${String(k.minTier).slice(0, 40)}, above its runner's ${tier}`);
+    }
+    return out.slice(0, 10);
+  };
   for (const slug of slugs) {
     if (!SLUG.test(slug)) { reasons.push("invalid feature slug"); continue; }
     const established = base !== null && gitBlob(repo, base, `specs/${slug}/acceptance/plan.json`).text !== undefined;
@@ -150,19 +166,11 @@ export function deriveClosure({ repo, base = null, head, slugs, closureDir, run,
     const src = pinned ? base : head;
     // deleting a REQUIRED feature (its spec or plan) stays BLOCKED with no human path, pinned or not (R5-1, R5-7)
     if (pinned && (read(`specs/${slug}/acceptance/plan.json`).text === undefined || read(`specs/${slug}/spec.md`).text === undefined)) { features.push({ slug, classification: "REQUIRED", status: "BLOCKED", pinned, reasons: ["the candidate deletes the spec or plan of a REQUIRED feature established at BASE"] }); continue; }
-    // the candidate's own spec, plan and contract must still be coherent, as r3 required of every head: the BASE cases
-    // run, but a head that adds a criterion its plan does not cover is BLOCKED, never merged on the old plan (Codex
-    // pre-merge review of 6b77785). Parsed and validated only; nothing of the head runs here.
-    if (pinned) {
-      const headPlan = asJson(read(`specs/${slug}/acceptance/plan.json`));
-      const headCls = classifyFeature({ slug, specText: read(`specs/${slug}/spec.md`).text ?? "", legacySlugs: Array.isArray(cutoff?.slugs) ? cutoff.slugs : [] });
-      const headVc = contract && !contract.__invalid ? validateContract(contract) : { ok: false, errors: ["no valid validation contract at the head SHA"], runners: new Map() };
-      const headProblems = headCls.kind !== "REQUIRED" ? [`the head spec of ${slug}, established at BASE as REQUIRED, is not a REQUIRED feature: ${headCls.reasons?.[0] ?? headCls.kind}`]
-        : !headVc.ok ? headVc.errors.slice(0, 5)
-          : !headPlan || headPlan.__invalid ? ["no valid acceptance plan at the head SHA"]
-            : validatePlan(headPlan, { spec: headCls.parsed, runners: headVc.runners, readFile: (rel) => gitBytes(repo, head, rel) }).errors.slice(0, 10);
-      if (headProblems.length) { features.push({ slug, classification: "REQUIRED", status: "BLOCKED", pinned, reasons: headProblems.map((e) => `head plan: ${e}`) }); continue; }
-    }
+    // the candidate's own spec, plan and contract must still be coherent, as r3 required of every head (Codex pre-merge
+    // review of 6b77785). Parsed and validated only; nothing of the head runs here. It never short-circuits the BASE
+    // results: a FAIL stays FAIL, and an incoherent head turns only a PASS into BLOCKED (below). Reclassification
+    // (a head cutoff, a spec that is no longer REQUIRED) is the downgrade detector's and the human's, not this check's.
+    const headProblems = pinned ? headPlanProblems(slug) : [];
     const plan = asJson(gitBlob(repo, src, `specs/${slug}/acceptance/plan.json`));
     const ruleContract = pinned ? pinnedBase.contract : contract;
     const vc = ruleContract && !ruleContract.__invalid ? validateContract(ruleContract) : { ok: false, errors: [`no valid validation contract at the ${pinned ? "BASE" : "head"} SHA`], runners: new Map() };
@@ -223,7 +231,8 @@ export function deriveClosure({ repo, base = null, head, slugs, closureDir, run,
     // the pinned run used the BASE configuration files of its runners: a candidate that changes them is told so
     const configDiffers = pinned ? [...new Set([...vc.runners.values()].filter((r) => mandatory.some((c) => c.runner === r.id)).flatMap((r) => r.configFiles ?? []))].filter((p) => objectId(repo, base, p) !== objectId(repo, head, p)).sort() : [];
     const c = consolidate(results);
-    features.push({ slug, classification: "REQUIRED", status: c.status, reasons: c.reasons.slice(0, 10), tiers: tiersOf, pinned, ...(configDiffers.length ? { configDiffers } : {}) });
+    const headBlocks = headProblems.length && c.status === "PASS";
+    features.push({ slug, classification: "REQUIRED", status: headBlocks ? "BLOCKED" : c.status, reasons: [...headProblems.map((e) => `head plan: ${e}`), ...c.reasons].slice(0, 10), tiers: tiersOf, pinned, ...(configDiffers.length ? { configDiffers } : {}) });
   }
   const worst = features.some((f) => f.status === "FAIL") ? "FAIL" : features.some((f) => f.status !== "PASS" && f.status !== "NOT_APPLICABLE") ? "BLOCKED" : "PASS";
   return { status: reasons.length ? "BLOCKED" : worst, reasons, features, runId: run.id, runAttempt: run.attempt ?? null };

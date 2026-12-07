@@ -599,3 +599,28 @@ test("R-1 (Codex 6b77785): a head spec with a criterion its plan does not cover 
   assert.deepEqual(f.map((x) => [x.kind, x.slug]), [["CASE_DEFINITION_CHANGED", SLUG]]);
   assert.match(f[0].detail, /judges the BASE spec/);
 });
+
+test("R-1 (Codex c5c17bd): an incoherent head never hides a BASE FAIL; a head case above its runner's tier is BLOCKED", async () => {
+  const dir = pinnedConsumer();
+  try {
+    put(dir, "src/slugify.mjs", BUGGY_SRC);
+    put(dir, `specs/${SLUG}/spec.md`, SPEC.replace("- AC-2 (RF-2): a non-string input is rejected.\n", "- AC-2 (RF-2): a non-string input is rejected.\n- AC-3 (RF-1): an empty title is rejected.\n"));
+    commit(dir, "defect + uncovered AC-3");
+    const v = await verdictOf(dir);
+    assert.equal(feature(v).status, "FAIL", JSON.stringify(v.closure));
+    assert.equal(v.status, "FAIL");
+    assert.match(feature(v).reasons.join("\n"), /^head plan: .*AC-3/m);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+
+  const tier = pinnedConsumer();
+  try {
+    const planPath = join(tier, "specs", SLUG, "acceptance", "plan.json");
+    const plan = JSON.parse(readFileSync(planPath, "utf8"));
+    plan.cases.find((c) => c.mandatory).minTier = "container";
+    put(tier, `specs/${SLUG}/acceptance/plan.json`, JSON.stringify(plan, null, 2));
+    commit(tier, "a head case needs the container tier");
+    const v = await verdictOf(tier);
+    assert.equal(feature(v).status, "BLOCKED", JSON.stringify(v.closure));
+    assert.match(feature(v).reasons.join("\n"), /^head plan: case .* needs tier container, above its runner's restricted/m);
+  } finally { rmSync(tier, { recursive: true, force: true }); }
+});
