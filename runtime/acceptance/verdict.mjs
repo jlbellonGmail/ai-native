@@ -145,11 +145,13 @@ export function deriveClosure({ repo, base = null, head, slugs, closureDir, run,
     const headPlan = asJson(read(`specs/${slug}/acceptance/plan.json`));
     if (!headPlan || headPlan.__invalid) return ["no valid acceptance plan at the head SHA"];
     const out = validatePlan(headPlan, { spec: headCls.parsed, runners: headVc.runners, readFile: (rel) => gitBytes(repo, head, rel) }).errors.slice(0, 10);
+    // the tier check reads only a plan the validator accepted (a malformed case is already one of its errors)
+    if (out.length) return out;
     for (const k of (Array.isArray(headPlan.cases) ? headPlan.cases : []).filter((x) => x?.mandatory)) {
       const tier = headVc.runners.get(k.runner)?.isolation;
       if (tier && !(TIER_RANK[tier] >= TIER_RANK[k.minTier ?? "restricted"])) out.push(`case ${String(k.id).slice(0, 80)} needs tier ${String(k.minTier).slice(0, 40)}, above its runner's ${tier}`);
     }
-    return out.slice(0, 10);
+    return out.slice(0, 5);
   };
   for (const slug of slugs) {
     if (!SLUG.test(slug)) { reasons.push("invalid feature slug"); continue; }
@@ -232,7 +234,7 @@ export function deriveClosure({ repo, base = null, head, slugs, closureDir, run,
     const configDiffers = pinned ? [...new Set([...vc.runners.values()].filter((r) => mandatory.some((c) => c.runner === r.id)).flatMap((r) => r.configFiles ?? []))].filter((p) => objectId(repo, base, p) !== objectId(repo, head, p)).sort() : [];
     const c = consolidate(results);
     const headBlocks = headProblems.length && c.status === "PASS";
-    features.push({ slug, classification: "REQUIRED", status: headBlocks ? "BLOCKED" : c.status, reasons: [...headProblems.map((e) => `head plan: ${e}`), ...c.reasons].slice(0, 10), tiers: tiersOf, pinned, ...(configDiffers.length ? { configDiffers } : {}) });
+    features.push({ slug, classification: "REQUIRED", status: headBlocks ? "BLOCKED" : c.status, reasons: [...c.reasons.slice(0, 5), ...headProblems.map((e) => `head plan: ${e}`)].slice(0, 10), tiers: tiersOf, pinned, ...(configDiffers.length ? { configDiffers } : {}) });
   }
   const worst = features.some((f) => f.status === "FAIL") ? "FAIL" : features.some((f) => f.status !== "PASS" && f.status !== "NOT_APPLICABLE") ? "BLOCKED" : "PASS";
   return { status: reasons.length ? "BLOCKED" : worst, reasons, features, runId: run.id, runAttempt: run.attempt ?? null };
