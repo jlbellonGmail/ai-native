@@ -76,8 +76,11 @@ reviewed merge.
     merged, not BLOCKED; on such a filesystem that can change module lookup or a directory listing. The official
     evaluator runs on Linux, where names are case-sensitive. A name with a backslash, `.`, `..` or NUL is BLOCKED
     too, and on Windows a reserved device name or character.
-  * The counts and `inventoryDigest` cover every change. The digest is sha256 of canonical JSON of the sorted
-    `[status, path]` pairs. The path lists stop at 2 MiB of serialized paths and then say `truncated`.
+  * The counts and `inventoryDigest` cover every change. The digest is `sha256:` followed by the hex sha256 of
+    `JSON.stringify({ v: 1, changes })`, where `changes` holds the `[status, path]` pairs sorted by path in JavaScript
+    string order (UTF-16 code units). `status` is `added`, `modified` or `removed`. Anyone with the verdict's lists can
+    recompute it, provided the lists are not truncated. It covers paths and statuses, not file contents. The head SHA
+    binds the contents. The path lists stop at 2 MiB of serialized paths and then say `truncated`.
   * The verdict is fitted to 6 MiB, below the caller's 8 MiB. TAP diagnostics are deduplicated and capped when they
     are collected, and notes are cut at 4,000 characters. If the verdict is still too large, the surface path lists
     are dropped, then the per-feature detail is cut, then dropped. The status, the SHAs, the counts and the digest stay.
