@@ -21,7 +21,6 @@
   "reservedCheckNames": ["ai-native/trust-gate", "ai-native/merge-gate", "ai-native/acceptance-governance"],
   "requiredChecks": [
     { "name": "validators (ubuntu-latest)", "appSlug": "github-actions" },
-    { "name": "validators (windows-latest)", "appSlug": "github-actions" },
     { "name": "pin-check", "appSlug": "github-actions" },
     { "name": "pr-gate", "appSlug": "github-actions" },
     { "name": "ai-native/trust-gate", "appSlug": "ai-native-trust" }

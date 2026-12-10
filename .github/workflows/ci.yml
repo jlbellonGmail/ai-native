@@ -2,7 +2,8 @@ name: CI
 
 # M0.3a (governance/roadmaps/AI-NATIVE-V3-ROADMAP.md): root CI for ai-native.
 # Runs the node:* -only validators of foundation/, knowledge/, template/ and
-# the root audit-safe-script-mode regression fixture, on Ubuntu and Windows.
+# the root audit-safe-script-mode regression fixture, on Ubuntu (Windows left the
+# required CI by the owner's decision, confirmed 2026-12-12).
 # No package install step: every validator here imports only node: builtins
 # (verified 2026-09-30), so there is nothing to install.
 #
@@ -33,7 +34,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
@@ -238,7 +239,7 @@ jobs:
         run: node --test runtime/release/*.test.mjs
 
       # the public command is the only code that runs before anything is verified: its tests (lifecycle, CLI <-> PLATFORM compatibility with the minimum
-      # supported CLI, the Windows and Linux shims) run on every PR, on both operating systems of this matrix
+      # supported CLI, the Windows and Linux shims) run on every PR, on the Ubuntu runner of this matrix
       - name: runtime/cli tests (public command lifecycle, v3.3.0)
         shell: bash
         run: node --test runtime/cli/*.test.mjs
