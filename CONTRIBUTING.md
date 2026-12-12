@@ -20,7 +20,8 @@ node parity/validate-parity.mjs              # parity must stay complete
 node runtime/docs/validate-doc-drift.mjs     # docs must not drift from the code
 ```
 
-CI runs the full set on Linux and Windows; it must be green on the exact head SHA.
+CI runs the full set on Linux (Ubuntu); it must be green on the exact head SHA. Windows is not part of the
+required CI since v4.1.0 (owner's decision, confirmed 2026-12-12), so CI does not validate Windows.
 
 ## Control-plane changes
 
