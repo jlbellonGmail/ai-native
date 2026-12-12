@@ -13,6 +13,30 @@ import { normalizeRepoPath } from "./manifest.mjs";
 export const MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
 const blocked = (reason, extra = {}) => ({ status: "BLOCKED", reasons: [reason], executed: false, ...extra });
 const inside = (root, p) => p === root || p.startsWith(root.endsWith(sep) ? root : root + sep);
+
+/**
+ * The declared `readPaths` of a runner, resolved on the host. Each entry must exist, and both its lexical path and
+ * its real path (every symlink followed) must stay inside the repository, differ from its root and stay outside the
+ * git directory. A lexical check alone let a symlinked entry mount host data into the container (`docker -v` follows
+ * the link) while the run reported `isolated: true` (review 01a26c56, HIGH). Returns { reads: [{ lexical, real }] } or
+ * { error }. Scope: the declared entries. A symlink nested inside a declared directory resolves inside the container's
+ * own filesystem, not the host's. In the node-permission tier Node's permission model follows such nested links (a
+ * documented Node limit), which this check does not walk.
+ */
+export function declaredReads(realRoot, readPaths = []) {
+  const reads = [];
+  for (const p of readPaths) {
+    const lexical = resolve(realRoot, p);
+    if (!inside(realRoot, lexical) || lexical === realRoot || lexical.split(sep).includes(".git")) return { error: "readPaths must be declared inputs, never the repository root or the git directory" };
+    let real;
+    try { real = realpathSync(lexical); } catch { return { error: `readPaths entry ${JSON.stringify(String(p)).slice(0, 80)} does not exist` }; }
+    if (!inside(realRoot, real) || real === realRoot || namesGitDir(relative(realRoot, real))) {
+      return { error: `readPaths entry ${JSON.stringify(String(p)).slice(0, 80)} resolves (symlink) outside the repository, to its root or into the git directory` };
+    }
+    if (!reads.some((r) => r.lexical === lexical)) reads.push({ lexical, real });
+  }
+  return { reads };
+}
 const sha256 = (b) => createHash("sha256").update(b).digest("hex");
 
 /** Fixed executable identity -> absolute path. Bare names are never taken from the caller's environment variables. */
@@ -136,8 +160,10 @@ export async function runRunner({ root, runner, outDir, request = {}, minTier = 
   let isolated = false;
   if (runner.isolation === "node-permission") {
     if (runner.executable !== "node") return blocked("node-permission tier applies to node runners only");
-    const reads = [...new Set((runner.readPaths ?? []).map((p) => resolve(realRoot, p)))];
-    for (const p of reads) if (!inside(realRoot, p) || p === realRoot || p.split(sep).includes(".git")) return blocked("readPaths must be declared inputs, never the repository root or the git directory");
+    const declared = declaredReads(realRoot, runner.readPaths ?? []);
+    if (declared.error) return blocked(declared.error);
+    // the permission grant names the real path: the one the process actually reads through any symlink
+    const reads = [...new Set(declared.reads.map((r) => r.real))];
     // the script itself must be readable: first non-flag argv token
     const script = runner.argv.find((a) => !a.startsWith("-"));
     if (script) reads.push(resolve(cwd, script));
@@ -147,12 +173,15 @@ export async function runRunner({ root, runner, outDir, request = {}, minTier = 
     isolated = true;
     Object.assign(controls, { filesystemRead: reads.sort(), filesystemWrite: [realOut], childProcess: false, gitDirExposed: false, network: "not-restricted-by-node-permission" });
   } else if (runner.isolation === "container") {
-    const reads = (runner.readPaths ?? []).map((p) => resolve(realRoot, p));
-    for (const p of reads) if (!inside(realRoot, p) || p === realRoot || p.split(sep).includes(".git")) return blocked("readPaths must be declared inputs, never the repository root or the git directory");
+    const declared = declaredReads(realRoot, runner.readPaths ?? []);
+    if (declared.error) return blocked(declared.error);
+    // the mount source is the verified real path; the target keeps the declared path the cases read
+    const mounts = declared.reads.map((r) => ({ source: r.real, target: `/work/${r.lexical.slice(realRoot.length + 1).split(sep).join("/")}` }));
+    const reads = mounts.map((m) => m.source);
     command = "docker";
     const net = "none"; // loopback service networks are refused by the contract validator; never host networking
     args = ["run", "--rm", "--network", net, "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-      ...reads.flatMap((p) => ["-v", `${p}:/work/${p.slice(realRoot.length + 1).split(sep).join("/")}:ro`]),
+      ...mounts.flatMap((m) => ["-v", `${m.source}:${m.target}:ro`]),
       "-v", `${realOut}:/out`, "-w", "/work", ...Object.keys(env).flatMap((n) => ["-e", n]),
       runner.image, runner.executable, ...runner.argv.map((x) => (runner.resultFile ? x.replaceAll(RESULT_TOKEN, `/out/${runner.resultFile}`) : x))];
     isolated = true;

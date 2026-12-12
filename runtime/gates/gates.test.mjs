@@ -9,8 +9,10 @@ import { requiredApprovals, evaluateApprovals } from "./governance-modes.mjs";
 import { evaluateMergeGate as evaluateMergeGateRaw, evaluateRequiredChecks, evaluateAcceptance, approvalEvidence, readVerdict, terminalReview } from "./merge-gate.mjs";
 // v4.1.0: the trusted config requires an acceptance verdict; tests about the required-check logic pass an explicit
 // PASS verdict for the PR head (tests below cover the acceptance decision itself, including a missing verdict)
-const passVerdict = (sha) => ({ schemaVersion: 1, headSha: sha, status: "PASS", reasons: [], findings: [], digest: "d" });
-const evaluateMergeGate = (o) => evaluateMergeGateRaw({ acceptance: evaluateAcceptance(passVerdict(o.pr.headSha), { headSha: o.pr.headSha }), ...o });
+// a PASS is bound to the analysis of the publishing run attempt (review 01a26c56)
+const RUN = { id: "42", attempt: "1" };
+const passVerdict = (sha) => ({ schemaVersion: 1, headSha: sha, status: "PASS", reasons: [], findings: [], digest: "d", analysisRun: { ...RUN } });
+const evaluateMergeGate = (o) => evaluateMergeGateRaw({ acceptance: evaluateAcceptance(passVerdict(o.pr.headSha), { headSha: o.pr.headSha, run: RUN }), ...o });
 import { evaluatePostMerge } from "./post-merge.mjs";
 import { checkWorkflow, checkWorkflows, scanSecrets } from "./supply-chain.mjs";
 import { checkProportionality, gatesForLevel } from "./proportional.mjs";
@@ -396,8 +398,26 @@ test("acceptance: the trusted config requires a verdict; none, another SHA, unkn
     assert.equal(r.needsHuman, false);
     assert.ok(r.findings.some((f) => f.code === code), JSON.stringify(r.findings));
   }
-  const ok = evaluateMergeGateRaw({ config, pr, reviews: [], checkRuns: goodFor(HEAD), acceptance: evaluateAcceptance(v("PASS"), { headSha: HEAD }) });
+  const ok = evaluateMergeGateRaw({ config, pr, reviews: [], checkRuns: goodFor(HEAD), acceptance: evaluateAcceptance(v("PASS", { analysisRun: { ...RUN } }), { headSha: HEAD, run: RUN }) });
   assert.equal(ok.conclusion, "success");
+});
+
+test("review 01a26c56: a PASS from another run or another attempt (a re-run of the publishing job alone) is BLOCKED, never success", () => {
+  const blockedBy = (verdict, run, re) => {
+    const a = evaluateAcceptance(verdict, { headSha: HEAD, run });
+    assert.equal(a.check.conclusion, "failure", JSON.stringify({ verdict: verdict.analysisRun, run }));
+    assert.ok(a.findings.some((f) => f.code === "ACCEPTANCE_BLOCKED" && re.test(f.detail)), JSON.stringify(a.findings));
+    const r = evaluateMergeGateRaw({ config, pr, reviews: [], checkRuns: goodFor(HEAD), acceptance: a });
+    assert.equal(r.conclusion, "failure");
+  };
+  // the analysis ran in attempt 1; only the publishing job was re-run (attempt 2) and downloaded attempt 1's artifact
+  blockedBy(v("PASS", { analysisRun: { id: "42", attempt: "1" } }), { id: "42", attempt: "2" }, /attempt 1, not from this run 42 attempt 2/);
+  blockedBy(v("PASS", { analysisRun: { id: "41", attempt: "1" } }), RUN, /run 41 attempt 1/);
+  blockedBy(v("PASS"), RUN, /of no recorded run/);
+  blockedBy(v("PASS", { analysisRun: { ...RUN } }), null, /current run attempt is unknown/);
+  blockedBy(v("PASS", { analysisRun: { ...RUN } }), { id: "42", attempt: "" }, /current run attempt is unknown/);
+  // the same run attempt passes
+  assert.equal(evaluateAcceptance(v("PASS", { analysisRun: { ...RUN } }), { headSha: HEAD, run: { id: 42, attempt: 1 } }).check.conclusion, "success");
 });
 
 // R-4: the approval comment must carry the token of this repository, run attempt, head and verdict bytes

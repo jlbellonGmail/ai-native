@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync, readFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync, readFileSync, realpathSync, symlinkSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runRunner, probeTier, tierSatisfies, describeIsolation, resolveExecutable, groupKillTarget } from "./runner.mjs";
@@ -239,4 +240,88 @@ test("a declared result file is the structured output; the process stdout stays 
     assert.equal(m.status, "BLOCKED");
     assert.match(m.reasons[0], /no readable structured result file/);
   } finally { rmSync(root, { recursive: true, force: true }); rmSync(o, { recursive: true, force: true }); }
+});
+
+// ---- review 01a26c56 (HIGH): readPaths resolved through symlinks ------------------------------------------------
+// A directory link: a junction on Windows (no privilege needed), a symlink elsewhere. realpath follows both.
+const linkDir = (target, path) => symlinkSync(target, path, process.platform === "win32" ? "junction" : "dir");
+const fakeChild = (calls) => (cmd, args) => {
+  calls.push({ cmd, args });
+  const c = new EventEmitter();
+  c.stdout = new EventEmitter(); c.stderr = new EventEmitter(); c.pid = 1;
+  setImmediate(() => c.emit("close", 0));
+  return c;
+};
+const PINNED_NODE = "node:24.11.1-bookworm@sha256:9a2ed90cd91b1f3412affe080b62e69b057ba8661d9844e143a6bbd76a23260f";
+
+test("review 01a26c56: a readPaths entry whose real path leaves the repository, reaches its root or the git directory, or does not exist, is BLOCKED before anything starts (container and node-permission)", async () => {
+  const root = fixture();
+  const outside = mkdtempSync(join(tmpdir(), "ai-run-outside-"));
+  try {
+    writeFileSync(join(outside, "secret.txt"), "host secret");
+    linkDir(outside, join(root, "data"));
+    linkDir(root, join(root, "whole"));
+    linkDir(join(root, ".git"), join(root, "gitlink"));
+    const kills = [];
+    const realKill = process.kill;
+    process.kill = (pid) => { kills.push(pid); return true; };
+    try {
+      for (const isolation of ["container", "node-permission"]) {
+        for (const [entry, re] of [["data", /resolves \(symlink\) outside the repository/], ["whole", /resolves \(symlink\) outside the repository, to its root/], ["gitlink", /into the git directory/], ["missing", /does not exist/]]) {
+          const calls = [];
+          const r = await runRunner({ root, runner: runner({ isolation, image: "reg/x@sha256:" + "b".repeat(64), readPaths: [entry] }), outDir: out(root), probe: () => ({ available: true }), spawnImpl: fakeChild(calls) });
+          assert.equal(r.status, "BLOCKED", `${isolation} ${entry}`);
+          assert.match((r.reasons ?? []).join(" "), re, `${isolation} ${entry}`);
+          assert.deepEqual(calls, [], `${isolation} ${entry}: nothing may start`);
+        }
+      }
+    } finally { process.kill = realKill; }
+    assert.deepEqual(kills, []);
+  } finally { rmSync(root, { recursive: true, force: true }); rmSync(outside, { recursive: true, force: true }); }
+});
+
+test("review 01a26c56: a readPaths link that stays inside the repository mounts its verified real path at the declared path", async () => {
+  const root = fixture();
+  try {
+    mkdirSync(join(root, "real-inputs"));
+    writeFileSync(join(root, "real-inputs", "f.txt"), "x");
+    linkDir(join(root, "real-inputs"), join(root, "inputs"));
+    const calls = [];
+    const realKill = process.kill;
+    process.kill = () => true;
+    let r;
+    try {
+      r = await runRunner({ root, runner: runner({ isolation: "container", image: "reg/x@sha256:" + "b".repeat(64), readPaths: ["inputs"] }), outDir: out(root), probe: () => ({ available: true }), spawnImpl: fakeChild(calls) });
+    } finally { process.kill = realKill; }
+    assert.equal(r.status, "RAN");
+    const v = calls[0].args[calls[0].args.indexOf("-v") + 1];
+    assert.equal(v, `${realpathSync(join(root, "real-inputs"))}:/work/inputs:ro`);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+// Real Docker (Linux runners with a daemon, e.g. ubuntu-latest CI). The control proves the threat is real: `docker -v`
+// on a symlink mounts the link's target. The runner must refuse the same entry, and a legitimate input must still mount.
+const dockerProbe = process.platform === "linux" ? probeTier("container") : { available: false };
+test("review 01a26c56, real Docker: docker -v follows a symlink to host data; the container runner refuses that entry and still mounts a real input", { skip: dockerProbe.available ? false : "needs a Linux Docker daemon" }, async () => {
+  const root = fixture();
+  const outside = mkdtempSync(join(tmpdir(), "ai-run-outside-"));
+  try {
+    writeFileSync(join(outside, "secret.txt"), "host secret");
+    linkDir(outside, join(root, "data"));
+    // control: plain docker, no runner, mounts the link's host target
+    const control = spawnSync("docker", ["run", "--rm", "--network", "none", "-v", `${join(root, "data")}:/x:ro`, PINNED_NODE, "node", "-e", "process.stdout.write(require('fs').readFileSync('/x/secret.txt','utf8'))"], { encoding: "utf8", timeout: 600000 });
+    assert.equal(control.status, 0, control.stderr);
+    assert.equal(control.stdout, "host secret", "docker -v follows the symlink: the threat is real");
+    // the runner refuses the same entry before docker starts
+    const refused = await runRunner({ root, runner: runner({ isolation: "container", executable: "node", image: PINNED_NODE, argv: ["data/secret.txt"], readPaths: ["data"] }), outDir: out(root) });
+    assert.equal(refused.status, "BLOCKED");
+    assert.match((refused.reasons ?? []).join(" "), /resolves \(symlink\) outside the repository/);
+    // a real input still mounts and runs
+    mkdirSync(join(root, "inputs"));
+    writeFileSync(join(root, "inputs", "case.mjs"), 'import {readFileSync} from "node:fs";const v=readFileSync("/work/inputs/f.txt","utf8");console.log("TAP version 13\n"+(v==="ok"?"ok":"not ok")+" 1 - c1\n1..1");');
+    writeFileSync(join(root, "inputs", "f.txt"), "ok");
+    const ran = await runRunner({ root, runner: runner({ isolation: "container", executable: "node", image: PINNED_NODE, argv: ["inputs/case.mjs"], readPaths: ["inputs"], timeoutMs: 600000 }), outDir: out(root) });
+    assert.equal(ran.status, "RAN", JSON.stringify(ran).slice(0, 400));
+    assert.match(ran.stdout, /^ok 1 - c1$/m);
+  } finally { rmSync(root, { recursive: true, force: true }); rmSync(outside, { recursive: true, force: true }); }
 });

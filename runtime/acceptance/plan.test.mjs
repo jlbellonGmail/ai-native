@@ -110,13 +110,37 @@ test("RF-24: zero, missing, skipped, unknown are BLOCKED whatever the exit code;
   };
   assert.equal(ev("TAP version 13\n1..0\n", ["c1"]).status, "BLOCKED"); // node -e 0 shaped output
   assert.equal(ev("", ["c1"]).status, "BLOCKED");
-  assert.equal(ev("TAP version 13\nok 1 - c1\n", ["c1", "c2"]).status, "BLOCKED");
-  assert.equal(ev("TAP version 13\nok 1 - c1\nok 2 - c2 # SKIP\n", ["c1", "c2"]).status, "BLOCKED");
-  assert.equal(ev("TAP version 13\nok 1 - c1\nok 2 - surprise\n", ["c1"]).status, "BLOCKED");
-  assert.equal(ev("TAP version 13\nok 1 - c1\nnot ok 2 - c2\n", ["c1", "c2"], 1).status, "FAIL");
-  assert.equal(ev("TAP version 13\nok 1 - c1\nok 2 - c2\n", ["c1", "c2"]).status, "PASS");
-  assert.equal(ev("TAP version 13\nok 1 - c1\n", ["c1"], 3).status, "FAIL");
+  assert.equal(ev("TAP version 13\nok 1 - c1\n1..1\n", ["c1", "c2"]).status, "BLOCKED");
+  assert.equal(ev("TAP version 13\nok 1 - c1\nok 2 - c2 # SKIP\n1..2\n", ["c1", "c2"]).status, "BLOCKED");
+  assert.equal(ev("TAP version 13\nok 1 - c1\nok 2 - surprise\n1..2\n", ["c1"]).status, "BLOCKED");
+  assert.equal(ev("TAP version 13\nok 1 - c1\nnot ok 2 - c2\n1..2\n", ["c1", "c2"], 1).status, "FAIL");
+  assert.equal(ev("TAP version 13\nok 1 - c1\nok 2 - c2\n1..2\n", ["c1", "c2"]).status, "PASS");
+  assert.equal(ev("TAP version 13\nok 1 - c1\n1..1\n", ["c1"], 3).status, "FAIL");
   assert.equal(evaluateObserved({ expectedIds: ["a", "b"], observed: new Map([["a", { status: "pass" }], ["b", { status: "pass" }]]), minObserved: 3 }).status, "BLOCKED");
+});
+
+test("review 01a26c56: a TAP transcript without one consistent plan, or with a bail-out, is BLOCKED even when every expected point is ok", () => {
+  const ev = (out, exitCode = 0) => {
+    const p = parseTap13(out);
+    return evaluateObserved({ expectedIds: ["c1", "c2"], observed: p.cases, parseErrors: p.errors, exitCode });
+  };
+  const blocked = (out, re) => {
+    const r = ev(out);
+    assert.equal(r.status, "BLOCKED", out);
+    assert.ok(r.reasons.some((x) => re.test(x)), `${out}: ${r.reasons.join("; ")}`);
+  };
+  // every expected point is ok and the exit code is 0: only the plan or the bail-out can stop these
+  blocked("TAP version 13\nok 1 - c1\nok 2 - c2\n", /no TAP plan/);
+  blocked("TAP version 13\nok 1 - c1\nok 2 - c2\n1..3\n", /announces 3 test point\(s\), the output has 2/);
+  blocked("TAP version 13\n1..1\nok 1 - c1\nok 2 - c2\n", /announces 1 test point\(s\), the output has 2/);
+  blocked("TAP version 13\n1..2\nok 1 - c1\nok 2 - c2\n1..2\n", /more than one TAP plan/);
+  blocked("TAP version 13\nok 1 - c1\nok 2 - c2\nBail out! database gone\n1..2\n", /bailed out/);
+  blocked("TAP version 13\nok 1 - c1\n    Bail out! nested\nok 2 - c2\n1..2\n", /bailed out/);
+  // a plan at the start counts like one at the end; nested subtest points and plans (indented) belong to their parent
+  assert.equal(ev("TAP version 13\n1..2\nok 1 - c1\nok 2 - c2\n").status, "PASS");
+  assert.equal(ev("TAP version 13\n# Subtest: c1\n    ok 1 - inner\n    1..1\nok 1 - c1\nok 2 - c2\n1..2 # all\n").status, "PASS");
+  // the same through parseStructured, the path feature.mjs and verdict.mjs use
+  assert.ok(parseStructured("tap13", "TAP version 13\nok 1 - c1\nok 2 - c2\n").errors.some((e) => /no TAP plan/.test(e)));
 });
 
 test("Codex review 2026-12-02: caseStatus never hides a runner-level FAIL or BLOCKED behind a per-case PASS", async () => {

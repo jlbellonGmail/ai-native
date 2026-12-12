@@ -64,9 +64,13 @@ export function approvalEvidence({ approvals = [], humanMergers = [], runId, hea
 
 /**
  * @param verdict  parsed verdict JSON or null; @param approval result of approvalEvidence (finalize only)
+ * @param run      { id, attempt } of THIS workflow run (GITHUB_RUN_ID / GITHUB_RUN_ATTEMPT). A PASS is accepted only
+ *                 from the analysis of this same run attempt: a re-run of the publishing job alone downloads the
+ *                 earlier attempt's artifact, and that analysis (target rules, live tip) is not repeated (review
+ *                 01a26c56). An approved NEEDS_HUMAN is bound to the analysis run by approvalEvidence already.
  * @returns {{ findings, check: { pending, conclusion, title, summary } }}
  */
-export function evaluateAcceptance(verdict, { headSha, humanReviewed = false, approval = null, token = null, reviewEnded = null } = {}) {
+export function evaluateAcceptance(verdict, { headSha, humanReviewed = false, approval = null, token = null, reviewEnded = null, run = null } = {}) {
   const blocked = (detail) => ({ findings: [{ code: "ACCEPTANCE_BLOCKED", detail }], check: { pending: false, conclusion: "failure", title: `ACCEPTANCE_BLOCKED: ${detail}`.slice(0, 250), summary: detail } });
   if (!verdict || typeof verdict !== "object" || Array.isArray(verdict) || verdict.schemaVersion !== 1) return blocked("no trusted acceptance verdict for this head SHA");
   if (verdict.headSha !== headSha) return blocked(`acceptance verdict is bound to ${String(verdict.headSha).slice(0, 12)}, not to the head ${String(headSha).slice(0, 12)}`);
@@ -76,7 +80,15 @@ export function evaluateAcceptance(verdict, { headSha, humanReviewed = false, ap
   const summary = (head) => [head, ...reasons.map((r) => `- ${r}`), ...(kinds.length ? ["", "Findings (human decision):", ...kinds.map((k) => `- ${k}`)] : []), "", `findings digest: ${verdict.digest ?? "none"}`].join("\n");
   if (verdict.status === "FAIL") return { findings: [{ code: "ACCEPTANCE_FAIL", detail: reasons[0] ?? "a mandatory acceptance case failed" }], check: { pending: false, conclusion: "failure", title: "ACCEPTANCE_FAIL", summary: summary("A mandatory acceptance case failed in the CI closure.") } };
   if (verdict.status === "BLOCKED") return { findings: [{ code: "ACCEPTANCE_BLOCKED", detail: reasons[0] ?? "acceptance is BLOCKED" }], check: { pending: false, conclusion: "failure", title: "ACCEPTANCE_BLOCKED", summary: summary("Acceptance cannot be closed for this head SHA.") } };
-  if (verdict.status === "PASS") return { findings: [], check: { pending: false, conclusion: "success", title: "ACCEPTANCE_PASS", summary: summary("Every changed feature closed from the CI raw output; no governance finding.") } };
+  if (verdict.status === "PASS") {
+    const a = verdict.analysisRun;
+    const cur = run && /^[0-9]+$/.test(String(run.id ?? "")) && /^[0-9]+$/.test(String(run.attempt ?? "")) ? run : null;
+    if (!cur) return blocked("the current run attempt is unknown: a PASS cannot be bound to its analysis");
+    if (!a || String(a.id) !== String(cur.id) || String(a.attempt) !== String(cur.attempt)) {
+      return blocked(`acceptance verdict comes from analysis ${a ? `run ${String(a.id).slice(0, 20)} attempt ${String(a.attempt).slice(0, 6)}` : "of no recorded run"}, not from this run ${cur.id} attempt ${cur.attempt}: re-run the whole workflow`);
+    }
+    return { findings: [], check: { pending: false, conclusion: "success", title: "ACCEPTANCE_PASS", summary: summary("Every changed feature closed from the CI raw output; no governance finding.") } };
+  }
   // NEEDS_HUMAN: governance findings (contract created/changed, N/A, DOWNGRADE) wait for the human Environment
   // R-4: the approval must name this verdict; without a token (unreadable verdict bytes, no run) nothing can be bound
   const bindLine = token ? `\n\nTo approve, the comment of the ${HUMAN_ENVIRONMENT} approval must contain exactly:\n\n    ${token}` : `\n\nNo approval token could be computed for this run: the approval cannot be bound, so it will be BLOCKED.`;
@@ -186,7 +198,7 @@ function main() {
         approval = approvalEvidence({ approvals, humanMergers: config.governance.humanMergers ?? [], runId, headSha: data.pr.headSha, findingsDigest: raw.digest ?? null, approvedAt, repo, attempt, verdictSha256, verdictRun: raw.analysisRun ?? null });
       } catch (e) { approval = { ok: false, reason: `approval could not be read: ${String(e.message).slice(0, 120)}` }; }
     }
-    acceptance = evaluateAcceptance(raw, { headSha: data.pr.headSha, humanReviewed, approval, token, reviewEnded });
+    acceptance = evaluateAcceptance(raw, { headSha: data.pr.headSha, humanReviewed, approval, token, reviewEnded, run: { id: runId, attempt } });
     if (token && raw?.status === "NEEDS_HUMAN" && !humanReviewed) console.log(`approval token for this run attempt: ${token}`);
   }
   const verdict = terminalReview(evaluateMergeGate({ config, ...data, humanReviewed, expectedHeadSha, acceptance }), reviewEnded);

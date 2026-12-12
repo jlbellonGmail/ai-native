@@ -12,21 +12,36 @@ const addCase = (cases, errors, id, status) => {
   cases.set(id, { status });
 };
 
-/** @returns {{ cases: Map<id,{status}>, errors: string[] }} status: pass | fail | skip */
+/**
+ * @returns {{ cases: Map<id,{status}>, errors: string[] }} status: pass | fail | skip
+ * A complete transcript has exactly one top-level plan (1..N) whose N equals the number of top-level test points, and
+ * no bail-out: a missing, repeated or inconsistent plan, or a `Bail out!` at any depth, is a parse error, so the
+ * runner is BLOCKED whatever its points say (review 01a26c56; the trusted evaluator's parser applies the same rules).
+ */
 export function parseTap13(text) {
   const cases = new Map();
   const errors = [];
   if (!/^TAP version 1[34]\b/m.test(text)) errors.push("not TAP output (no version line)");
   const re = /^(\s*)(not ok|ok)\s+\d+\s*-?\s*(.*?)\s*$/;
+  const plans = [];
+  let points = 0;
+  let bailed = false;
   for (const line of text.split(/\r?\n/)) {
+    if (/^\s*Bail out!/i.test(line)) { bailed = true; continue; }
+    const plan = /^1\.\.(\d+)\s*(#.*)?$/.exec(line); // a top-level plan; nested subtest plans are indented
+    if (plan) { plans.push(Number(plan[1])); continue; }
     const m = re.exec(line);
     if (!m || m[1].length > 0) continue; // nested subtest points belong to their parent
+    points += 1;
     const raw = m[3];
     const directive = /\s#\s*(SKIP|TODO)\b/i.test(raw);
     const id = raw.replace(/\s#\s*(SKIP|TODO)\b.*$/i, "").trim();
     if (!id) { errors.push("a TAP test point has no name"); continue; }
     addCase(cases, errors, id, directive ? "skip" : m[2] === "ok" ? "pass" : "fail");
   }
+  if (bailed) errors.push("the runner bailed out (Bail out!)");
+  if (plans.length !== 1) errors.push(plans.length ? `more than one TAP plan (${plans.length})` : "no TAP plan (1..N): the transcript may be incomplete");
+  else if (plans[0] !== points) errors.push(`the TAP plan announces ${plans[0]} test point(s), the output has ${points}`);
   return { cases, errors };
 }
 
