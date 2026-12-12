@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync, readFileSync
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runRunner, probeTier, tierSatisfies, describeIsolation, resolveExecutable, groupKillTarget } from "./runner.mjs";
+import { runRunner, probeTier, tierSatisfies, describeIsolation, resolveExecutable, groupKillTarget, grantTreeProblem } from "./runner.mjs";
 
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), "ai-run-"));
@@ -308,7 +308,7 @@ test("review 01a26c56: a readPaths link that stays inside the repository mounts 
 // Real Docker (Linux runners with a daemon, e.g. ubuntu-latest CI). The control proves the threat is real: `docker -v`
 // on a symlink mounts the link's target. The runner must refuse the same entry, and a legitimate input must still mount.
 const dockerProbe = process.platform === "linux" ? probeTier("container") : { available: false };
-test("review 01a26c56, real Docker: docker -v follows a symlink to host data; the container runner refuses that entry and still mounts a real input", { skip: dockerProbe.available ? false : "needs a Linux Docker daemon" }, async () => {
+test("review 01a26c56, real Docker: docker -v follows a symlink to host data; the container runner refuses that entry and still mounts a real input", { skip: dockerProbe.available ? false : "needs a Linux Docker daemon", timeout: 900000 }, async () => {
   const root = fixture();
   const outside = mkdtempSync(join(tmpdir(), "ai-run-outside-"));
   try {
@@ -346,14 +346,14 @@ test("review 01a26c7e (HIGH): the node-permission tier refuses a nested link out
       const calls = [];
       const nested = await runRunner({ root, runner: runner({ isolation: "node-permission", readPaths: ["inputs"] }), outDir: out(root), probe: () => ({ available: true }), spawnImpl: fakeChild(calls) });
       assert.equal(nested.status, "BLOCKED");
-      assert.match((nested.reasons ?? []).join(" "), /link inputs.deep.leak resolves outside the repository/);
+      assert.match((nested.reasons ?? []).join(" "), /inputs[/]deep[/]leak is a link under a granted directory/);
       assert.deepEqual(calls, []);
       // a directory entry point "." would grant the whole checkout, .git included
       const dot = await runRunner({ root, runner: runner({ isolation: "node-permission", argv: ["."] }), outDir: out(root), probe: () => ({ available: true }), spawnImpl: fakeChild(calls) });
       assert.equal(dot.status, "BLOCKED");
       assert.match((dot.reasons ?? []).join(" "), /script resolves to the repository root/);
       assert.deepEqual(calls, []);
-      // the container mounts the declared directory; a nested link resolves inside the container's own filesystem
+      // the container invocation is allowed (a fake child here): a nested link resolves inside the container's filesystem
       const ctr = await runRunner({ root, runner: runner({ isolation: "container", image: "reg/x@sha256:" + "b".repeat(64), readPaths: ["inputs"] }), outDir: out(root), probe: () => ({ available: true }), spawnImpl: fakeChild(calls) });
       assert.equal(ctr.status, "RAN");
     } finally { process.kill = realKill; }
@@ -371,5 +371,49 @@ test("review 01a26c7e (LOW), real node --permission: a case that reads through a
     const r = await runRunner({ root, runner: runner({ isolation: "node-permission", argv: ["t/alias.mjs"], readPaths: ["inputs"] }), outDir: out(root) });
     assert.equal(r.status, "RAN", JSON.stringify(r).slice(0, 400));
     assert.match(r.stdout, /^ok 1 - c1$/m);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("review 01a26c8c (HIGH): a granted directory with ANY nested link (even one inside the repository), a nested .git or a '*' in a granted name is BLOCKED; the walk has one bound and never throws", async () => {
+  const root = fixture();
+  try {
+    mkdirSync(join(root, "inputs", "sub"), { recursive: true });
+    mkdirSync(join(root, "other"), { recursive: true });
+    writeFileSync(join(root, "inputs", "f.txt"), "ok");
+    const realKill = process.kill;
+    process.kill = () => true;
+    try {
+      const calls = [];
+      const go = (over) => runRunner({ root, runner: runner({ isolation: "node-permission", ...over }), outDir: out(root), probe: () => ({ available: true }), spawnImpl: fakeChild(calls) });
+      // clean tree: allowed
+      assert.equal((await go({ readPaths: ["inputs"] })).status, "RAN");
+      // an in-repository directory link would expose a tree the walk never saw
+      linkDir(join(root, "other"), join(root, "inputs", "sub", "alias"));
+      const transitive = await go({ readPaths: ["inputs"] });
+      assert.equal(transitive.status, "BLOCKED");
+      assert.match((transitive.reasons ?? []).join(" "), /inputs[/]sub[/]alias is a link under a granted directory/);
+      rmSync(join(root, "inputs", "sub", "alias"), { recursive: true, force: true });
+      // a nested git directory
+      mkdirSync(join(root, "inputs", "sub", ".GIT"));
+      const git = await go({ readPaths: ["inputs"] });
+      assert.equal(git.status, "BLOCKED");
+      assert.match((git.reasons ?? []).join(" "), /[.]GIT is a git directory or file under a granted directory/);
+      rmSync(join(root, "inputs", "sub", ".GIT"), { recursive: true, force: true });
+      // Node reads '*' in a grant as a wildcard (POSIX names may contain it; Windows names cannot)
+      if (process.platform !== "win32") {
+        mkdirSync(join(root, "in*"));
+        const star = await go({ readPaths: ["in*"] });
+        assert.equal(star.status, "BLOCKED");
+        assert.match((star.reasons ?? []).join(" "), /contains '[*]'/);
+      }
+      assert.deepEqual(calls.length, 1, "only the clean run spawned");
+    } finally { process.kill = realKill; }
+    // one bound across all granted directories; an unreadable directory is a problem string, not an exception
+    mkdirSync(join(root, "b1")); mkdirSync(join(root, "b2"));
+    for (const d of ["b1", "b2"]) for (let i = 0; i < 3; i++) writeFileSync(join(root, d, `f${i}`), "x");
+    const realRoot = realpathSync(root);
+    assert.equal(grantTreeProblem(realRoot, [join(realRoot, "b1"), join(realRoot, "b2")], 6), null);
+    assert.match(grantTreeProblem(realRoot, [join(realRoot, "b1"), join(realRoot, "b2")], 5), /more than 5 entries/);
+    assert.match(grantTreeProblem(realRoot, [join(realRoot, "missing")]), /cannot be walked/);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

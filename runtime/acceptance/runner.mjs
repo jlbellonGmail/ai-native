@@ -21,7 +21,7 @@ const inside = (root, p) => p === root || p.startsWith(root.endsWith(sep) ? root
  * the link) while the run reported `isolated: true` (review 01a26c56, HIGH). Returns { reads: [{ lexical, real }] } or
  * { error }. Scope: the declared entries. A symlink nested inside a declared directory resolves inside the container's
  * own filesystem, not the host's; for the node-permission tier, where Node follows nested links (a documented limit of
- * its permission model), see nestedLinkProblem.
+ * its permission model), see grantTreeProblem.
  */
 export function declaredReads(realRoot, readPaths = []) {
   const reads = [];
@@ -39,27 +39,33 @@ export function declaredReads(realRoot, readPaths = []) {
 }
 /**
  * Node's permission model follows a symlink or junction nested inside a granted directory, even to a target outside
- * the grant (documented Node limit; review 01a26c56 follow-up 01a26c7e, HIGH). Before a directory is granted, every
- * link under it is resolved: one whose real path leaves the repository, reaches its root or enters the git directory
- * is a problem. Bounded walk: a tree larger than the bound is refused rather than granted unchecked.
+ * the grant, and reads a nested git directory like any other (documented Node limit; Codex 01a26c7e and 01a26c8c,
+ * HIGH). So the directories to be granted are walked together, under ONE bound, and refused when any entry below them
+ * is a link (in-repository or not: a followed link would reach a tree this walk never saw), is named .git (any case),
+ * has a name that does not round-trip as UTF-8, or cannot be read. A tree larger than the bound is refused rather
+ * than granted unchecked. The declared entry itself may be a link: declaredReads resolved and checked it.
+ * Returns a problem string, or null.
  */
-export function nestedLinkProblem(realRoot, dir, bound = 20000) {
-  const stack = [dir];
+export function grantTreeProblem(realRoot, dirs, bound = 20000) {
+  const label = (abs) => relative(realRoot, abs).split(sep).join("/") || ".";
+  const stack = [...dirs];
   let seen = 0;
-  while (stack.length) {
-    const d = stack.pop();
-    let names;
-    try { names = readdirSync(d); } catch { return `${relative(realRoot, d) || "."} cannot be listed`; }
-    for (const n of names) {
-      if (++seen > bound) return `more than ${bound} entries under ${relative(realRoot, dir) || "."}: too large to grant`;
-      const abs = join(d, n);
-      const st = lstatSync(abs);
-      if (st.isSymbolicLink()) {
-        let real;
-        try { real = realpathSync(abs); } catch { return `link ${relative(realRoot, abs)} does not resolve`; }
-        if (!inside(realRoot, real) || real === realRoot || namesGitDir(relative(realRoot, real))) return `link ${relative(realRoot, abs)} resolves outside the repository, to its root or into the git directory`;
-      } else if (st.isDirectory()) stack.push(abs);
+  try {
+    while (stack.length) {
+      const d = stack.pop();
+      for (const raw of readdirSync(d, { encoding: "buffer" })) {
+        if (++seen > bound) return `more than ${bound} entries under the granted directories: too large to grant`;
+        const name = raw.toString("utf8");
+        if (!Buffer.from(name, "utf8").equals(raw)) return `an entry under ${label(d)} has a name that is not UTF-8`;
+        const abs = join(d, name);
+        if (name.toLowerCase() === ".git") return `${label(abs)} is a git directory or file under a granted directory`;
+        const st = lstatSync(abs);
+        if (st.isSymbolicLink()) return `${label(abs)} is a link under a granted directory (Node would follow it)`;
+        if (st.isDirectory()) stack.push(abs);
+      }
     }
+  } catch (e) {
+    return `a granted directory cannot be walked (${String(e.code ?? e.message).slice(0, 40)})`;
   }
   return null;
 }
@@ -195,18 +201,24 @@ export async function runRunner({ root, runner, outDir, request = {}, minTier = 
     // its root and outside the git directory: a directory entry point such as "." would otherwise grant the whole
     // checkout, .git included (01a26c7e, HIGH)
     const script = runner.argv.find((a) => !a.startsWith("-"));
+    const walk = declared.reads.map((r) => r.real);
     if (script) {
       let real;
       try { real = realpathSync(resolve(cwd, script)); } catch { return blocked("the runner script does not exist"); }
       if (!inside(realRoot, real) || real === realRoot || namesGitDir(relative(realRoot, real))) return blocked("the runner script resolves to the repository root, outside it or into the git directory");
       reads.push(real);
-    }
-    for (const r of reads) {
-      if (!statSync(r).isDirectory()) continue;
-      const problem = nestedLinkProblem(realRoot, r);
-      if (problem) return blocked(`readPaths: ${problem}`);
+      walk.push(real);
     }
     if (pin) reads.push(pin.loaderPath, pin.config);
+    // Node reads "*" in a grant as a wildcard: a literal "*" in a verified name would widen it (01a26c8c, HIGH)
+    if ([...reads, realOut].some((r) => r.includes("*"))) return blocked("a path to grant contains '*', which Node reads as a wildcard");
+    // walk each real directory once: an alias names the same tree, a directory inside another is covered by it
+    let dirs;
+    try { dirs = [...new Set(walk)].filter((r) => statSync(r).isDirectory()); }
+    catch { return blocked("a path to grant cannot be read"); }
+    dirs = dirs.filter((d) => !dirs.some((o) => o !== d && inside(o, d)));
+    const problem = grantTreeProblem(realRoot, dirs);
+    if (problem) return blocked(`readPaths: ${problem}`);
     const flags = ["--permission", ...reads.map((p) => `--allow-fs-read=${p}`), `--allow-fs-write=${realOut}`, `--allow-fs-read=${realOut}`];
     args = [...flags, ...args];
     isolated = true;
