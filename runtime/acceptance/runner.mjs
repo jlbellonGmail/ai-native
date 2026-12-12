@@ -51,9 +51,15 @@ export function canonicalPath(p) {
   if (!Buffer.from(s, "utf8").equals(raw)) throw Object.assign(new Error("real path is not UTF-8"), { code: "ENOTUTF8" });
   return s;
 }
-// a spelling that names a file other than the one its segments suggest: NTFS stream syntax ("x::$DATA") or, on
-// Windows, an 8.3 short name ("GIT~1"); refused before resolution
-const aliasSyntax = (rel) => rel.includes(":") || (process.platform === "win32" && rel.split(/[\\/]/).some((seg) => /~[0-9]/.test(seg)));
+// on Windows, a spelling that names a file other than the one its segments suggest: NTFS stream syntax ("x::$DATA",
+// any ':' after the drive) or an 8.3 short name ("GIT~1": at most 8 characters before the extension, ending ~digits).
+// Refused before resolution. POSIX has neither, so a ':' or '~' there is an ordinary name character (Codex 01a26c9e).
+const SHORT_NAME = /^([^~.]{1,6})~([0-9]{1,6})(\.[^.]{0,3})?$/;
+export const aliasSyntax = (p, platform = process.platform) => {
+  if (platform !== "win32") return false;
+  const rest = String(p).replace(/^[A-Za-z]:/, "");
+  return rest.includes(":") || rest.split(/[\\/]/).some((seg) => { const m = SHORT_NAME.exec(seg); return Boolean(m) && m[1].length + 1 + m[2].length <= 8; });
+};
 /**
  * Node's permission model follows a symlink or junction nested inside a granted directory, even to a target outside
  * the grant, and reads a nested git directory like any other (documented Node limit; Codex 01a26c7e and 01a26c8c,
@@ -216,12 +222,13 @@ export async function runRunner({ root, runner, outDir, request = {}, minTier = 
     if (runner.executable !== "node") return blocked("node-permission tier applies to node runners only");
     const declared = declaredReads(realRoot, runner.readPaths ?? []);
     if (declared.error) return blocked(declared.error);
-    const croot = canonicalPath(realRoot);
+    let croot, cout;
+    try { croot = canonicalPath(realRoot); cout = canonicalPath(realOut); } catch { return blocked("the repository or the output directory cannot be resolved"); }
     // NODE_OPTIONS takes permission flags too: copied from the host it would rewrite the grant built here (01a26c96).
     // A pinned run sets its own value above.
     if (!pin && Object.keys(env).some((n) => n.toUpperCase() === "NODE_OPTIONS")) return blocked("NODE_OPTIONS cannot be passed to the node-permission tier");
     // the output directory is granted read and write: it must not contain the checkout (01a26c96)
-    if (inside(realOut, realRoot) || inside(canonicalPath(realOut), croot)) return blocked("the output directory contains the repository");
+    if (inside(realOut, realRoot) || inside(cout, croot)) return blocked("the output directory contains the repository");
     // the grant names the real path (what the process reads through any link) and the verified declared path, so a
     // case that opens an in-repository alias keeps working (01a26c7e, LOW)
     const reads = [...new Set(declared.reads.flatMap((r) => [r.real, r.lexical]))];

@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync, readFileSync
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runRunner, probeTier, tierSatisfies, describeIsolation, resolveExecutable, groupKillTarget, grantTreeProblem } from "./runner.mjs";
+import { runRunner, probeTier, tierSatisfies, describeIsolation, resolveExecutable, groupKillTarget, grantTreeProblem, aliasSyntax } from "./runner.mjs";
 
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), "ai-run-"));
@@ -432,7 +432,7 @@ test("review 01a26c96: stream or short-name spellings, NODE_OPTIONS from the hos
       // NTFS stream syntax names another file than its segments suggest (on POSIX ':' is refused the same way)
       const stream = await go({ readPaths: ["inputs::$DATA"] });
       assert.equal(stream.status, "BLOCKED");
-      assert.match(reason(stream), /stream or short-name syntax/);
+      if (process.platform === "win32") assert.match(reason(stream), /stream or short-name syntax/);
       const scriptStream = await go({ argv: ["t/ok.mjs::$DATA"] });
       assert.equal(scriptStream.status, "BLOCKED");
       if (process.platform === "win32") {
@@ -451,6 +451,25 @@ test("review 01a26c96: stream or short-name spellings, NODE_OPTIONS from the hos
       assert.deepEqual(calls, []);
       // the plain case still runs
       assert.equal((await go({ readPaths: ["inputs"] })).status, "RAN");
+    } finally { process.kill = realKill; }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("review 01a26c9e: the alias-spelling check refuses only Windows stream syntax and real 8.3 short names; a drive letter, long '~' names and POSIX names pass; an absolute in-checkout script still runs", async () => {
+  for (const [p, want] of [["inputs::$DATA", true], ["t/ok.mjs:x", true], ["GIT~1", true], ["a/PROGRA~2/b", true], ["INPUTS~1.TXT", true],
+    [String.raw`C:\repo\t\ok.mjs`, false], ["c:/repo/t/ok.mjs", false], ["build~2026", false], ["notes~", false], ["inputs", false]]) {
+    assert.equal(aliasSyntax(p, "win32"), want, p);
+  }
+  assert.equal(aliasSyntax("a:b/GIT~1", "linux"), false);
+  const root = fixture();
+  try {
+    const realKill = process.kill;
+    process.kill = () => true;
+    try {
+      const calls = [];
+      const abs = join(realpathSync(root), "t", "ok.mjs");
+      const r = await runRunner({ root, runner: runner({ isolation: "node-permission", argv: [abs] }), outDir: out(root), probe: () => ({ available: true }), spawnImpl: fakeChild(calls) });
+      assert.equal(r.status, "RAN", JSON.stringify(r.reasons));
     } finally { process.kill = realKill; }
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
