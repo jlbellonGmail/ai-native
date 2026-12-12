@@ -5,7 +5,7 @@
 // the command starts; an unavailable tier is BLOCKED, never downgraded.
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { delimiter, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { TIER_RANK, checkArgv, checkExecutable, namesGitDir } from "./contract.mjs";
 import { normalizeRepoPath } from "./manifest.mjs";
@@ -20,8 +20,8 @@ const inside = (root, p) => p === root || p.startsWith(root.endsWith(sep) ? root
  * git directory. A lexical check alone let a symlinked entry mount host data into the container (`docker -v` follows
  * the link) while the run reported `isolated: true` (review 01a26c56, HIGH). Returns { reads: [{ lexical, real }] } or
  * { error }. Scope: the declared entries. A symlink nested inside a declared directory resolves inside the container's
- * own filesystem, not the host's. In the node-permission tier Node's permission model follows such nested links (a
- * documented Node limit), which this check does not walk.
+ * own filesystem, not the host's; for the node-permission tier, where Node follows nested links (a documented limit of
+ * its permission model), see nestedLinkProblem.
  */
 export function declaredReads(realRoot, readPaths = []) {
   const reads = [];
@@ -36,6 +36,32 @@ export function declaredReads(realRoot, readPaths = []) {
     if (!reads.some((r) => r.lexical === lexical)) reads.push({ lexical, real });
   }
   return { reads };
+}
+/**
+ * Node's permission model follows a symlink or junction nested inside a granted directory, even to a target outside
+ * the grant (documented Node limit; review 01a26c56 follow-up 01a26c7e, HIGH). Before a directory is granted, every
+ * link under it is resolved: one whose real path leaves the repository, reaches its root or enters the git directory
+ * is a problem. Bounded walk: a tree larger than the bound is refused rather than granted unchecked.
+ */
+export function nestedLinkProblem(realRoot, dir, bound = 20000) {
+  const stack = [dir];
+  let seen = 0;
+  while (stack.length) {
+    const d = stack.pop();
+    let names;
+    try { names = readdirSync(d); } catch { return `${relative(realRoot, d) || "."} cannot be listed`; }
+    for (const n of names) {
+      if (++seen > bound) return `more than ${bound} entries under ${relative(realRoot, dir) || "."}: too large to grant`;
+      const abs = join(d, n);
+      const st = lstatSync(abs);
+      if (st.isSymbolicLink()) {
+        let real;
+        try { real = realpathSync(abs); } catch { return `link ${relative(realRoot, abs)} does not resolve`; }
+        if (!inside(realRoot, real) || real === realRoot || namesGitDir(relative(realRoot, real))) return `link ${relative(realRoot, abs)} resolves outside the repository, to its root or into the git directory`;
+      } else if (st.isDirectory()) stack.push(abs);
+    }
+  }
+  return null;
 }
 const sha256 = (b) => createHash("sha256").update(b).digest("hex");
 
@@ -162,11 +188,24 @@ export async function runRunner({ root, runner, outDir, request = {}, minTier = 
     if (runner.executable !== "node") return blocked("node-permission tier applies to node runners only");
     const declared = declaredReads(realRoot, runner.readPaths ?? []);
     if (declared.error) return blocked(declared.error);
-    // the permission grant names the real path: the one the process actually reads through any symlink
-    const reads = [...new Set(declared.reads.map((r) => r.real))];
-    // the script itself must be readable: first non-flag argv token
+    // the grant names the real path (what the process reads through any link) and the verified declared path, so a
+    // case that opens an in-repository alias keeps working (01a26c7e, LOW)
+    const reads = [...new Set(declared.reads.flatMap((r) => [r.real, r.lexical]))];
+    // the script itself must be readable: first non-flag argv token. Its real path must stay inside the repository, off
+    // its root and outside the git directory: a directory entry point such as "." would otherwise grant the whole
+    // checkout, .git included (01a26c7e, HIGH)
     const script = runner.argv.find((a) => !a.startsWith("-"));
-    if (script) reads.push(resolve(cwd, script));
+    if (script) {
+      let real;
+      try { real = realpathSync(resolve(cwd, script)); } catch { return blocked("the runner script does not exist"); }
+      if (!inside(realRoot, real) || real === realRoot || namesGitDir(relative(realRoot, real))) return blocked("the runner script resolves to the repository root, outside it or into the git directory");
+      reads.push(real);
+    }
+    for (const r of reads) {
+      if (!statSync(r).isDirectory()) continue;
+      const problem = nestedLinkProblem(realRoot, r);
+      if (problem) return blocked(`readPaths: ${problem}`);
+    }
     if (pin) reads.push(pin.loaderPath, pin.config);
     const flags = ["--permission", ...reads.map((p) => `--allow-fs-read=${p}`), `--allow-fs-write=${realOut}`, `--allow-fs-read=${realOut}`];
     args = [...flags, ...args];

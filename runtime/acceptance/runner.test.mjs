@@ -253,6 +253,12 @@ const fakeChild = (calls) => (cmd, args) => {
   return c;
 };
 const PINNED_NODE = "node:24.11.1-bookworm@sha256:9a2ed90cd91b1f3412affe080b62e69b057ba8661d9844e143a6bbd76a23260f";
+// the source of a one-point TAP case that passes when the file at `path` reads "ok" (built with JSON.stringify, so the
+// generated program never depends on escape sequences in this file)
+const CASE_READING = (path) => `import {readFileSync} from "node:fs";
+const v = readFileSync(${JSON.stringify(path)}, "utf8");
+console.log(["TAP version 13", (v === "ok" ? "ok" : "not ok") + " 1 - c1", "1..1"].join(String.fromCharCode(10)));
+`;
 
 test("review 01a26c56: a readPaths entry whose real path leaves the repository, reaches its root or the git directory, or does not exist, is BLOCKED before anything starts (container and node-permission)", async () => {
   const root = fixture();
@@ -312,16 +318,58 @@ test("review 01a26c56, real Docker: docker -v follows a symlink to host data; th
     const control = spawnSync("docker", ["run", "--rm", "--network", "none", "-v", `${join(root, "data")}:/x:ro`, PINNED_NODE, "node", "-e", "process.stdout.write(require('fs').readFileSync('/x/secret.txt','utf8'))"], { encoding: "utf8", timeout: 600000 });
     assert.equal(control.status, 0, control.stderr);
     assert.equal(control.stdout, "host secret", "docker -v follows the symlink: the threat is real");
-    // the runner refuses the same entry before docker starts
-    const refused = await runRunner({ root, runner: runner({ isolation: "container", executable: "node", image: PINNED_NODE, argv: ["data/secret.txt"], readPaths: ["data"] }), outDir: out(root) });
+    // a real input: a case that reads a declared file and prints one TAP point
+    mkdirSync(join(root, "inputs"));
+    writeFileSync(join(root, "inputs", "case.mjs"), CASE_READING("/work/inputs/f.txt"));
+    writeFileSync(join(root, "inputs", "f.txt"), "ok");
+    // the runner refuses the symlinked entry before docker starts; the script is legitimate, so only readPaths can block
+    const refused = await runRunner({ root, runner: runner({ isolation: "container", executable: "node", image: PINNED_NODE, argv: ["inputs/case.mjs"], readPaths: ["inputs", "data"], timeoutMs: 600000 }), outDir: out(root) });
     assert.equal(refused.status, "BLOCKED");
     assert.match((refused.reasons ?? []).join(" "), /resolves \(symlink\) outside the repository/);
-    // a real input still mounts and runs
-    mkdirSync(join(root, "inputs"));
-    writeFileSync(join(root, "inputs", "case.mjs"), 'import {readFileSync} from "node:fs";const v=readFileSync("/work/inputs/f.txt","utf8");console.log("TAP version 13\n"+(v==="ok"?"ok":"not ok")+" 1 - c1\n1..1");');
-    writeFileSync(join(root, "inputs", "f.txt"), "ok");
     const ran = await runRunner({ root, runner: runner({ isolation: "container", executable: "node", image: PINNED_NODE, argv: ["inputs/case.mjs"], readPaths: ["inputs"], timeoutMs: 600000 }), outDir: out(root) });
     assert.equal(ran.status, "RAN", JSON.stringify(ran).slice(0, 400));
     assert.match(ran.stdout, /^ok 1 - c1$/m);
   } finally { rmSync(root, { recursive: true, force: true }); rmSync(outside, { recursive: true, force: true }); }
+});
+
+test("review 01a26c7e (HIGH): the node-permission tier refuses a nested link out of a granted directory and a script that resolves to the repository root; the container tier keeps nested links inside the container", async () => {
+  const root = fixture();
+  const outside = mkdtempSync(join(tmpdir(), "ai-run-outside-"));
+  try {
+    writeFileSync(join(outside, "secret.txt"), "host secret");
+    mkdirSync(join(root, "inputs", "deep"), { recursive: true });
+    writeFileSync(join(root, "inputs", "f.txt"), "ok");
+    linkDir(outside, join(root, "inputs", "deep", "leak"));
+    const realKill = process.kill;
+    process.kill = () => true;
+    try {
+      const calls = [];
+      const nested = await runRunner({ root, runner: runner({ isolation: "node-permission", readPaths: ["inputs"] }), outDir: out(root), probe: () => ({ available: true }), spawnImpl: fakeChild(calls) });
+      assert.equal(nested.status, "BLOCKED");
+      assert.match((nested.reasons ?? []).join(" "), /link inputs.deep.leak resolves outside the repository/);
+      assert.deepEqual(calls, []);
+      // a directory entry point "." would grant the whole checkout, .git included
+      const dot = await runRunner({ root, runner: runner({ isolation: "node-permission", argv: ["."] }), outDir: out(root), probe: () => ({ available: true }), spawnImpl: fakeChild(calls) });
+      assert.equal(dot.status, "BLOCKED");
+      assert.match((dot.reasons ?? []).join(" "), /script resolves to the repository root/);
+      assert.deepEqual(calls, []);
+      // the container mounts the declared directory; a nested link resolves inside the container's own filesystem
+      const ctr = await runRunner({ root, runner: runner({ isolation: "container", image: "reg/x@sha256:" + "b".repeat(64), readPaths: ["inputs"] }), outDir: out(root), probe: () => ({ available: true }), spawnImpl: fakeChild(calls) });
+      assert.equal(ctr.status, "RAN");
+    } finally { process.kill = realKill; }
+  } finally { rmSync(root, { recursive: true, force: true }); rmSync(outside, { recursive: true, force: true }); }
+});
+
+const permProbe = probeTier("node-permission");
+test("review 01a26c7e (LOW), real node --permission: a case that reads through an in-repository alias still runs", { skip: permProbe.available ? false : "the Node permission model is not available" }, async () => {
+  const root = fixture();
+  try {
+    mkdirSync(join(root, "real-inputs"));
+    writeFileSync(join(root, "real-inputs", "f.txt"), "ok");
+    linkDir(join(root, "real-inputs"), join(root, "inputs"));
+    writeFileSync(join(root, "t", "alias.mjs"), CASE_READING("inputs/f.txt"));
+    const r = await runRunner({ root, runner: runner({ isolation: "node-permission", argv: ["t/alias.mjs"], readPaths: ["inputs"] }), outDir: out(root) });
+    assert.equal(r.status, "RAN", JSON.stringify(r).slice(0, 400));
+    assert.match(r.stdout, /^ok 1 - c1$/m);
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });
