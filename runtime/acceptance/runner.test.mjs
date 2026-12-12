@@ -417,3 +417,40 @@ test("review 01a26c8c (HIGH): a granted directory with ANY nested link (even one
     assert.match(grantTreeProblem(realRoot, [join(realRoot, "missing")]), /cannot be walked/);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+test("review 01a26c96: stream or short-name spellings, NODE_OPTIONS from the host and an output directory holding the checkout are BLOCKED in the node-permission tier before anything starts", async () => {
+  const root = fixture();
+  try {
+    mkdirSync(join(root, "inputs"), { recursive: true });
+    writeFileSync(join(root, "inputs", "f.txt"), "ok");
+    const realKill = process.kill;
+    process.kill = () => true;
+    try {
+      const calls = [];
+      const go = (over, extra = {}) => runRunner({ root, runner: runner({ isolation: "node-permission", ...over }), outDir: out(root), probe: () => ({ available: true }), spawnImpl: fakeChild(calls), ...extra });
+      const reason = (r) => (r.reasons ?? []).join(" ");
+      // NTFS stream syntax names another file than its segments suggest (on POSIX ':' is refused the same way)
+      const stream = await go({ readPaths: ["inputs::$DATA"] });
+      assert.equal(stream.status, "BLOCKED");
+      assert.match(reason(stream), /stream or short-name syntax/);
+      const scriptStream = await go({ argv: ["t/ok.mjs::$DATA"] });
+      assert.equal(scriptStream.status, "BLOCKED");
+      if (process.platform === "win32") {
+        const short = await go({ readPaths: ["INPUTS~1"] });
+        assert.equal(short.status, "BLOCKED");
+        assert.match(reason(short), /stream or short-name syntax/);
+      }
+      // NODE_OPTIONS carries permission flags: copied from the host it would rewrite the grant
+      const opts = await go({ env: ["SystemRoot", "NODE_OPTIONS"] }, { hostEnv: { ...process.env, NODE_OPTIONS: "--allow-fs-read=*" } });
+      assert.equal(opts.status, "BLOCKED");
+      assert.match(reason(opts), /NODE_OPTIONS cannot be passed/);
+      // the output directory is granted read and write: one that contains the checkout is refused
+      const wide = await runRunner({ root, runner: runner({ isolation: "node-permission" }), outDir: join(root, ".."), probe: () => ({ available: true }), spawnImpl: fakeChild(calls) });
+      assert.equal(wide.status, "BLOCKED");
+      assert.match(reason(wide), /output directory contains the repository/);
+      assert.deepEqual(calls, []);
+      // the plain case still runs
+      assert.equal((await go({ readPaths: ["inputs"] })).status, "RAN");
+    } finally { process.kill = realKill; }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

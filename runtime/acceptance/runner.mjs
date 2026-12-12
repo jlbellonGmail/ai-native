@@ -5,7 +5,7 @@
 // the command starts; an unavailable tier is BLOCKED, never downgraded.
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, opendirSync, openSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { delimiter, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { TIER_RANK, checkArgv, checkExecutable, namesGitDir } from "./contract.mjs";
 import { normalizeRepoPath } from "./manifest.mjs";
@@ -25,18 +25,35 @@ const inside = (root, p) => p === root || p.startsWith(root.endsWith(sep) ? root
  */
 export function declaredReads(realRoot, readPaths = []) {
   const reads = [];
+  let croot;
+  try { croot = canonicalPath(realRoot); } catch { return { error: "the repository root cannot be resolved" }; }
   for (const p of readPaths) {
     const lexical = resolve(realRoot, p);
     if (!inside(realRoot, lexical) || lexical === realRoot || lexical.split(sep).includes(".git")) return { error: "readPaths must be declared inputs, never the repository root or the git directory" };
+    if (aliasSyntax(String(p))) return { error: `readPaths entry ${JSON.stringify(String(p)).slice(0, 80)} uses stream or short-name syntax` };
     let real;
-    try { real = realpathSync(lexical); } catch { return { error: `readPaths entry ${JSON.stringify(String(p)).slice(0, 80)} does not exist` }; }
-    if (!inside(realRoot, real) || real === realRoot || namesGitDir(relative(realRoot, real))) {
+    try { real = canonicalPath(lexical); } catch { return { error: `readPaths entry ${JSON.stringify(String(p)).slice(0, 80)} does not exist or its real path is not UTF-8` }; }
+    if (!inside(croot, real) || real === croot || namesGitDir(relative(croot, real))) {
       return { error: `readPaths entry ${JSON.stringify(String(p)).slice(0, 80)} resolves (symlink) outside the repository, to its root or into the git directory` };
     }
     if (!reads.some((r) => r.lexical === lexical)) reads.push({ lexical, real });
   }
   return { reads };
 }
+/**
+ * The canonical, byte-faithful real path (Codex 01a26c96). The native resolver canonicalises Windows case variants,
+ * 8.3 short names and stream syntax, which the JavaScript resolver keeps as spelled. A POSIX link target whose bytes
+ * are not UTF-8 is refused instead of being decoded to the name of another tree. Throws when unresolvable.
+ */
+export function canonicalPath(p) {
+  const raw = realpathSync.native(p, { encoding: "buffer" });
+  const s = raw.toString("utf8");
+  if (!Buffer.from(s, "utf8").equals(raw)) throw Object.assign(new Error("real path is not UTF-8"), { code: "ENOTUTF8" });
+  return s;
+}
+// a spelling that names a file other than the one its segments suggest: NTFS stream syntax ("x::$DATA") or, on
+// Windows, an 8.3 short name ("GIT~1"); refused before resolution
+const aliasSyntax = (rel) => rel.includes(":") || (process.platform === "win32" && rel.split(/[\\/]/).some((seg) => /~[0-9]/.test(seg)));
 /**
  * Node's permission model follows a symlink or junction nested inside a granted directory, even to a target outside
  * the grant, and reads a nested git directory like any other (documented Node limit; Codex 01a26c7e and 01a26c8c,
@@ -53,16 +70,21 @@ export function grantTreeProblem(realRoot, dirs, bound = 20000) {
   try {
     while (stack.length) {
       const d = stack.pop();
-      for (const raw of readdirSync(d, { encoding: "buffer" })) {
-        if (++seen > bound) return `more than ${bound} entries under the granted directories: too large to grant`;
-        const name = raw.toString("utf8");
-        if (!Buffer.from(name, "utf8").equals(raw)) return `an entry under ${label(d)} has a name that is not UTF-8`;
-        const abs = join(d, name);
-        if (name.toLowerCase() === ".git") return `${label(abs)} is a git directory or file under a granted directory`;
-        const st = lstatSync(abs);
-        if (st.isSymbolicLink()) return `${label(abs)} is a link under a granted directory (Node would follow it)`;
-        if (st.isDirectory()) stack.push(abs);
-      }
+      // entries are read one at a time, so the bound limits enumeration itself, not only what is checked after it
+      const dir = opendirSync(d, { encoding: "buffer" });
+      try {
+        for (let ent = dir.readSync(); ent; ent = dir.readSync()) {
+          if (++seen > bound) return `more than ${bound} entries under the granted directories: too large to grant`;
+          const raw = ent.name;
+          const name = raw.toString("utf8");
+          if (!Buffer.from(name, "utf8").equals(raw)) return `an entry under ${label(d)} has a name that is not UTF-8`;
+          const abs = join(d, name);
+          if (name.toLowerCase() === ".git") return `${label(abs)} is a git directory or file under a granted directory`;
+          const st = lstatSync(abs);
+          if (st.isSymbolicLink()) return `${label(abs)} is a link under a granted directory (Node would follow it)`;
+          if (st.isDirectory()) stack.push(abs);
+        }
+      } finally { dir.closeSync(); }
     }
   } catch (e) {
     return `a granted directory cannot be walked (${String(e.code ?? e.message).slice(0, 40)})`;
@@ -194,6 +216,12 @@ export async function runRunner({ root, runner, outDir, request = {}, minTier = 
     if (runner.executable !== "node") return blocked("node-permission tier applies to node runners only");
     const declared = declaredReads(realRoot, runner.readPaths ?? []);
     if (declared.error) return blocked(declared.error);
+    const croot = canonicalPath(realRoot);
+    // NODE_OPTIONS takes permission flags too: copied from the host it would rewrite the grant built here (01a26c96).
+    // A pinned run sets its own value above.
+    if (!pin && Object.keys(env).some((n) => n.toUpperCase() === "NODE_OPTIONS")) return blocked("NODE_OPTIONS cannot be passed to the node-permission tier");
+    // the output directory is granted read and write: it must not contain the checkout (01a26c96)
+    if (inside(realOut, realRoot) || inside(canonicalPath(realOut), croot)) return blocked("the output directory contains the repository");
     // the grant names the real path (what the process reads through any link) and the verified declared path, so a
     // case that opens an in-repository alias keeps working (01a26c7e, LOW)
     const reads = [...new Set(declared.reads.flatMap((r) => [r.real, r.lexical]))];
@@ -204,8 +232,9 @@ export async function runRunner({ root, runner, outDir, request = {}, minTier = 
     const walk = declared.reads.map((r) => r.real);
     if (script) {
       let real;
-      try { real = realpathSync(resolve(cwd, script)); } catch { return blocked("the runner script does not exist"); }
-      if (!inside(realRoot, real) || real === realRoot || namesGitDir(relative(realRoot, real))) return blocked("the runner script resolves to the repository root, outside it or into the git directory");
+      if (aliasSyntax(script)) return blocked("the runner script uses stream or short-name syntax");
+      try { real = canonicalPath(resolve(cwd, script)); } catch { return blocked("the runner script does not exist or its real path is not UTF-8"); }
+      if (!inside(croot, real) || real === croot || namesGitDir(relative(croot, real))) return blocked("the runner script resolves to the repository root, outside it or into the git directory");
       reads.push(real);
       walk.push(real);
     }
@@ -217,7 +246,7 @@ export async function runRunner({ root, runner, outDir, request = {}, minTier = 
     try { dirs = [...new Set(walk)].filter((r) => statSync(r).isDirectory()); }
     catch { return blocked("a path to grant cannot be read"); }
     dirs = dirs.filter((d) => !dirs.some((o) => o !== d && inside(o, d)));
-    const problem = grantTreeProblem(realRoot, dirs);
+    const problem = grantTreeProblem(croot, dirs);
     if (problem) return blocked(`readPaths: ${problem}`);
     const flags = ["--permission", ...reads.map((p) => `--allow-fs-read=${p}`), `--allow-fs-write=${realOut}`, `--allow-fs-read=${realOut}`];
     args = [...flags, ...args];
