@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { judgeAll, readObservation } from "./support/judging.mjs";
+import { judgeAll, need, readObservation } from "./support/judging.mjs";
 
 export const JUDGMENTS = [
   ["A-01", (o) => {
@@ -54,7 +54,7 @@ export const JUDGMENTS = [
   ["A-14", (o) => {
     for (const s of ["BLOCKED", "STALE", "NOT_RUN"]) { assert.equal(o.statuses[s].result, "ERROR", s); assert.equal(o.statuses[s].blocking, true, s); }
     assert.equal(o.fail, "FAIL");
-    assert.notEqual(o.consolidated, "PASS");
+    assert.notEqual(need(o, "consolidated", "string"), "PASS");
   }],
   ["A-15", (o) => {
     assert.equal(o.ok, true);
@@ -96,7 +96,8 @@ export const JUDGMENTS = [
     assert.equal(typeof o.secretText, "string");
     assert.ok(!o.secretText.includes("hunter2"));
     assert.equal(o.unreadableStatus, "BLOCKED");
-    assert.notEqual(o.fingerprintA, o.fingerprintB);
+    // two fingerprints (sha256: strings): distinct values, never two omissions or two copies of one shared object
+    assert.notEqual(need(o, "fingerprintA", "digest"), need(o, "fingerprintB", "digest"));
   }],
   ["A-27", (o) => {
     assert.equal(o.consumerOwned, "OK");
@@ -119,7 +120,7 @@ export const JUDGMENTS = [
   ["A-31", (o) => {
     assert.equal(o.approved, "PASS");
     // the old approval no longer clears it (pending again) and the revision moved (STALE): never PASS
-    assert.notEqual(o.afterStatus, "PASS");
+    assert.notEqual(need(o, "afterStatus", "string"), "PASS");
     assert.equal(o.afterBlocking, true);
     assert.deepEqual(o.afterPending, ["NOT_APPLICABLE_PENDING_APPROVAL"]);
   }],

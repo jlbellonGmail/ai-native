@@ -13,7 +13,7 @@ import { main, CLI_VERSION } from "../../../runtime/cli/ai-native.mjs";
 import { upgrade } from "../../../runtime/bootstrap/upgrade.mjs";
 import { sha256 } from "../../../runtime/bootstrap/cache.mjs";
 import { record, workingTreeRelease } from "./working-tree-release.mjs";
-import { digestOf, plain as p } from "./observation.mjs";
+import { childMain, digestOf, hashOf, plain as p } from "./observation.mjs";
 
 export const SOURCES = Object.freeze(["v4.0.1", "v4.0.2", "v3.4.2", "v3.4.3"]);
 
@@ -24,7 +24,8 @@ const URL_OF = (v, name) => `https://github.com/${SLUG}/releases/download/${v}/$
 const reply = (body, status = 200) => ({ ok: status < 300, status, json: async () => body, arrayBuffer: async () => { const b = Buffer.from(body); return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength); } });
 const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8" });
 const files = (root) => readdirSync(root, { recursive: true }).map(String).filter((q) => !/^\.git([\\/]|$)/.test(q)).sort();
-const snap = (root) => Object.fromEntries(files(root).flatMap((q) => { try { return [[q, sha256(readFileSync(join(root, q)))]]; } catch { return []; } }));
+// each file measured with node:crypto: the product's sha256 is an input of the fake GitHub only, never of a snapshot
+const snap = (root) => Object.fromEntries(files(root).flatMap((q) => { try { return [[q, hashOf(readFileSync(join(root, q)))]]; } catch { return []; } }));
 const state = (root) => ({ files: snap(root), status: git(root, "status", "--porcelain", "-uall"), index: git(root, "ls-files", "-s") });
 const lockOf = (project) => JSON.parse(readFileSync(join(project, "ai-native.lock.json"), "utf8"));
 
@@ -67,6 +68,7 @@ function world(s, { releases, revocations }) {
   };
   const spawn = (cmd, args, opts) => {
     if (cmd === "gh") {
+      basename(args[2]); // the suite's mock read the asset argument first: a call without it throws, as it did
       const signer = args[args.indexOf("--signer-workflow") + 1];
       if (signer !== SIGNER) return { status: 1, stderr: "verification failed: no matching attestations" };
       return { status: 0 };
@@ -113,18 +115,17 @@ export async function upgradeFrom(source, target = release("v4.1.0")) {
     git(project, "-c", "user.email=t@example.invalid", "-c", "user.name=t", "commit", "-qm", "owned files");
     const bundle = join(s.tmp("bundle"), "b.tar.gz");
     writeFileSync(bundle, target.rel.bytes);
-    const attestationRecord = record(target.rel, SLUG);
 
     // forced failure after the first write: exact rollback of files, index and status
     const before = digestOf(state(project));
-    const failed = await upgrade({ projectRoot: project, cacheRoot: cache, bundleFile: bundle, attestationRecord, offline: true, afterWrite: () => { throw new Error("injected failure"); } });
+    const failed = await upgrade({ projectRoot: project, cacheRoot: cache, bundleFile: bundle, attestationRecord: record(target.rel, SLUG), offline: true, afterWrite: () => { throw new Error("injected failure"); } });
     const failedStatus = p(failed.status);
     const failedText = p(failed.text);
     const afterFailure = digestOf(state(project));
     const cutoffAfterFailure = existsSync(join(project, "acceptance", "legacy-cutoff.json"));
     const acceptanceDirAfterFailure = existsSync(join(project, "acceptance"));
 
-    const ok = await upgrade({ projectRoot: project, cacheRoot: cache, bundleFile: bundle, attestationRecord, offline: true });
+    const ok = await upgrade({ projectRoot: project, cacheRoot: cache, bundleFile: bundle, attestationRecord: record(target.rel, SLUG), offline: true });
     const okState = p(ok.state);
     void ok.text; // the suite's assertion message, read as it was
     const lockVersion = p(lockOf(project).platform.version);
@@ -138,7 +139,7 @@ export async function upgradeFrom(source, target = release("v4.1.0")) {
 
     // the same verified bundle again: same managed state, nothing deleted or duplicated
     const after1 = digestOf(snap(project));
-    const again = await upgrade({ projectRoot: project, cacheRoot: cache, bundleFile: bundle, attestationRecord, offline: true });
+    const again = await upgrade({ projectRoot: project, cacheRoot: cache, bundleFile: bundle, attestationRecord: record(target.rel, SLUG), offline: true });
     const againState = p(again.state);
     void again.text; // the suite's assertion message, read as it was
     return { initExit, before, failedStatus, failedText, afterFailure, cutoffAfterFailure, acceptanceDirAfterFailure, okState, lockVersion, owned, app, cutoffSlugs, cutoffFrom, warnings, after1, againState, afterAgain: digestOf(snap(project)) };
@@ -168,3 +169,5 @@ export async function upgradeLifecycle() {
   for (const source of SOURCES) sources[source] = await upgradeFrom(source, target);
   return { sources, rejected: await upgradeRejected(target) };
 }
+
+await childMain(import.meta, { upgradeLifecycle });

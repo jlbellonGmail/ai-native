@@ -33,6 +33,23 @@ function observed(observation, id) {
   return c.value;
 }
 
+const DIGEST = /^sha256:[0-9a-f]{64}$/;
+/**
+ * An own field of an observed record, of the stated kind: "digest", "array", "object" or a typeof name. A comparison
+ * between two observed values (equal, notEqual) reads its operands through need(): a missing or mistyped field fails the
+ * case, so an omission is never equal to another omission, nor unequal to a status (Codex review of M2).
+ */
+export function need(observed, key, kind) {
+  if (!own(observed, key)) throw new Error(`the observation has no ${key}`);
+  const v = observed[key];
+  const ok = kind === "digest" ? typeof v === "string" && DIGEST.test(v)
+    : kind === "array" ? Array.isArray(v)
+    : kind === "object" ? v !== null && typeof v === "object" && !Array.isArray(v)
+    : typeof v === kind;
+  if (!ok) throw new Error(`${key} is not a ${kind}`);
+  return v;
+}
+
 /** Judges an observation with [id, check(value)] pairs and prints one TAP point per case. */
 export async function judgeAll(judgments, observation) {
   if (!own(observation, "v") || observation.v !== 1) throw new Error("the observation is not version 1");

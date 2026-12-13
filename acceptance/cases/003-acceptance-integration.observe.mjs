@@ -16,9 +16,7 @@ import { deriveReviewOutcome } from "../../runtime/circuit/independent-review.mj
 import { admitSource, loadUpgradeMatrix } from "../../runtime/bootstrap/upgrade-matrix.mjs";
 import { sha256Hex } from "../../runtime/acceptance/impact.mjs";
 import { makeConsumer, put, git, buildPlan, SLUG, GOOD_SRC } from "./support/consumer-fixture.mjs";
-import { plain as p, observeAll, printObservation } from "./support/observation.mjs";
-import { rollbackKeeps, rollbackRefuses, canonicalBytes, canonicalSchema } from "./support/rf22-rollback.observe.mjs";
-import { upgradeLifecycle } from "./support/upgrade-lifecycle.observe.mjs";
+import { field, inChild, list, plain as p, observeAll, printObservation } from "./support/observation.mjs";
 
 const ROOT = fileURLToPath(new URL("../../", import.meta.url));
 const read = (q) => readFileSync(join(ROOT, q), "utf8");
@@ -39,8 +37,6 @@ function impactRepo(dir) {
   git(dir, "branch", "-f", "main", "HEAD");
   return git(dir, "rev-parse", "HEAD");
 }
-// the field a case's some() compared, per element: a string, or null for anything that could not equal a string
-const field = (k) => (x) => (typeof x[k] === "string" ? x[k] : null);
 
 export const OBSERVATIONS = [
   // AC-1: acceptance is wired into the existing SDD commands; no new slash command; classification per level
@@ -91,7 +87,7 @@ export const OBSERVATIONS = [
   ["I-08", () => withConsumer({ buggy: true }, async (dir) => {
     const failed = await runFeatureAcceptance(dir, SLUG, { base: "main" });
     const status = p(failed.status);
-    return { status, caseStatuses: p(failed.cases.map(field("status"))) };
+    return { status, caseStatuses: p(list(failed.cases).map(field("status"))) };
   })],
   ["I-09", () => withConsumer({}, async (dir) => {
     // the feature exists at BASE; the candidate silently drops a mandatory case
@@ -101,24 +97,23 @@ export const OBSERVATIONS = [
     const plan = JSON.parse(readFileSync(join(dir, `specs/${SLUG}/acceptance/plan.json`), "utf8"));
     plan.cases = plan.cases.filter((k) => k.id !== "slug-trims-edges");
     put(dir, `specs/${SLUG}/acceptance/plan.json`, JSON.stringify(plan));
-    const found = acceptanceFindingsAgainstBase(dir, "main", [`specs/${SLUG}/acceptance/plan.json`]);
-    // the kind and detail of each finding, as two lists of the same length (a product result is never an object here)
-    const findingKinds = p(found.map(field("kind")));
-    const findingDetails = p(found.map(field("detail")));
+    const found = list(acceptanceFindingsAgainstBase(dir, "main", [`specs/${SLUG}/acceptance/plan.json`]));
+    // [kind, detail] of each finding, each property read once and kept together (a product result is never an object)
+    const findingPairs = p(found.map((f) => { const kind = field("kind")(f); return [kind, kind === "CASE_REMOVED_OR_RENAMED" ? field("detail")(f) : null]; }));
     // and a trivial runner never reaches the ledger as acceptance: the contract refuses it
     const contract = JSON.parse(readFileSync(join(dir, "acceptance/validation-contract.json"), "utf8"));
     contract.runners[0].argv = ["-e", "0"];
     put(dir, "acceptance/validation-contract.json", JSON.stringify(contract));
     const s = await runFeatureAcceptance(dir, SLUG, { base: "main" });
     const status = p(s.status);
-    return { findingKinds, findingDetails, status, reasons: p(JSON.stringify(s.reasons)) };
+    return { findingPairs, status, reasons: p(JSON.stringify(s.reasons)) };
   })],
   // AC-5: the upgrade matrix admits exactly the four inspected releases and rejects everything else before writes
   ["I-10", () => {
     const admitted = {};
     for (const tag of ["v4.0.1", "v4.0.2", "v3.4.2", "v3.4.3"]) admitted[tag] = p(admitSource({ lock: fixtureLock(tag), target: "v4.1.0" }).ok);
     const crossingWarnings = p(admitSource({ lock: fixtureLock("v3.4.3"), target: "v4.1.0" }).warnings.join());
-    return { admitted, crossingWarnings, matrixSources: p(loadUpgradeMatrix().admitted.map((r) => r.source)) };
+    return { admitted, crossingWarnings, matrixSources: p(list(loadUpgradeMatrix().admitted).map((r) => r.source)) };
   }],
   ["I-11", () => {
     const rejected = {};
@@ -164,22 +159,19 @@ export const OBSERVATIONS = [
     const planErrors = p(validatePlan(plan, { spec: parseSpecAcceptance(read("evaluation/pilot-gi/overlay/spec.md")), runners: vc.runners }).errors);
     const labelErrors = p(pilot.labelErrors(plan));
     const definedTests = p(pilot.definedTests(read(`evaluation/pilot-gi/overlay/${pilot.TEST_FILE}`)));
-    const planIds = p(plan.cases.map((k) => k.id));
-    const executionKinds = p(plan.cases.map(field("executionKind")));
+    const planIds = p(list(plan.cases).map((k) => k.id));
+    const executionKinds = p(list(plan.cases).map(field("executionKind")));
     // a mislabelled case is caught
     const mislabelledErrors = p(pilot.labelErrors({ cases: [{ ...plan.cases[0], executionKind: "simulated" }] }).length);
     return { contractOk, contractErrors, planErrors, labelErrors, definedTests, planIds, executionKinds, mislabelledErrors, pgImage: p(pilot.PG_IMAGE) };
   }],
   // third review R6: AC-5 preservation, rollback and idempotence for every admitted source, through the real upgrade
   // engine (support/upgrade-lifecycle.observe.mjs, the per-source steps of the lifecycle suite)
-  ["I-16", () => upgradeLifecycle()],
+  // each in a child process with the old suite's time limit (600 s, 300 s), as the in-process case ran the suite
+  ["I-16", () => inChild(new URL("./support/upgrade-lifecycle.observe.mjs", import.meta.url), "upgradeLifecycle", 600000)],
   // RF-22 / AC-7 (audit F-006): `ai-native rollback` through the real bootstrap engine (support/rf22-rollback.observe.mjs)
-  ["I-17", () => {
-    const keeps = rollbackKeeps();
-    const bytes = canonicalBytes();
-    return { keeps, bytes, schema: canonicalSchema() };
-  }],
-  ["I-18", () => ({ refuses: rollbackRefuses() })],
+  ["I-17", () => inChild(new URL("./support/rf22-rollback.observe.mjs", import.meta.url), "rollbackKeepsAll", 300000)],
+  ["I-18", () => inChild(new URL("./support/rf22-rollback.observe.mjs", import.meta.url), "rollbackRefusesAll", 300000)],
   ["I-14", () => {
     const o = deriveReviewOutcome({ implementation: "PASS", validation: "PASS", independentReview: null, capability: { independentReview: "unavailable", reasons: ["no attested reviewer runtime"] }, acceptance: "PASS" });
     const finalReviewStatus = p(o.finalReviewStatus);

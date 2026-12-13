@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { writeTar } from "../../../runtime/bootstrap/tar.mjs";
 import { sha256 } from "../../../runtime/bootstrap/cache.mjs";
 import { sync, rollback, validateLock, canonical, LOCK_FILE } from "../../../runtime/bootstrap/install.mjs";
-import { digestOf, plain as p } from "./observation.mjs";
+import { childMain, digestOf, plain as p, record } from "./observation.mjs";
 
 export const COMMIT_A = "a".repeat(40);
 export const COMMIT_B = "b".repeat(40);
@@ -59,8 +59,10 @@ export function rollbackKeeps() {
     const r = rollback({ projectRoot: e.project, cacheRoot: e.cache });
     const rollbackStatus = p(r.status);
     JSON.stringify(r.errors); // the suite's assertion message, evaluated as it was
-    const after = JSON.parse(readFileSync(join(e.project, LOCK_FILE), "utf8"));
-    const lockErrors = p(validateLock(after));
+    const restored = JSON.parse(readFileSync(join(e.project, LOCK_FILE), "utf8"));
+    // the restored lock as it was read, copied before the product's validator gets it (it can keep or change it)
+    const after = record(restored);
+    const lockErrors = p(validateLock(restored));
     // the expected lock is the test's own `before` with the v1 platform: the judge builds it from this data
     return { firstSync, secondSyncChanged, rollbackStatus, lockErrors, after, before, v1Digest: p(v1.digest) };
   } finally { e.done(); }
@@ -97,7 +99,7 @@ export function canonicalBytes() {
   const shuffled = { overrides: {}, packs: [], mcpProfiles: [], profiles: ["factory"], platform: { channel: "stable", digest: lock.platform.digest, commit: COMMIT_A, version: "v4.1.0", repo: "github:o/ai-native" }, schemaVersion: 1 };
   const shuffledText = p(canonical(shuffled));
   const full = { ...lock, productDir: "services/api", governance: { allowNone: false } };
-  return { lock, shuffledText, fullKeys: p(Object.keys(JSON.parse(canonical(full)))) };
+  return { shuffledText, fullKeys: p(Object.keys(JSON.parse(canonical(full)))) };
 }
 
 /** "RF-22: canonical() keeps every property contracts/lock.schema.json admits, so a new schema field cannot be dropped silently" */
@@ -110,3 +112,9 @@ export function canonicalSchema() {
   const outKeys = p(Object.keys(out));
   return { top, plat, outKeys, outPlatformKeys: p(Object.keys(out.platform)) };
 }
+
+/** I-17: the suite's rollback-keeps test and its two canonical() tests, in its order; I-18: its rollback-refuses test. */
+export const rollbackKeepsAll = () => ({ keeps: rollbackKeeps(), bytes: canonicalBytes(), schema: canonicalSchema() });
+export const rollbackRefusesAll = () => ({ refuses: rollbackRefuses() });
+
+await childMain(import.meta, { rollbackKeepsAll, rollbackRefusesAll });

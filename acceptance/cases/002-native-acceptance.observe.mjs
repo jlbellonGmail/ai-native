@@ -23,7 +23,7 @@ import { runFeatureAcceptance, featureAcceptanceStatus, crossObligations } from 
 import { analyze, CLOSURE_WORKFLOW } from "../../runtime/acceptance/verdict.mjs";
 import { closureRun } from "../../runtime/acceptance/ci-closure.mjs";
 import { makeConsumer, buildPlan, CONTRACT, SPEC, SLUG, git } from "./support/consumer-fixture.mjs";
-import { plain as p, observeAll, printObservation } from "./support/observation.mjs";
+import { field, list, plain as p, observeAll, printObservation } from "./support/observation.mjs";
 
 const RUNNER = { id: "r", executable: "node", argv: ["t/ok.mjs"], cwd: ".", format: "tap13", timeoutMs: 20000, isolation: "restricted", env: ["SystemRoot"] };
 const runners = validateContract(CONTRACT).runners;
@@ -100,7 +100,7 @@ export const OBSERVATIONS = [
     const cand = buildPlan();
     cand.cases[0].mandatory = false;
     const d = detectDowngrades({ contract: CONTRACT, plan: buildPlan(), specText: SPEC, cutoff: null }, { contract: CONTRACT, plan: cand, specText: SPEC, cutoff: null });
-    const kinds = p(d.findings.map((f) => (typeof f.kind === "string" ? f.kind : null)));
+    const kinds = p(list(d.findings).map(field("kind")));
     return { kinds, forcesHumanGate: p(d.forcesHumanGate) };
   }],
   // AC-5: the manual is rendered from plan + contract and checked for parity
@@ -251,7 +251,7 @@ export const OBSERVATIONS = [
       writeFileSync(join(dir, "runtime/acceptance/downgrade.mjs"), "export const detectDowngrades = () => ({ findings: [] });\n");
       const head = commitAll(dir, "silent downgrade plus a rewritten detector");
       const v = analyze({ repo: dir, base, head });
-      const kinds = p(v.findings.map((f) => (typeof f.kind === "string" ? f.kind : null)));
+      const kinds = p(list(v.findings).map(field("kind")));
       const verdict = p(governanceVerdict({ findings: v.findings }).status);
       return { kinds, verdict, otherSha: p(governanceVerdict({ findings: [], trusted: { authenticated: true, headSha: "a".repeat(40), expectedHeadSha: "b".repeat(40), verdictJson: { status: "PASS" } } }).status) };
     } finally { rmSync(dir, { recursive: true, force: true }); }

@@ -177,3 +177,65 @@ test("the 001 observer's copy rules are the shared module's, byte for byte (plai
   assert.equal(block(shared, "const notPlain = ", "\n// bounded, well-formed text"), block(own, "const notPlain = ", "\n// Each observation computes"));
   assert.equal(block(shared, "// The intrinsic error prototypes", "/**\n * Runs every observation in order."), block(own, "// The intrinsic error prototypes", "/** Runs every observation in order"));
 });
+
+// Codex review of M2: a comparison between two observed values never passes on omitted or mistyped operands
+test("judges: a partial record (omitted or mistyped operands of a comparison) fails the case; the complete one passes", async () => {
+  const j002 = Object.fromEntries((await import("../../acceptance/cases/002-native-acceptance.judge.mjs")).JUDGMENTS);
+  const j003 = Object.fromEntries((await import("../../acceptance/cases/003-acceptance-integration.judge.mjs")).JUDGMENTS);
+  const D = (c) => `sha256:${c.repeat(64)}`;
+  const passes = (fn, o) => { try { fn(o); return true; } catch { return false; } };
+  const without = (o, path) => { const c = structuredClone(o); const keys = path.split("/"); let t = c; for (const k of keys.slice(0, -1)) t = t[k]; delete t[keys.at(-1)]; return c; };
+  const ERR = { result: "ERROR", blocking: true };
+  const PENDING = ["NOT_APPLICABLE_PENDING_APPROVAL"];
+  const SOURCES = ["v4.0.1", "v4.0.2", "v3.4.2", "v3.4.3"];
+  const upgraded = (s) => ({ initExit: 0, before: D("1"), failedStatus: "FAIL", failedText: "ROLLED_BACK", afterFailure: D("1"), cutoffAfterFailure: false, acceptanceDirAfterFailure: false, okState: "READY", lockVersion: "v4.1.0", owned: "project-owned, never touched\n", app: "print('owned')\n", cutoffSlugs: ["001-existing"], cutoffFrom: s, warnings: s.startsWith("v3.") ? "MAJOR_CROSSING" : "", after1: D("2"), againState: "UP_TO_DATE", afterAgain: D("2") });
+  const lock = { schemaVersion: 1, platform: { repo: "github:o/ai-native", version: "v4.1.0", commit: "a".repeat(40), digest: `sha256:${"1".repeat(64)}`, channel: "stable" }, profiles: ["factory"], mcpProfiles: [], packs: [], overrides: {} };
+  const keepsBefore = { schemaVersion: 1, platform: { repo: "r", version: "v4.1.0", commit: "b".repeat(40), digest: D("b") }, productDir: "services/api", governance: { allowNone: true } };
+  const refused = (extra) => ({ extra, firstSync: "PASS", secondSyncChanged: true, cacheEntries: 1, status: "FAIL", firstError: "ai-native.lock.json: x", lockText: "t", lockWritten: "t", stateBefore: D("3"), stateAfter: D("3") });
+  for (const [fn, complete, omissions] of [
+    [j002["A-14"], { statuses: { BLOCKED: ERR, STALE: ERR, NOT_RUN: ERR }, fail: "FAIL", consolidated: "FAIL" }, ["consolidated"]],
+    [j002["A-26"], { secretStatus: "BLOCKED", secretText: "x", unreadableStatus: "BLOCKED", fingerprintA: D("a"), fingerprintB: D("b") }, ["fingerprintA", "fingerprintB"]],
+    [j002["A-31"], { approved: "PASS", afterStatus: "STALE", afterBlocking: true, afterPending: PENDING }, ["afterStatus"]],
+    [j003["I-03"], { byAcceptance: { FAIL: "BLOCKED", BLOCKED: "BLOCKED", STALE: "BLOCKED", NOT_RUN: "BLOCKED" }, pending: "BLOCKED" }, ["byAcceptance/STALE", "pending"]],
+    [j003["I-07"], { text: "PENDING_APPROVAL: NOT_APPLICABLE_PENDING_APPROVAL\n### DOWNGRADE / governance findings (1)", pending: "BLOCKED" }, ["pending"]],
+    [j003["I-16"], { sources: Object.fromEntries(SOURCES.map((s) => [s, upgraded(s)])), rejected: { initExit: 0, status: "FAIL", errors: "UPGRADE_MATRIX: v4.0.0 -> v4.1.0 is not an admitted path", before: D("4"), after: D("4"), cacheBefore: D("5"), cacheAfter: D("5") } },
+      ["sources/v4.0.1/afterFailure", "rejected/cacheAfter"]],
+    [j003["I-17"], { keeps: { firstSync: "PASS", secondSyncChanged: true, rollbackStatus: "PASS", lockErrors: [], before: keepsBefore, after: { ...keepsBefore, platform: { ...keepsBefore.platform, version: "v4.0.2", commit: "a".repeat(40), digest: D("c") } }, v1Digest: D("c") },
+      bytes: { shuffledText: `${JSON.stringify(lock, null, 2)}\n`, fullKeys: ["schemaVersion", "platform", "profiles", "productDir", "governance", "mcpProfiles", "packs", "overrides"] }, schema: { outKeys: ["a"], top: ["a"], outPlatformKeys: ["b"], plat: ["b"] } },
+      ["schema/outPlatformKeys"]],
+    [j003["I-18"], { refuses: [refused({ notInSchema: 1 }), refused({ productDir: "../escape" })] }, ["refuses/0/stateAfter"]],
+  ]) {
+    assert.equal(passes(fn, complete), true, `complete record: ${JSON.stringify(complete).slice(0, 80)}`);
+    for (const path of omissions) {
+      // the omitted operand, and both operands of the comparison omitted (they are never equal)
+      assert.equal(passes(fn, without(complete, path)), false, `omitted ${path}`);
+    }
+  }
+  // both operands omitted: two missing digests or key lists are not equal
+  const i16 = j003["I-16"];
+  const r = { initExit: 0, status: "FAIL", errors: "UPGRADE_MATRIX: v4.0.0 -> v4.1.0 is not an admitted path", before: D("4"), after: D("4") };
+  assert.equal(passes(i16, { sources: Object.fromEntries(SOURCES.map((s) => [s, upgraded(s)])), rejected: r }), false, "both cache digests omitted");
+  assert.equal(passes(j003["I-17"], { keeps: { firstSync: "PASS", secondSyncChanged: true, rollbackStatus: "PASS", lockErrors: [], before: keepsBefore, after: { ...keepsBefore, platform: { ...keepsBefore.platform, version: "v4.0.2", commit: "a".repeat(40), digest: D("c") } }, v1Digest: D("c") }, bytes: { shuffledText: `${JSON.stringify(lock, null, 2)}\n`, fullKeys: ["schemaVersion", "platform", "profiles", "productDir", "governance", "mcpProfiles", "packs", "overrides"] }, schema: {} }), false, "both schema key lists omitted");
+  // fingerprints are scalar digests: two copies of one array are not two different fingerprints
+  assert.equal(passes(j002["A-26"], { secretStatus: "BLOCKED", secretText: "x", unreadableStatus: "BLOCKED", fingerprintA: ["x"], fingerprintB: ["x"] }), false);
+});
+
+test("digestOf(), list(), field(): snapshots of plain data only; ordinary arrays only; one read per element", async () => {
+  const { list, field, hashOf } = await import("../../acceptance/cases/support/observation.mjs");
+  // a value JSON would drop, collapse or hook throws instead of hiding a difference
+  for (const [name, snapshot] of [["undefined", { a: undefined }], ["NaN", { a: NaN }], ["Infinity", { a: Infinity }], ["toJSON", { a: { toJSON: () => "x" } }]]) {
+    assert.throws(() => digestOf(snapshot), /not plain JSON data/, name);
+  }
+  assert.notEqual(digestOf({ files: { a: hashOf("1") } }), digestOf({ files: { a: hashOf("1"), b: hashOf("") } }));
+  assert.equal(hashOf("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+  const ordinary = [1];
+  assert.equal(list(ordinary), ordinary);
+  for (const [name, v] of [["proxy", new Proxy([1], {})], ["array-like", { length: 1, 0: 1, map: () => [] }], ["other realm", vm.runInNewContext("[1]")], ["reparented", Object.setPrototypeOf([1], Object.create(Array.prototype))], ["undefined", undefined]]) {
+    assert.throws(() => list(v), /not an ordinary array/, name);
+  }
+  let reads = 0;
+  const flip = { get kind() { reads += 1; return reads === 1 ? "A" : 7; } };
+  assert.equal(field("kind")(flip), "A");
+  assert.equal(reads, 1, "one read per element");
+  assert.equal(field("kind")({ kind: 1 }), null);
+});

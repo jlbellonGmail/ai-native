@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { judgeAll, readObservation } from "./support/judging.mjs";
+import { judgeAll, need, readObservation } from "./support/judging.mjs";
 
 const SOURCES = ["v4.0.1", "v4.0.2", "v3.4.2", "v3.4.3"];
 const COMMIT_A = "a".repeat(40);
@@ -15,7 +15,7 @@ function upgradedFrom(source, u) {
   assert.equal(u.initExit, 0, `${source}: init`);
   assert.equal(u.failedStatus, "FAIL", source);
   assert.match(u.failedText, /ROLLED_BACK/, source);
-  assert.equal(u.afterFailure, u.before, `${source}: files, index and status rolled back exactly`);
+  assert.equal(need(u, "afterFailure", "digest"), need(u, "before", "digest"), `${source}: files, index and status rolled back exactly`);
   assert.equal(u.cutoffAfterFailure, false, `${source}: the cutoff is rolled back too`);
   assert.equal(u.acceptanceDirAfterFailure, false, `${source}: and the directory created for it`);
   assert.equal(u.okState, "READY", source);
@@ -28,7 +28,7 @@ function upgradedFrom(source, u) {
   if (source.startsWith("v3.")) assert.match(u.warnings, /MAJOR_CROSSING/, source);
   else assert.doesNotMatch(u.warnings, /MAJOR_CROSSING/, source);
   assert.equal(u.againState, "UP_TO_DATE", source);
-  assert.equal(u.afterAgain, u.after1, `${source}: same managed state, nothing deleted or duplicated`);
+  assert.equal(need(u, "afterAgain", "digest"), need(u, "after1", "digest"), `${source}: same managed state, nothing deleted or duplicated`);
 }
 
 export const JUDGMENTS = [
@@ -47,8 +47,9 @@ export const JUDGMENTS = [
     assert.equal(o.legacyKind, "LEGACY");
   }],
   ["I-03", (o) => {
-    for (const a of ["FAIL", "BLOCKED", "STALE", "NOT_RUN"]) assert.notEqual(o.byAcceptance[a], "APPROVED", a);
-    assert.notEqual(o.pending, "APPROVED");
+    const by = need(o, "byAcceptance", "object");
+    for (const a of ["FAIL", "BLOCKED", "STALE", "NOT_RUN"]) assert.notEqual(need(by, a, "string"), "APPROVED", a);
+    assert.notEqual(need(o, "pending", "string"), "APPROVED");
   }],
   ["I-04", (o) => {
     assert.equal(o.status, "NOT_RUN");
@@ -67,15 +68,14 @@ export const JUDGMENTS = [
   ["I-07", (o) => {
     assert.match(o.text, /PENDING_APPROVAL: NOT_APPLICABLE_PENDING_APPROVAL/);
     assert.match(o.text, /### DOWNGRADE \/ governance findings \(\d+\)/);
-    assert.notEqual(o.pending, "APPROVED");
+    assert.notEqual(need(o, "pending", "string"), "APPROVED");
   }],
   ["I-08", (o) => {
     assert.equal(o.status, "FAIL");
     assert.ok(Array.isArray(o.caseStatuses) && o.caseStatuses.includes("FAIL"));
   }],
   ["I-09", (o) => {
-    assert.ok(Array.isArray(o.findingKinds) && Array.isArray(o.findingDetails) && o.findingKinds.length === o.findingDetails.length);
-    assert.ok(o.findingKinds.some((kind, i) => kind === "CASE_REMOVED_OR_RENAMED" && o.findingDetails[i] === "slug-trims-edges"));
+    assert.ok(need(o, "findingPairs", "array").some((pair) => Array.isArray(pair) && pair[0] === "CASE_REMOVED_OR_RENAMED" && pair[1] === "slug-trims-edges"));
     assert.equal(o.status, "BLOCKED");
     assert.match(o.reasons, /not an allowed node flag/);
   }],
@@ -117,8 +117,8 @@ export const JUDGMENTS = [
     assert.equal(r.initExit, 0, "v4.0.0: init");
     assert.equal(r.status, "FAIL");
     assert.match(r.errors, /UPGRADE_MATRIX: v4\.0\.0 -> v4\.1\.0 is not an admitted path/);
-    assert.equal(r.after, r.before, "no file, index or status write");
-    assert.equal(r.cacheAfter, r.cacheBefore, "no cache write");
+    assert.equal(need(r, "after", "digest"), need(r, "before", "digest"), "no file, index or status write");
+    assert.equal(need(r, "cacheAfter", "digest"), need(r, "cacheBefore", "digest"), "no cache write");
   }],
   // RF-22: the bootstrap suite's rollback-keeps test and its two canonical() tests
   ["I-17", (o) => {
@@ -127,7 +127,8 @@ export const JUDGMENTS = [
     assert.equal(k.secondSyncChanged, true);
     assert.equal(k.rollbackStatus, "PASS");
     assert.deepEqual(k.lockErrors, [], "the restored lock is schema-valid");
-    assert.deepEqual(k.after, { ...k.before, platform: { ...k.before.platform, version: "v4.0.2", commit: COMMIT_A, digest: k.v1Digest } },
+    const before = need(k, "before", "object");
+    assert.deepEqual(need(k, "after", "object"), { ...before, platform: { ...need(before, "platform", "object"), version: "v4.0.2", commit: COMMIT_A, digest: need(k, "v1Digest", "digest") } },
       "only platform.version, platform.commit and platform.digest change");
     assert.equal(k.after.productDir, "services/api");
     assert.deepEqual(k.after.governance, { allowNone: true });
@@ -135,12 +136,13 @@ export const JUDGMENTS = [
     const lock = { schemaVersion: 1, platform: { repo: "github:o/ai-native", version: "v4.1.0", commit: COMMIT_A, digest: `sha256:${"1".repeat(64)}`, channel: "stable" }, profiles: ["factory"], mcpProfiles: [], packs: [], overrides: {} };
     assert.equal(o.bytes.shuffledText, `${JSON.stringify(lock, null, 2)}\n`);
     assert.deepEqual(o.bytes.fullKeys, ["schemaVersion", "platform", "profiles", "productDir", "governance", "mcpProfiles", "packs", "overrides"], "schema key order");
-    assert.deepEqual(o.schema.outKeys, o.schema.top, "every top-level schema property, in schema order");
-    assert.deepEqual(o.schema.outPlatformKeys, o.schema.plat, "every platform schema property, in schema order");
+    const schema = need(o, "schema", "object");
+    assert.deepEqual(need(schema, "outKeys", "array"), need(schema, "top", "array"), "every top-level schema property, in schema order");
+    assert.deepEqual(need(schema, "outPlatformKeys", "array"), need(schema, "plat", "array"), "every platform schema property, in schema order");
   }],
   // RF-22: the bootstrap suite's rollback-refuses test, for both offending locks
   ["I-18", (o) => {
-    assert.deepEqual(o.refuses.map((r) => r.extra), [{ notInSchema: 1 }, { productDir: "../escape" }]);
+    assert.deepEqual(need(o, "refuses", "array").map((r) => r.extra), [{ notInSchema: 1 }, { productDir: "../escape" }]);
     for (const r of o.refuses) {
       const name = JSON.stringify(r.extra);
       assert.equal(r.firstSync, "PASS", `${name}: setup: first sync`);
@@ -148,8 +150,8 @@ export const JUDGMENTS = [
       assert.ok(r.cacheEntries > 0, `${name}: setup: a rollback target exists in the cache state`);
       assert.equal(r.status, "FAIL", name);
       assert.match(r.firstError, /ai-native\.lock\.json/);
-      assert.equal(r.lockText, r.lockWritten, `${name}: lock bytes unchanged: the offending field is not dropped`);
-      assert.equal(r.stateAfter, r.stateBefore, `${name}: cache state unchanged`);
+      assert.equal(need(r, "lockText", "string"), need(r, "lockWritten", "string"), `${name}: lock bytes unchanged: the offending field is not dropped`);
+      assert.equal(need(r, "stateAfter", "digest"), need(r, "stateBefore", "digest"), `${name}: cache state unchanged`);
     }
   }],
   ["I-14", (o) => {
