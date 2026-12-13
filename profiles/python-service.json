@@ -10,6 +10,6 @@
   "docRelevantPaths": ["docs/api/**", "openapi.yaml", "src/**/routes/**"],
   "testingProfiles": ["smoke", "contract", "coverage", "load"],
   "requiredFiles": ["pytest.ini"],
-  "productSetupCommand": "python -m pip install --quiet . -r requirements-dev.txt",
+  "productSetupCommand": "python -m pip install --quiet -e . -r requirements-dev.txt",
   "productTestCommand": "pytest -q"
 }

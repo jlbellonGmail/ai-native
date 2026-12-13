@@ -11,7 +11,8 @@
 //   adoption     if an adoption/migration journal exists, every journaled file still matches its hash (an edit warns: it is the project's)
 //   tracking     every file ai-native manages is part of the committed state a clean clone gets (not ignored, not untracked,
 //                not absent); FAIL otherwise. NOT_APPLICABLE when nothing is journaled
-//   product      the profile's productTestCommand if set, else NOT_APPLICABLE (never a silent pass)
+//   product      the profile's productTestCommand if set, else NOT_APPLICABLE (never a silent pass); each step limited to the
+//                BASE lock's productTimeoutMinutes (default 10), a step killed by the limit FAILs and says so
 // Read-only except for running the product test command the consumer itself declares.
 //   node runtime/consumer/l3.mjs --project <dir> --cache <dir> [--base <ref>] [--require-base] [--json] [--out <file>]
 // --require-base is what the PR workflow passes: with no resolvable base the circuit and p45 checks FAIL
@@ -189,6 +190,9 @@ export function policyChecks({ project, changed, base, lock, platformRoot }) {
   return out;
 }
 
+/** Minutes each product step may run when the base lock sets no productTimeoutMinutes. */
+export const DEFAULT_PRODUCT_TIMEOUT_MINUTES = 10;
+
 export function productTests({ project, lock, platformRoot, run }) {
   const profileId = lock.profiles?.[0];
   if (!profileId) return check("product", "FAIL", "lock declares no profile");
@@ -209,13 +213,19 @@ export function productTests({ project, lock, platformRoot, run }) {
     const realRel = relative(realpathSync(project), realpathSync(cwd));
     if (realRel.startsWith("..") || isAbsolute(realRel)) return check("product", "FAIL", `productDir '${lock.productDir}' resolves outside the project (symlink or junction)`);
   }
+  // Time limit of each step: from the lock on the base branch (like productDir), never from the consumer PR.
+  const minutes = lock.productTimeoutMinutes === undefined ? DEFAULT_PRODUCT_TIMEOUT_MINUTES : lock.productTimeoutMinutes;
+  if (!Number.isInteger(minutes) || minutes < 1 || minutes > 120) return check("product", "FAIL", `productTimeoutMinutes must be an integer from 1 to 120, got ${JSON.stringify(lock.productTimeoutMinutes)}`);
+  const limits = { cwd, shell: true, encoding: "utf8", timeout: minutes * 60 * 1000, maxBuffer: 32 * 1024 * 1024 };
+  // A step killed by the limit is reported as such: a timeout is not a test failure, and the log must not hide which one it was.
+  const outcome = (s) => (s.error?.code === "ETIMEDOUT" ? `killed by the ${minutes}-minute limit (productTimeoutMinutes)` : `exit ${s.status ?? s.signal}`);
   // The setup command comes from the pinned platform profile (like the test command), never from the consumer PR.
   if (profile.productSetupCommand) {
-    const s = run(profile.productSetupCommand, { cwd, shell: true, encoding: "utf8", timeout: 10 * 60 * 1000, maxBuffer: 32 * 1024 * 1024 });
-    if (s.status !== 0) return check("product", "FAIL", `setup \`${profile.productSetupCommand}\` exit ${s.status ?? s.signal}: dependencies could not be installed, tests not run`);
+    const s = run(profile.productSetupCommand, limits);
+    if (s.status !== 0) return check("product", "FAIL", `setup \`${profile.productSetupCommand}\` ${outcome(s)}: dependencies could not be installed, tests not run`);
   }
-  const r = run(command, { cwd, shell: true, encoding: "utf8", timeout: 10 * 60 * 1000, maxBuffer: 32 * 1024 * 1024 });
-  return r.status === 0 ? check("product", "PASS", `\`${command}\` exit 0`) : check("product", "FAIL", `\`${command}\` exit ${r.status ?? r.signal}`);
+  const r = run(command, limits);
+  return r.status === 0 ? check("product", "PASS", `\`${command}\` exit 0`) : check("product", "FAIL", `\`${command}\` ${outcome(r)}`);
 }
 
 function finish(checks, data) {

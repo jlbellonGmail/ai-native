@@ -43,7 +43,7 @@ export function readLock(projectRoot) {
 }
 
 export function canonical(lock) {
-  const order = ["schemaVersion", "platform", "profiles", "mcpProfiles", "packs", "overrides"];
+  const order = ["schemaVersion", "platform", "profiles", "productTimeoutMinutes", "mcpProfiles", "packs", "overrides"];
   const p = lock.platform;
   const out = {};
   for (const key of order) {
