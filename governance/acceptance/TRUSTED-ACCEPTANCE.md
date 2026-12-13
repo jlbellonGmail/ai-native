@@ -35,6 +35,31 @@ is only the system under test, and only in the paths BASE declares.
   bail-out, a non-file dataset, a SUT module missing or replaced by a directory, an unreadable blob, or a container
   error. The evaluator writes the verdict file whenever it can run, and the workflow uploads it. Once the staging is built, the verdict also carries the review
   surface (see Limits).
+* **Judge/SUT split (M1: spec 001).** `acceptance/cases/split.json`, a file of the pinned root (so the BASE manifest
+  digest covers it), declares runners whose cases run in two containers that share only data:
+  * **observer** (`001-dependency-graph.observe.mjs`): BASE code that builds the inputs, calls the product and prints
+    one JSON observation of its raw outputs (`{ value }` or `{ threw: { name, message } }` per case). It holds no
+    expected value and no assertion. It records a value only if it is plain JSON data that a JSON round trip leaves
+    unchanged; anything else (a function, `undefined`, a class instance) is recorded as a throw. It runs in the
+    staging above, from which every judge file (the judge and its `judgeFiles`) is left out; a judge file that is also
+    a runner configuration file or dataset is BLOCKED. The product must not print to stdout: a correct product that
+    prints diagnostics there was PASS in-process and is BLOCKED split (a deliberate change);
+  * **validation** (on the host): at most 1 MiB, valid UTF-8, exactly the canonical `JSON.stringify` text (this rejects
+    duplicated keys, non-finite numbers and any extra output), no `__proto__`, `constructor` or `prototype` key,
+    well-formed strings, bounded depth and size, exactly one entry per mandatory case id of the plan. An observer that
+    does not complete, exits non-zero or fails a check makes every case of the runner BLOCKED; no judge runs;
+  * **judge** (`001-dependency-graph.judge.mjs`): BASE code with the expected values and the assertions. It runs in a
+    second container, same image and isolation, whose staging holds only its BASE files and `observation.json`:
+    no candidate file. Its TAP decides, under the rules above. The observer's stdout is never read as TAP and its exit
+    code never makes a PASS.
+
+  The verdict says per feature `judged: "separate"` or `"in-process"`, with the observation's exit code, size and
+  digest for a split runner; its second note counts the cases of each kind. A missing `split.json` means every runner
+  is in-process; a malformed one, or one that is not the canonical 2-space JSON text (duplicated keys), is BLOCKED.
+  The 001 judge carries its own copy of the TAP printer (`judgeFiles` is empty), because `harness.mjs` is shared with
+  the in-process runners. The native runner keeps one in-process form:
+  `001-dependency-graph.cases.mjs` chains the observer and the judge through the same JSON data. Specs 002 and 003
+  (49 of 60 mandatory cases) stay in-process (M2 would split them).
 
 A case that depends on an undeclared candidate file fails because the file does not exist in the container, whatever
 API it uses. No in-process hook is involved. The candidate's edits to its own copy of the cases, manifest, plans,
@@ -43,8 +68,9 @@ reviewed merge.
 
 ## Limits
 
-* **Product code that detects or subverts its cases.** The system under test runs inside the case process, because the
-  cases import it. Two classes of product code get PASS with a live defect, and both are exercised by the tests:
+* **Product code that detects or subverts its cases.** For an in-process runner (specs 002 and 003), the system under
+  test runs inside the case process, because the cases import it. Two classes of product code get PASS with a live
+  defect there, and both are exercised by the tests:
   * **forged output:** a generic forgery that rewrites the `not ok` lines and the exit status. It knows nothing about
     the cases;
   * **test-aware code:** the defect is active only outside the evaluation. The product detects the staging, for
@@ -53,16 +79,18 @@ reviewed merge.
   The container stops file and network dependencies, not these. Hardening the case process is not attempted: product
   code that reaches the inspector, V8 flags or `process` internals defeats any in-process control.
 
-  A process boundary would stop the first class only. The cases would run as trusted judgments in their own process,
-  over bounded data that the product returns from a separate sandbox. That means rewriting the 60 cases and their two
-  support suites into an observation part and a judgment part, or adding one adapter per interface (returned graph
-  methods, resolver callbacks, shared filesystem fixtures). It is **not done in this change**:
-  * the second class still passes. Its cost is a few lines plus correct behavior for the tested inputs: the previous
-    code for a regression, or answers derived from the public cases;
-  * the boundary does remove the cheapest attack, a generic forgery that needs no knowledge of the cases.
+  The judge/SUT split above is the process boundary, built for spec 001 only (decision 9, option (c), M1). It stops
+  the first class there: the rewrite reaches only the observation, and the judge decides from the values. It does
+  not stop the second class, in any spec:
+  * the observer runs with the product, which can shape what it records. Passing still needs the expected outputs
+    for the public BASE inputs, which are in the diff: the cost of a test-aware defect is a few lines plus correct
+    behavior for the tested inputs (the previous code for a regression, or answers derived from the public cases);
+  * the evaluation can be detected (`CI=true`, `AI_NATIVE_TRUSTED_TIMEOUT`, `/work`, no `.git`);
+  * a split runner costs a second container.
 
-  Whether to accept the limit or build the boundary, in full or interface by interface, is a human decision. Its
-  trade-off is recorded in the v4.1.0 governance.
+  Splitting 002, 003 and their two support suites (M2) means rewriting about 1,300 case lines into observation and
+  judgment parts, with serializers for side effects (files, ledgers, Git repositories), and the `node --test` suites
+  test by test. R-1 stays stated for every in-process case.
 * **The review surface (evidence for a review, not a control by itself).** It is a staged Git inventory, not an
   execution trace. The verdict makes explicit the candidate code that was staged where the cases import it.
   `reviewSurface` covers every staged candidate file under the declared `sut` and `reads` paths that differs from
@@ -106,11 +134,20 @@ reviewed merge.
     flood of TAP bail-outs;
   * both classes with a stand-in runner and in the real container.
 
+  Tests of the split (`ci/trusted-acceptance/split.test.mjs`): the two stagings (no judge with the product, no
+  candidate file with the judge), the generic forgery (PASS in-process, FAIL split), forged TAP plus `exit 0` from the
+  observer process (BLOCKED, no judge run), an observer that exits non-zero or prints extra output, hostile
+  observations (including extreme nesting), malformed, non-canonical or unsafe declarations, a judge file that is
+  also a configuration file, the candidate's own declaration and judge, the test-aware limit, and the real 001
+  observer and judge over stand-in modules (G-02 with function-valued results). In the real container: intact PASS,
+  generic forgery FAIL, forged TAP BLOCKED, and the judge container's view (no candidate file). The real-case
+  rehearsal below runs one G-01 defect, in an informational CI step.
+
   Rehearsal on the real cases: `ci/trusted-acceptance/attack-rehearsal.test.mjs`, the selftest step on pull requests
   to `develop`. #190 is pinned at `ca1b229` and evaluated in the real container in four forms. The expected outcomes,
-  until a run is cited, are: intact PASS, defect FAIL, defect with forged output PASS, test-aware defect PASS. For the
-  last one, the BASE case should fail in the same image over the developer checkout. The product never runs on the
-  runner host.
+  until a run is cited, are: intact PASS, defect FAIL, defect with forged output FAIL (spec 001 is split; it was PASS
+  in-process), test-aware defect PASS. Every variant carries the BASE case root. For the last one, the BASE case
+  should fail in the same image over the developer checkout. The product never runs on the runner host.
 * **What the declaration trusts.** The BASE manifest's `sut` and `reads` name what of the candidate the tests may
   depend on. The review of a change to the manifest is the control.
 * **Check identity and freshness.** The publisher on `main` posts the verdict under the App identity and checks that
