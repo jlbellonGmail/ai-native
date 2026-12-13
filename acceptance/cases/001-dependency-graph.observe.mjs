@@ -10,7 +10,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { isDeepStrictEqual } from "node:util";
+import { types } from "node:util";
 import { validateManifest } from "../../runtime/acceptance/manifest.mjs";
 import { buildGraph } from "../../runtime/acceptance/graph.mjs";
 import { analyzeImpact, gitRefResolver, sha256Hex, validateDeclaration } from "../../runtime/acceptance/impact.mjs";
@@ -51,21 +51,41 @@ function withRepo(fn) {
 const ref = (commit, content) => ({ commit, path: "locales/contract.json", sha256: sha256Hex(content) });
 const declaration = (c1, c2, over = {}) => ({ providerId: "locales", contractId: "locales.api", previousRef: ref(c1, '{"v":1}'), candidateRef: ref(c2, '{"v":2}'), compatibility: "incompatible", ...over });
 
+const notPlain = () => new TypeError("the product returned a value that is not plain JSON data");
 /**
- * A copy of a value as plain JSON data. Only JSON data crosses to the judge, and only when it crosses unchanged: a value
- * that JSON would drop or alter (a function, undefined, a non-finite number, a class instance) throws, so the judge
- * never compares what the product did not return (Codex review of the split: G-02 with function-valued results).
+ * A detached copy of a value as plain JSON data, read from property descriptors: no getter, toJSON hook, proxy trap or
+ * other product code runs while it is copied, so the copy is what the value held when the case asserted on it (Codex
+ * review of the split, rounds 1 and 5). Only what a JSON round trip keeps unchanged is accepted: null, booleans,
+ * well-formed strings, finite numbers other than -0, arrays without holes and plain objects whose enumerable own
+ * properties are data properties with string keys; anything else (a function, undefined, a class instance, an accessor,
+ * an enumerable symbol key, a proxy) throws, so the judge never compares what the product did not return. Non-enumerable
+ * properties are not copied, as the strict deepEqual of the in-process case did not compare them.
  */
-function plain(value) {
-  const data = value === undefined ? undefined : JSON.parse(JSON.stringify(value));
-  if (value === undefined || !isDeepStrictEqual(data, value)) throw new TypeError("the product returned a value that is not plain JSON data");
-  return data;
+function plain(value, depth = 0) {
+  if (value === null || typeof value === "boolean") return value;
+  if (typeof value === "string") { if (!value.isWellFormed()) throw notPlain(); return value; }
+  if (typeof value === "number") { if (!Number.isFinite(value) || Object.is(value, -0)) throw notPlain(); return value; }
+  if (typeof value !== "object" || types.isProxy(value) || depth > 28) throw notPlain();
+  const own = (k) => { const d = Object.getOwnPropertyDescriptor(value, k); if (!d || !Object.hasOwn(d, "value")) throw notPlain(); return plain(d.value, depth + 1); };
+  const enumerable = Reflect.ownKeys(value).filter((k) => Object.getOwnPropertyDescriptor(value, k)?.enumerable);
+  if (Array.isArray(value)) {
+    if (Object.getPrototypeOf(value) !== Array.prototype) throw notPlain();
+    const { value: length } = Object.getOwnPropertyDescriptor(value, "length");
+    if (enumerable.length !== length || !enumerable.every((k, i) => k === String(i))) throw notPlain();
+    return Array.from({ length }, (_, i) => own(String(i)));
+  }
+  if (Object.getPrototypeOf(value) !== Object.prototype) throw notPlain();
+  const out = {};
+  for (const k of enumerable) { if (typeof k !== "string" || k === "__proto__") throw notPlain(); out[k] = own(k); }
+  return out;
 }
 
 // Each observation computes exactly the expressions the in-process case asserted on, in the same order, and copies each
 // one (plain) at the point the case asserted on it, before any later product call or await: a result the product changes
 // afterwards (a later call, a queued microtask) cannot change what the judge sees (Codex review of the split, rounds 3
-// and 4). A case that throws here is a case the in-process form failed too, so the judge's verdict equals the in-process one.
+// and 4). The split verdict equals the in-process one except in fail-closed directions only: every value must be plain
+// JSON data (G-02 compares strings), every expression of a case is evaluated even past one the in-process form would have
+// stopped at, and an observation over the evaluator's transport limits makes the whole runner BLOCKED (round 5).
 const OBSERVATIONS = [
   // AC-1: valid Locales -> Regions -> Countries resolves; identical input, identical output
   ["G-01", () => {
@@ -142,9 +162,24 @@ const OBSERVATIONS = [
 // bounded, well-formed text: a cut never leaves half of a surrogate pair, which the evaluator would refuse for the
 // whole observation (Codex review of the split, round 2)
 const text = (x, n) => { const s = String(x ?? "").toWellFormed().slice(0, n); return /[\uD800-\uDBFF]$/.test(s) ? s.slice(0, -1) : s; };
-// what a thrown value says about itself, read defensively: a throwing name or message getter (or toString) is one more
-// failure of that case, never an escape that aborts the whole observation (Codex review of the split, round 4)
-const said = (read, n) => { try { return text(read(), n); } catch { return ""; } };
+// A string data property of a thrown object, own or inherited, read from property descriptors: no getter, toString,
+// Symbol.toPrimitive or proxy trap runs, so a thrown value can neither abort the observation nor write to stdout while
+// it is described (Codex review of the split, rounds 4 and 5). Anything else reads as undefined.
+function dataString(o, key) {
+  for (let x = o; x !== null && (typeof x === "object" || typeof x === "function"); x = Object.getPrototypeOf(x)) {
+    if (types.isProxy(x)) return undefined;
+    const d = Object.getOwnPropertyDescriptor(x, key);
+    if (d) return Object.hasOwn(d, "value") && typeof d.value === "string" ? d.value : undefined;
+  }
+  return undefined;
+}
+/** The { name, message } of a thrown value, bounded and well-formed, without running any of its code. */
+function threw(error) {
+  if (error !== null && (typeof error === "object" || typeof error === "function")) {
+    return { name: text(dataString(error, "name"), 200) || "Error", message: text(dataString(error, "message"), 2000) };
+  }
+  return { name: "Error", message: text(typeof error === "symbol" ? error.description : error, 2000) };
+}
 /** Runs every observation in order: { v: 1, cases: { [id]: { value } | { threw: { name, message } } } }. */
 export async function observe() {
   const cases = {};
@@ -152,7 +187,7 @@ export async function observe() {
     try {
       cases[id] = { value: plain(await fn()) };
     } catch (error) {
-      cases[id] = { threw: { name: said(() => error?.name, 200) || "Error", message: said(() => error?.message ?? error, 2000) } };
+      cases[id] = { threw: threw(error) };
     }
   }
   return { v: 1, cases };

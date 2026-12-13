@@ -41,9 +41,13 @@ is only the system under test, and only in the paths BASE declares.
   * **observer** (`001-dependency-graph.observe.mjs`): BASE code that builds the inputs, calls the product and prints
     one JSON observation of its raw outputs (`{ value }` or `{ threw: { name, message } }` per case). It holds no
     expected value and no assertion. It records a value only if it is plain JSON data that a JSON round trip leaves
-    unchanged; anything else (a function, `undefined`, a class instance) is recorded as a throw. Each value is copied
-    where the in-process case asserted on it, before any later product call or await, so a result the product changes
-    afterwards is judged as it was then. A throw whose name or message cannot be read fails that case only. It runs in the
+    unchanged; anything else (a function, `undefined`, a class instance, an accessor, a proxy) is recorded as a throw.
+    Each value is copied from property descriptors where the in-process case asserted on it, before any later product
+    call or await, and no getter, `toJSON` hook or proxy trap runs while it is copied: a result the product changes
+    afterwards is judged as it was then. A thrown value is described from its data properties without running any of
+    its code, so it fails that case only. The split verdict equals the in-process one except in fail-closed directions:
+    values must be plain JSON data (G-02 compares strings), every expression of a case is evaluated even past the first
+    failing one, and an observation over the transport limits makes the runner BLOCKED. It runs in the
     staging above, from which every judge file (the judge and its `judgeFiles`) is left out; a judge file that is also
     a runner configuration file or dataset is BLOCKED. The product must not print to stdout: a correct product that
     prints diagnostics there was PASS in-process and is BLOCKED split (a deliberate change);
@@ -121,7 +125,10 @@ reviewed merge.
 
   Its note is first, and the check summary shows it. The note carries no candidate path, because a path could spoof
   Markdown or log lines; the paths are in the verdict artifact as JSON. The workflow and case-definition notes still
-  quote candidate paths, as they did before.
+  quote candidate paths, as they did before. The split adds no candidate text to reasons: an unknown observation case
+  id is counted, not quoted, and a container that exits 125, 126 or 127 gets a fixed reason (its stderr is in
+  `stderrTail`, which the summary does not show). Rendering every reason and note as literal text belongs in
+  main's caller (`runtime/gates/trusted-acceptance.mjs`), a main change outside this evaluator.
 
   When nothing differs, no code of the pull request was staged where the cases import it, and a PASS cannot come
   from it. When something differs, a PASS is evidence only together with a review of those paths.
@@ -142,9 +149,9 @@ reviewed merge.
   observer process (BLOCKED, no judge run), an observer that exits non-zero or prints extra output, hostile
   observations (including extreme nesting), malformed, non-canonical or unsafe declarations, a judge file that is
   also a configuration file, the candidate's own declaration and judge, the test-aware limit, and the real 001
-  observer and judge over stand-in modules (G-02 with function-valued results, a result changed in a queued microtask,
-  a throw with unreadable name and message), and docker's own failure text kept inert in the published reasons (one
-  line, no Markdown). In the real container: intact PASS,
+  observer and judge over stand-in modules (G-02 with function-valued results, a result changed in a queued microtask
+  or by a `toJSON` hook, accessors and proxies, thrown values whose getters, `toString` or traps write and throw), and
+  candidate text kept out of the reasons (container stderr, unknown case ids). In the real container: intact PASS,
   generic forgery FAIL, forged TAP BLOCKED, and the judge container's view (no candidate file). The real-case
   rehearsal below runs one G-01 defect, in an informational CI step.
 

@@ -207,7 +207,7 @@ export function observationProblem(stdout, ids, limits = OBSERVATION_LIMITS) {
   const got = Object.keys(o.cases);
   const missing = ids.filter((id) => !Object.hasOwn(o.cases, id));
   const unknown = got.filter((id) => !want.has(id));
-  if (missing.length || unknown.length) return { problem: `the observation's case ids differ from the plan's (missing ${missing.length ? missing.slice(0, 5).join(", ") : "none"}; unknown ${unknown.length ? unknown.slice(0, 5).map((x) => JSON.stringify(x).slice(0, 40)).join(", ") : "none"})` };
+  if (missing.length || unknown.length) return { problem: `the observation's case ids differ from the plan's (missing ${missing.length ? missing.slice(0, 5).join(", ") : "none"}; unknown: ${unknown.length})` };
   for (const id of ids) {
     const c = o.cases[id];
     const ok = sameKeys(c, ["value"]) || (sameKeys(c, ["threw"]) && sameKeys(c.threw, ["name", "message"]) && typeof c.threw.name === "string" && typeof c.threw.message === "string"
@@ -494,15 +494,13 @@ function runOne({ work, runner, run, docker, binary = false }) {
 }
 
 /**
- * Candidate-influenced text made inert for a reason: one line of plain printable ASCII without Markdown punctuation, so
- * main's caller, which renders reasons as Markdown in the published check, shows it as text (no heading, link, image or
- * HTML; Codex review of the split, round 4).
+ * Why a container run proves nothing (it did not complete, or docker could not start it), or null. The reason is fixed
+ * text: main's caller renders reasons as Markdown in the published check, and the container's stderr (which the process
+ * inside can write, with an exit code of 126 or 127 of its own) stays in the verdict's stderrTail, which is not rendered
+ * (Codex review of the split, rounds 4 and 5).
  */
-export const inertText = (s, n) => String(s ?? "").slice(-n).replace(/[^\x20-\x7e]+/g, " ").replace(/[\x5b\x5d()<>`*_#|!\\~]/g, "?").trim();
-
-/** Why a container run proves nothing (it did not complete, or docker could not start it), or null. */
 const containerProblem = (r) => (r.error || r.signal ? `the container did not complete (${r.error ?? r.signal})`
-  : r.exitCode === 125 || r.exitCode === 126 || r.exitCode === 127 ? `docker could not run the container (exit ${r.exitCode}): ${inertText(r.stderr, 300)}` : null);
+  : r.exitCode === 125 || r.exitCode === 126 || r.exitCode === 127 ? `docker could not run the container (exit ${r.exitCode}); its stderr is in the verdict's stderrTail` : null);
 
 /** The verdict entry of one runner from the TAP that decides it (the runner's own, or its judge's). */
 function judged(w, r, mode, extra = {}) {
