@@ -55,19 +55,22 @@ const notPlain = () => new TypeError("the product returned a value that is not p
 /**
  * A detached copy of a value as plain JSON data, read from property descriptors: no getter, toJSON hook, proxy trap or
  * other product code runs while it is copied, so the copy is what the value held when the case asserted on it (Codex
- * review of the split, rounds 1, 5 and 6). Accepted: null, booleans, well-formed strings, finite numbers other than -0,
- * and ordinary arrays and objects of this realm (prototype exactly Array.prototype or Object.prototype, checked before
- * any key is read) whose own properties are exactly their data: an array's indices without holes plus its length, an
- * object's enumerable data properties with string keys. Anything else throws, so the case fails: a function, undefined,
- * a class instance, an accessor, a proxy, an exotic object, and any other own property, enumerable or not (a
- * Symbol.toStringTag or other metadata that a strict deepEqual of the original could have compared).
+ * review of the split, rounds 1 and 5 to 7). Accepted: null, booleans, well-formed strings, finite numbers other than
+ * -0, and ordinary arrays of this realm (prototype exactly Array.prototype, checked before any key is read) whose own
+ * properties are exactly their indices, without holes, plus their length; with `objects`, also ordinary objects of this
+ * realm whose own properties are exactly enumerable data properties with string keys. Anything else throws, so the case
+ * fails: a function, undefined, a class instance, an accessor, a proxy, an exotic object, any other own property,
+ * enumerable or not (a Symbol.toStringTag or other metadata that a strict deepEqual of the original could have compared).
  */
-function plain(value, depth = 0) {
+function copy(value, objects, depth = 0) {
   if (value === null || typeof value === "boolean") return value;
   if (typeof value === "string") { if (!value.isWellFormed()) throw notPlain(); return value; }
   if (typeof value === "number") { if (!Number.isFinite(value) || Object.is(value, -0)) throw notPlain(); return value; }
-  if (typeof value !== "object" || types.isProxy(value) || types.isModuleNamespaceObject(value) || depth > 28) throw notPlain();
+  if (typeof value !== "object" || types.isProxy(value) || depth > 28) throw notPlain();
   const array = Array.isArray(value);
+  // a product result is a primitive or an array of them: no object of the product is ever reflected on (a non-proxy
+  // exotic object, such as a vm global, can still run code when its keys are listed; round 7)
+  if (!array && !objects) throw notPlain();
   if (Object.getPrototypeOf(value) !== (array ? Array.prototype : Object.prototype)) throw notPlain();
   const data = (k, enumerable = true) => {
     const d = Object.getOwnPropertyDescriptor(value, k);
@@ -78,12 +81,16 @@ function plain(value, depth = 0) {
   if (array) {
     const length = data("length", false);
     if (keys.length !== length + 1 || keys[length] !== "length" || !keys.slice(0, length).every((k, i) => k === String(i))) throw notPlain();
-    return Array.from({ length }, (_, i) => plain(data(String(i)), depth + 1));
+    return Array.from({ length }, (_, i) => copy(data(String(i)), objects, depth + 1));
   }
   const out = {};
-  for (const k of keys) { if (typeof k !== "string" || k === "__proto__") throw notPlain(); out[k] = plain(data(k), depth + 1); }
+  for (const k of keys) { if (typeof k !== "string" || k === "__proto__") throw notPlain(); out[k] = copy(data(k), objects, depth + 1); }
   return out;
 }
+/** A product result, copied where the case asserted on it: a primitive or an array of them. */
+const plain = (value) => copy(value, false);
+/** A record the observer built itself around copied results (the value of one case). */
+const record = (value) => copy(value, true);
 
 // Each observation computes exactly the expressions the in-process case asserted on, in the same order, and copies each
 // one (plain) at the point the case asserted on it, before any later product call or await: a result the product changes
@@ -172,30 +179,34 @@ const ERROR_PROTOTYPES = new Set([Error, TypeError, RangeError, SyntaxError, Ref
 const stringData = (o, k) => { const d = Object.getOwnPropertyDescriptor(o, k); return d && Object.hasOwn(d, "value") && typeof d.value === "string" ? d.value : undefined; };
 /**
  * The { name, message } of a thrown value, bounded and well-formed, without running any of its code (Codex review of
- * the split, rounds 4 to 6). Only a native Error (not a proxy) is described: its own string data properties, and the name
+ * the split, rounds 4 to 7). Only a native Error (not a proxy) is described: its own string data properties, and the name
  * of an intrinsic error prototype. Any other object or function (an exotic object, a module namespace, a vm global)
- * gets a fixed description; nothing of it is read. A primitive is converted, which runs no product code. Whatever
- * happens, the result is a valid record: a thrown value fails its case only.
+ * and a Symbol get a fixed description; nothing of them is read. A string, number, bigint, boolean or undefined is
+ * converted. Everything runs inside a fallback, so even a replaced shared intrinsic gives a valid record: a thrown
+ * value fails its case only.
  */
 function threw(error) {
-  if (error !== null && (typeof error === "object" || typeof error === "function")) {
-    try {
+  try {
+    if (error !== null && (typeof error === "object" || typeof error === "function")) {
       if (types.isNativeError(error) && !types.isProxy(error)) {
         const proto = Object.getPrototypeOf(error);
         const name = stringData(error, "name") ?? (ERROR_PROTOTYPES.has(proto) ? stringData(proto, "name") : undefined);
         return { name: text(name, 200) || "Error", message: text(stringData(error, "message"), 2000) };
       }
-    } catch { /* described below */ }
-    return { name: "Error", message: "a value that is not a native Error was thrown" };
+      return { name: "Error", message: "a value that is not a native Error was thrown" };
+    }
+    if (typeof error === "symbol") return { name: "Error", message: "a Symbol was thrown" };
+    return { name: "Error", message: text(error, 2000) };
+  } catch {
+    return { name: "Error", message: "a thrown value could not be described" };
   }
-  return { name: "Error", message: text(typeof error === "symbol" ? error.description : error, 2000) };
 }
 /** Runs every observation in order: { v: 1, cases: { [id]: { value } | { threw: { name, message } } } }. */
 export async function observe() {
   const cases = {};
   for (const [id, fn] of OBSERVATIONS) {
     try {
-      cases[id] = { value: plain(await fn()) };
+      cases[id] = { value: record(await fn()) };
     } catch (error) {
       cases[id] = { threw: threw(error) };
     }

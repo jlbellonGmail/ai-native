@@ -41,14 +41,18 @@ is only the system under test, and only in the paths BASE declares.
   * **observer** (`001-dependency-graph.observe.mjs`): BASE code that builds the inputs, calls the product and prints
     one JSON observation of its raw outputs (`{ value }` or `{ threw: { name, message } }` per case). It holds no
     expected value and no assertion. It records a value only if it is plain JSON data that a JSON round trip leaves
-    unchanged and that carries nothing else: an ordinary array or object of this realm whose own properties are exactly
-    its data. Anything else (a function, `undefined`, a class instance, an accessor, a proxy, an exotic object, any other
-    own property such as a `Symbol.toStringTag`) is recorded as a throw.
+    unchanged and that carries nothing else: a product result is a primitive or an ordinary array of this realm whose own
+    properties are exactly its elements (no object of the product is reflected on), and only the observer's own records
+    around those results are objects. Anything else (a function, `undefined`, an object, an accessor, a proxy, an
+    exotic object, any other own property such as a `Symbol.toStringTag`) is recorded as a throw.
     Each value is copied from property descriptors where the in-process case asserted on it, before any later product
     call or await, and no getter, `toJSON` hook or proxy trap runs while it is copied: a result the product changes
     afterwards is judged as it was then. A thrown native Error is described from its own string data properties (and an
-    intrinsic prototype's name); any other thrown object gets a fixed description. No code of it runs, so it fails that
-    case only. The split verdict equals the in-process one except in fail-closed directions:
+    intrinsic prototype's name); any other thrown object, and a Symbol, gets a fixed description. No code of it runs,
+    so it fails that case only. These guarantees assume the shared intrinsics of the observer process (`JSON`,
+    `Reflect`, `String.prototype` and the like) are intact: product code in that process can replace them, as it can
+    write an observation of its own. That can make cases FAIL or the runner BLOCKED; turning a defect into a PASS that
+    way needs the expected values, which is the test-aware class under Limits. The split verdict equals the in-process one except in fail-closed directions:
     values must be plain JSON data (G-02 compares strings), every expression of a case is evaluated even past the first
     failing one, and an observation over the transport limits makes the runner BLOCKED. It runs in the
     staging above, from which every judge file (the judge and its `judgeFiles`) is left out; a judge file that is also

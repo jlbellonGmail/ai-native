@@ -334,6 +334,11 @@ test("real 001 files: a result changed later (queued microtask, toJSON hook) is 
   // not data: the case fails instead of the judge passing a copy without it
   assert.equal(run001("G-07", GRAPH_OK, { impact: impactReturning('const consumers = ["regions"]; Object.defineProperty(consumers, Symbol.toStringTag, { enumerable: false, value: "Other" });') }), "not ok");
   assert.equal(run001("G-07", GRAPH_OK, { impact: impactReturning('const consumers = ["regions"]; Object.defineProperty(consumers, "extra", { enumerable: false, value: 1 });') }), "not ok");
+  // round 7: a product result that is an object is never reflected on: a vm global whose key listing reaches a noisy
+  // interceptor, and a Date reparented to Object.prototype, fail the case and keep the observation valid
+  const vmGlobal = 'import vm from "node:vm";\nconst g = vm.runInContext("this", vm.createContext(new Proxy({}, { ownKeys() { process.stdout.write("noise"); return []; }, getOwnPropertyDescriptor() { process.stdout.write("noise"); return undefined; } })));\nObject.setPrototypeOf(g, Object.prototype);\n';
+  assert.equal(run001("G-07", GRAPH_OK, { impact: `${vmGlobal}${impactReturning("const consumers = g;")}` }), "not ok");
+  assert.equal(run001("G-10", GRAPH_OK, { impact: impactReturning("const consumers = Object.setPrototypeOf(new Date(0), Object.prototype);") }), "not ok");
   // an accessor or a proxy is not plain data: the case fails, the observation stays valid
   assert.equal(run001("G-07", GRAPH_OK, { impact: impactReturning('const consumers = new Proxy(["regions"], {});') }), "not ok");
   assert.equal(run001("G-07", GRAPH_OK, { impact: impactReturning('const consumers = ["regions"]; Object.defineProperty(consumers, "0", { enumerable: true, get: () => "regions" });') }), "not ok");
@@ -345,6 +350,8 @@ test("real 001 files: a thrown value is described without running its code; the 
   assert.equal(run001("G-05", 'export const buildGraph = () => { throw { get name() { process.stdout.write("noise"); throw 1; }, get message() { process.stdout.write("noise"); throw 2; }, toString() { process.stdout.write("noise"); throw 3; }, [Symbol.toPrimitive]() { process.stdout.write("noise"); throw 4; } }; };\n'), "not ok");
   assert.equal(run001("G-05", 'export const buildGraph = () => { throw new Proxy(new Error("m"), { get() { process.stdout.write("noise"); throw 1; }, getPrototypeOf() { process.stdout.write("noise"); throw 2; } }); };\n'), "not ok");
   assert.equal(run001("G-05", "export const buildGraph = () => { throw Symbol(); };\n"), "not ok");
+  // round 7: a replaced shared intrinsic (a throwing Symbol.prototype.description) cannot abort the observation
+  assert.equal(run001("G-05", 'export const buildGraph = () => { Object.defineProperty(Symbol.prototype, "description", { get() { throw new Error("x"); } }); throw Symbol("s"); };\n'), "not ok");
   // round 6: an Error whose message is a non-string data value with a noisy toString (coercion is never attempted),
   // and an exotic global of another context whose property queries reach a noisy interceptor (nothing of it is read)
   assert.equal(run001("G-05", 'export const buildGraph = () => { const e = new Error("m"); Object.defineProperty(e, "message", { value: { toString() { process.stdout.write("noise"); return "x"; } } }); throw e; };\n'), "not ok");
