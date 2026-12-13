@@ -147,7 +147,14 @@ export function runL3({ project, cache, base = null, requireBase = false, platfo
       checks.push(check("product", "FAIL", "the lock on the base branch is not valid JSON"));
     }
   }
-  if (!checks.some((c) => c.id === "product")) checks.push(productTests({ project, lock: profileLock, platformRoot, run }));
+  if (!checks.some((c) => c.id === "product")) {
+    const product = productTests({ project, lock: profileLock, platformRoot, run });
+    // A limit changed in this PR does not apply to it (judged by the base, like the profile); say so instead of ignoring it silently.
+    if (profileLock !== lock && profileLock && typeof profileLock === "object" && lock.productTimeoutMinutes !== profileLock.productTimeoutMinutes) {
+      product.detail += `; productTimeoutMinutes ${JSON.stringify(lock.productTimeoutMinutes ?? null)} in this PR is not applied: the base lock's ${JSON.stringify(profileLock.productTimeoutMinutes ?? null)} judges it (it applies once merged)`;
+    }
+    checks.push(product);
+  }
   return finish(checks, { depth, changed: changed.length });
 }
 
@@ -194,6 +201,7 @@ export function policyChecks({ project, changed, base, lock, platformRoot }) {
 export const DEFAULT_PRODUCT_TIMEOUT_MINUTES = 10;
 
 export function productTests({ project, lock, platformRoot, run }) {
+  if (!lock || typeof lock !== "object" || Array.isArray(lock)) return check("product", "FAIL", "the lock judging the product tests is not a JSON object");
   const profileId = lock.profiles?.[0];
   if (!profileId) return check("product", "FAIL", "lock declares no profile");
   const profilePath = join(platformRoot, "profiles", `${profileId}.json`);

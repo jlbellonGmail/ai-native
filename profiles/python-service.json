@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "python-service",
-  "description": "Servicio Python desplegable (API o worker; p. ej. gi-platform-core, gi-ocr).",
+  "description": "Servicio Python desplegable (API o worker; p. ej. gi-platform-core, gi-ocr). La prueba de producto instala el proyecto editable (pip install -e . -r requirements-dev.txt) porque sus pruebas y herramientas leen el árbol fuente; requirements-dev.txt no debe reinstalar el proyecto como «.» o «.[extra]» (pip rechaza -e . junto con .): para sus extras, «-e .[dev]».",
   "tools": ["claude", "codex", "opencode"],
   "gitModel": { "integrationBranch": "main", "branchNamePattern": "^(feature|milestone|maintenance)/" },
   "governance": { "mode": "SingleMaintainer" },

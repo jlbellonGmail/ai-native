@@ -363,8 +363,37 @@ test("productTimeoutMinutes comes from the BASE lock: a PR cannot raise its own 
   writeFileSync(join(platformRoot, "profiles", "factory.json"), JSON.stringify({ productTestCommand: "tests" }));
   const limits = [];
   const run = (cmd, opts) => { if (cmd === "tests") { limits.push(opts.timeout); return { status: 0 }; } return spawnSync(cmd, opts); };
-  runL3({ project: proj, cache, base, platformRoot, run });
+  const r = runL3({ project: proj, cache, base, platformRoot, run });
   assert.deepEqual(limits, [5 * 60 * 1000], "judged with the base lock's 5 minutes, not the PR's 120");
+  assert.match(r.checks.find((c) => c.id === "product").detail, /productTimeoutMinutes 120 in this PR is not applied: the base lock's 5 judges it/, "the ignored change is reported, not silent");
+});
+
+test("product: a base lock that is not a JSON object fails closed, never crashes", async () => {
+  const { productTests } = await import("./l3.mjs");
+  for (const bad of [null, 42, "x", []]) assert.match(productTests({ project: tmp(), lock: bad, platformRoot: tmp(), run: () => { throw new Error("must not run"); } }).detail, /not a JSON object/, JSON.stringify(bad));
+  const proj = consumer();
+  const lock = readFileSync(join(proj, "ai-native.lock.json"), "utf8");
+  writeFileSync(join(proj, "ai-native.lock.json"), "null");
+  git(proj, "commit", "-qam", "base lock null");
+  const base = git(proj, "rev-parse", "HEAD");
+  writeFileSync(join(proj, "ai-native.lock.json"), lock);
+  git(proj, "commit", "-qam", "valid again");
+  const r = runL3({ project: proj, cache, base, platformRoot: tmp(), run: () => { throw new Error("must not run"); } });
+  assert.equal(r.checks.find((c) => c.id === "product").status, "FAIL");
+});
+
+test("productTimeoutMinutes: a real shell command over the limit is killed, returns promptly and is reported as such", async () => {
+  const { productTests } = await import("./l3.mjs");
+  const platformRoot = tmp();
+  mkdirSync(join(platformRoot, "profiles"), { recursive: true });
+  writeFileSync(join(platformRoot, "profiles", "factory.json"), JSON.stringify({ productTestCommand: `"${process.execPath}" -e "setTimeout(() => {}, 60000)"` }));
+  // The real spawnSync with the shell, the limit scaled down from minutes to 500 ms.
+  const run = (cmd, opts) => { assert.equal(opts.timeout, 7 * 60 * 1000); return spawnSync(cmd, { ...opts, timeout: 500 }); };
+  const started = Date.now();
+  const r = productTests({ project: tmp(), lock: { profiles: ["factory"], productTimeoutMinutes: 7 }, platformRoot, run });
+  assert.equal(r.status, "FAIL");
+  assert.match(r.detail, /killed by the 7-minute limit \(productTimeoutMinutes\)/);
+  assert.ok(Date.now() - started < 20000, `returned after ${Date.now() - started} ms, not when the child would have ended`);
 });
 
 test("the lock schema accepts productTimeoutMinutes only as an integer from 1 to 120; canonical() keeps it", async () => {
@@ -377,6 +406,11 @@ test("the lock schema accepts productTimeoutMinutes only as an integer from 1 to
   assert.equal(JSON.parse(canonical({ ...lock, productTimeoutMinutes: 45 })).productTimeoutMinutes, 45, "a sync/rollback rewrite keeps the limit");
   assert.equal(canonical(lock), canonical({ ...lock }), "a lock without it serializes as before");
   assert.ok(!("productTimeoutMinutes" in JSON.parse(canonical(lock))));
+  // Its position follows the schema (after profiles; productDir, when canonical keeps it, goes between them).
+  const keys = Object.keys(JSON.parse(canonical({ ...lock, productTimeoutMinutes: 45, mcpProfiles: [], packs: [], overrides: {} })));
+  assert.deepEqual(keys, ["schemaVersion", "platform", "profiles", "productTimeoutMinutes", "mcpProfiles", "packs", "overrides"]);
+  const schemaOrder = Object.keys(schema.properties).filter((k) => keys.includes(k));
+  assert.deepEqual(keys, schemaOrder, "same relative order as the schema properties");
 });
 
 test("python-service installs the project editable (tests and tools read the source tree); python-lib keeps testing the built package", () => {
