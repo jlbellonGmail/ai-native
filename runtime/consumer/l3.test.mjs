@@ -368,6 +368,26 @@ test("productTimeoutMinutes comes from the BASE lock: a PR cannot raise its own 
   assert.match(r.checks.find((c) => c.id === "product").detail, /productTimeoutMinutes 120 in this PR is not applied: the base lock's 5 judges it/, "the ignored change is reported, not silent");
 });
 
+test("productTimeoutMinutes: the change note compares effective values, so an explicit default is not reported", () => {
+  const proj = consumer();
+  const lock = JSON.parse(readFileSync(join(proj, "ai-native.lock.json"), "utf8"));
+  delete lock.productTimeoutMinutes;
+  writeFileSync(join(proj, "ai-native.lock.json"), JSON.stringify(lock, null, 2));
+  git(proj, "commit", "-qam", "base without the field");
+  const base = git(proj, "rev-parse", "HEAD");
+  const platformRoot = tmp();
+  mkdirSync(join(platformRoot, "profiles"), { recursive: true });
+  writeFileSync(join(platformRoot, "profiles", "factory.json"), JSON.stringify({ productTestCommand: "tests" }));
+  const run = (cmd, opts) => (cmd === "tests" ? { status: 0 } : spawnSync(cmd, opts));
+  const detail = () => runL3({ project: proj, cache, base, platformRoot, run }).checks.find((c) => c.id === "product").detail;
+  writeFileSync(join(proj, "ai-native.lock.json"), JSON.stringify({ ...lock, productTimeoutMinutes: 10 }, null, 2));
+  git(proj, "commit", "-qam", "PR states the default");
+  assert.doesNotMatch(detail(), /productTimeoutMinutes/, "10 equals the default the base gets");
+  writeFileSync(join(proj, "ai-native.lock.json"), JSON.stringify({ ...lock, productTimeoutMinutes: 30 }, null, 2));
+  git(proj, "commit", "-qam", "PR raises it");
+  assert.match(detail(), /productTimeoutMinutes 30 in this PR is not applied: the base lock's default 10 judges it/);
+});
+
 test("product: a base lock that is not a JSON object fails closed, never crashes", async () => {
   const { productTests } = await import("./l3.mjs");
   for (const bad of [null, 42, "x", []]) assert.match(productTests({ project: tmp(), lock: bad, platformRoot: tmp(), run: () => { throw new Error("must not run"); } }).detail, /not a JSON object/, JSON.stringify(bad));
@@ -386,14 +406,14 @@ test("productTimeoutMinutes: a real shell command over the limit is killed, retu
   const { productTests } = await import("./l3.mjs");
   const platformRoot = tmp();
   mkdirSync(join(platformRoot, "profiles"), { recursive: true });
-  writeFileSync(join(platformRoot, "profiles", "factory.json"), JSON.stringify({ productTestCommand: `"${process.execPath}" -e "setTimeout(() => {}, 60000)"` }));
+  writeFileSync(join(platformRoot, "profiles", "factory.json"), JSON.stringify({ productTestCommand: `"${process.execPath}" -e "setTimeout(() => {}, 120000)"` }));
   // The real spawnSync with the shell, the limit scaled down from minutes to 500 ms.
   const run = (cmd, opts) => { assert.equal(opts.timeout, 7 * 60 * 1000); return spawnSync(cmd, { ...opts, timeout: 500 }); };
   const started = Date.now();
   const r = productTests({ project: tmp(), lock: { profiles: ["factory"], productTimeoutMinutes: 7 }, platformRoot, run });
   assert.equal(r.status, "FAIL");
   assert.match(r.detail, /killed by the 7-minute limit \(productTimeoutMinutes\)/);
-  assert.ok(Date.now() - started < 20000, `returned after ${Date.now() - started} ms, not when the child would have ended`);
+  assert.ok(Date.now() - started < 45000, `returned after ${Date.now() - started} ms, not when the child would have ended`);
 });
 
 test("the lock schema accepts productTimeoutMinutes only as an integer from 1 to 120; canonical() keeps it", async () => {

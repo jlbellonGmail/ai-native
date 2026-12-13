@@ -150,8 +150,10 @@ export function runL3({ project, cache, base = null, requireBase = false, platfo
   if (!checks.some((c) => c.id === "product")) {
     const product = productTests({ project, lock: profileLock, platformRoot, run });
     // A limit changed in this PR does not apply to it (judged by the base, like the profile); say so instead of ignoring it silently.
-    if (profileLock !== lock && profileLock && typeof profileLock === "object" && lock.productTimeoutMinutes !== profileLock.productTimeoutMinutes) {
-      product.detail += `; productTimeoutMinutes ${JSON.stringify(lock.productTimeoutMinutes ?? null)} in this PR is not applied: the base lock's ${JSON.stringify(profileLock.productTimeoutMinutes ?? null)} judges it (it applies once merged)`;
+    const shown = (l) => (l.productTimeoutMinutes === undefined ? `default ${DEFAULT_PRODUCT_TIMEOUT_MINUTES}` : JSON.stringify(l.productTimeoutMinutes));
+    const effective = (l) => (l.productTimeoutMinutes === undefined ? DEFAULT_PRODUCT_TIMEOUT_MINUTES : l.productTimeoutMinutes);
+    if (profileLock !== lock && profileLock && typeof profileLock === "object" && !Array.isArray(profileLock) && effective(lock) !== effective(profileLock)) {
+      product.detail += `; productTimeoutMinutes ${shown(lock)} in this PR is not applied: the base lock's ${shown(profileLock)} judges it (it applies once merged)`;
     }
     checks.push(product);
   }
