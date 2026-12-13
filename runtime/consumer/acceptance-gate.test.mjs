@@ -18,10 +18,12 @@ const HEAD = "a".repeat(40);
 const v = (status, over = {}) => ({ schemaVersion: 1, headSha: HEAD, status, reasons: [], findings: [], analysisRun: { id: "7", attempt: "1" }, ...over });
 // the consumer's caller workflow (its own file, calling the reusable l3-consumer.yml) is the registered producer
 const CALLER = ".github/workflows/l3.yml";
+// the run attempt that wrote v()'s analysisRun: a PASS is accepted only from this run attempt
+const RUN = { runId: "7", attempt: "1" };
 const CALLER_TEXT = "on: { pull_request: { branches: [main] } }\njobs:\n  l3:\n    permissions: { contents: read, actions: read }\n    uses: jlbellonGmail/ai-native/.github/workflows/l3-consumer.yml@0000000000000000000000000000000000000000\n";
 
 test("decision: PASS passes; FAIL, BLOCKED, unknown, other SHA and no verdict never do", () => {
-  assert.equal(consumerAcceptanceDecision({ verdict: v("PASS"), headSha: HEAD }).ok, true);
+  assert.equal(consumerAcceptanceDecision({ verdict: v("PASS"), headSha: HEAD, ...RUN }).ok, true);
   for (const [verdict, status] of [[v("FAIL"), "FAIL"], [v("BLOCKED"), "BLOCKED"], [v("X"), "BLOCKED"], [v("PASS", { headSha: "b".repeat(40) }), "BLOCKED"], [null, "BLOCKED"], [v("PASS", { schemaVersion: 2 }), "BLOCKED"]]) {
     const d = consumerAcceptanceDecision({ verdict, headSha: HEAD, humanResult: "success", environment: "acceptance-human-review" });
     assert.equal(d.ok, false, JSON.stringify(verdict));
@@ -137,7 +139,7 @@ test("decision: a verdict artifact is trusted only if it hashes to the acceptanc
   const real = Buffer.from(JSON.stringify(v("FAIL")));
   const forged = Buffer.from(JSON.stringify(v("PASS")));
   const digest = createHash("sha256").update(real).digest("hex");
-  const decide = (bytes, sha) => { const b = boundVerdict(bytes, sha); return consumerAcceptanceDecision({ verdict: b.verdict, verdictError: b.error, headSha: HEAD }); };
+  const decide = (bytes, sha) => { const b = boundVerdict(bytes, sha); return consumerAcceptanceDecision({ verdict: b.verdict, verdictError: b.error, headSha: HEAD, ...RUN }); };
   const swapped = decide(forged, digest);
   assert.equal(swapped.ok, false);
   assert.equal(swapped.status, "BLOCKED");
@@ -166,7 +168,7 @@ test("CLI: a forged verdict file with the analyze digest of another verdict exit
       assert.equal(r.status, 1, r.stdout + r.stderr);
       assert.match(r.stdout, /ACCEPTANCE_BLOCKED/);
     }
-    const ok = cli(["--verdict-sha256", createHash("sha256").update(pass).digest("hex")]);
+    const ok = cli(["--verdict-sha256", createHash("sha256").update(pass).digest("hex"), "--run-id", "7", "--attempt", "1"]);
     assert.equal(ok.status, 0, ok.stdout + ok.stderr);
     assert.match(ok.stdout, /ACCEPTANCE_PASS/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -275,4 +277,29 @@ test("R-4 (Codex review of 8248c5b): a rejected, failed or timed-out consumer re
     assert.match(d.title, /ended '(failure|cancelled)'/);
   }
   assert.equal(consumerAcceptanceDecision({ verdict: n, headSha: HEAD, ...human, humanResult: "skipped" }).status, "NEEDS_HUMAN");
+});
+
+test("consumer stale PASS: a PASS from another run or attempt (a partial re-run of acceptance-governance) is BLOCKED, also at the CLI", () => {
+  const blockedBy = (verdict, run, re) => {
+    const d = consumerAcceptanceDecision({ verdict, headSha: HEAD, ...run });
+    assert.equal(d.ok, false, JSON.stringify({ a: verdict.analysisRun, run }));
+    assert.equal(d.status, "BLOCKED");
+    assert.match(d.title, re);
+  };
+  blockedBy(v("PASS"), { runId: "7", attempt: "2" }, /attempt 1, not from this run 7 attempt 2/);
+  blockedBy(v("PASS", { analysisRun: { id: "6", attempt: "1" } }), RUN, /run 6 attempt 1/);
+  blockedBy(v("PASS", { analysisRun: undefined }), RUN, /of no recorded run/);
+  blockedBy(v("PASS"), {}, /current run attempt is unknown/);
+  blockedBy(v("PASS"), { runId: "7", attempt: "x" }, /current run attempt is unknown/);
+  assert.equal(consumerAcceptanceDecision({ verdict: v("PASS"), headSha: HEAD, runId: "7", attempt: "1" }).status, "PASS");
+  const dir = mkdtempSync(join(tmpdir(), "acc-gate-"));
+  try {
+    const file = join(dir, "verdict.json");
+    const pass = JSON.stringify(v("PASS"));
+    writeFileSync(file, pass);
+    const sha = createHash("sha256").update(pass).digest("hex");
+    const r = spawnSync(process.execPath, [join(repoRoot, "runtime", "consumer", "acceptance-gate.mjs"), "--verdict", file, "--head", HEAD, "--verdict-sha256", sha, "--run-id", "7", "--attempt", "2"], { encoding: "utf8", env: { ...process.env, GITHUB_STEP_SUMMARY: "" } });
+    assert.equal(r.status, 1, r.stdout + r.stderr);
+    assert.match(r.stdout, /ACCEPTANCE_BLOCKED: the verdict comes from analysis run 7 attempt 1/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

@@ -95,7 +95,17 @@ export function consumerAcceptanceDecision({ verdict, verdictError = null, headS
     ...(Array.isArray(verdict.reasons) ? verdict.reasons : []).slice(0, 10).map((r) => `- ${String(r)}`),
     ...(Array.isArray(verdict.findings) ? verdict.findings : []).slice(0, 20).map((f) => `- finding ${f?.kind}${f?.slug ? ` (${f.slug})` : ""}: ${f?.detail}`),
   ];
-  if (verdict.status === "PASS") return { ok: true, status: "PASS", title: "ACCEPTANCE_PASS", lines };
+  if (verdict.status === "PASS") {
+    // a PASS is accepted only from the analysis of THIS run attempt: a partial re-run of acceptance-governance keeps
+    // the earlier attempt's digest output and can download its artifact, and that analysis (target rules, live tip)
+    // is not repeated (same defect as the factory merge-gate, Codex 01a26c7e). NEEDS_HUMAN is bound by humanApproval.
+    const a = verdict.analysisRun;
+    if (!/^[0-9]+$/.test(String(runId ?? "")) || !/^[0-9]+$/.test(String(attempt ?? ""))) return no("BLOCKED", "ACCEPTANCE_BLOCKED: the current run attempt is unknown: a PASS cannot be bound to its analysis", lines);
+    if (!a || String(a.id) !== String(runId) || String(a.attempt) !== String(attempt)) {
+      return no("BLOCKED", `ACCEPTANCE_BLOCKED: the verdict comes from analysis ${a ? `run ${String(a.id).slice(0, 20)} attempt ${String(a.attempt).slice(0, 6)}` : "of no recorded run"}, not from this run ${runId} attempt ${attempt}: re-run all jobs`, lines);
+    }
+    return { ok: true, status: "PASS", title: "ACCEPTANCE_PASS", lines };
+  }
   if (verdict.status === "FAIL") return no("FAIL", "ACCEPTANCE_FAIL: a mandatory acceptance case failed", lines);
   if (verdict.status === "BLOCKED") return no("BLOCKED", "ACCEPTANCE_BLOCKED", lines);
   // NEEDS_HUMAN: only a recorded approval of the consumer-owned Environment by a pinned human clears it
