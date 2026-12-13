@@ -328,9 +328,12 @@ test("real 001 files: a result changed later (queued microtask, toJSON hook) is 
   // a wrong entry that a non-enumerable toJSON hook would fix in place while the copy serializes it
   const hooked = impactReturning('const consumers = ["wrong"]; Object.defineProperty(consumers, "toJSON", { enumerable: false, value() { consumers[0] = "regions"; return [...consumers]; } });');
   assert.equal(run001("G-07", GRAPH_OK, { impact: hooked }), "not ok", "consumers held a wrong entry when G-07 asserted on it");
-  // controls: the right values at once pass G-07; a non-enumerable extra property is ignored, as deepEqual ignored it
+  // control: the right values at once pass G-07
   assert.equal(run001("G-07", GRAPH_OK, { impact: impactReturning('const consumers = ["regions"];') }), "ok");
-  assert.equal(run001("G-07", GRAPH_OK, { impact: impactReturning('const consumers = ["regions"]; Object.defineProperty(consumers, "extra", { enumerable: false, value: 1 });') }), "ok");
+  // metadata a strict deepEqual of the original compares (round 6: Symbol.toStringTag), or any other own property, is
+  // not data: the case fails instead of the judge passing a copy without it
+  assert.equal(run001("G-07", GRAPH_OK, { impact: impactReturning('const consumers = ["regions"]; Object.defineProperty(consumers, Symbol.toStringTag, { enumerable: false, value: "Other" });') }), "not ok");
+  assert.equal(run001("G-07", GRAPH_OK, { impact: impactReturning('const consumers = ["regions"]; Object.defineProperty(consumers, "extra", { enumerable: false, value: 1 });') }), "not ok");
   // an accessor or a proxy is not plain data: the case fails, the observation stays valid
   assert.equal(run001("G-07", GRAPH_OK, { impact: impactReturning('const consumers = new Proxy(["regions"], {});') }), "not ok");
   assert.equal(run001("G-07", GRAPH_OK, { impact: impactReturning('const consumers = ["regions"]; Object.defineProperty(consumers, "0", { enumerable: true, get: () => "regions" });') }), "not ok");
@@ -342,6 +345,10 @@ test("real 001 files: a thrown value is described without running its code; the 
   assert.equal(run001("G-05", 'export const buildGraph = () => { throw { get name() { process.stdout.write("noise"); throw 1; }, get message() { process.stdout.write("noise"); throw 2; }, toString() { process.stdout.write("noise"); throw 3; }, [Symbol.toPrimitive]() { process.stdout.write("noise"); throw 4; } }; };\n'), "not ok");
   assert.equal(run001("G-05", 'export const buildGraph = () => { throw new Proxy(new Error("m"), { get() { process.stdout.write("noise"); throw 1; }, getPrototypeOf() { process.stdout.write("noise"); throw 2; } }); };\n'), "not ok");
   assert.equal(run001("G-05", "export const buildGraph = () => { throw Symbol(); };\n"), "not ok");
+  // round 6: an Error whose message is a non-string data value with a noisy toString (coercion is never attempted),
+  // and an exotic global of another context whose property queries reach a noisy interceptor (nothing of it is read)
+  assert.equal(run001("G-05", 'export const buildGraph = () => { const e = new Error("m"); Object.defineProperty(e, "message", { value: { toString() { process.stdout.write("noise"); return "x"; } } }); throw e; };\n'), "not ok");
+  assert.equal(run001("G-05", 'import vm from "node:vm";\nconst noisy = new Proxy({}, { get() { process.stdout.write("noise"); return undefined; }, getOwnPropertyDescriptor() { process.stdout.write("noise"); return undefined; }, has() { process.stdout.write("noise"); return false; } });\nexport const buildGraph = () => { throw vm.runInContext("this", vm.createContext(noisy)); };\n'), "not ok");
 });
 
 test("candidate-controlled text stays out of the reasons main renders as Markdown (docker failure, unknown case ids)", () => {
@@ -388,7 +395,8 @@ test("a candidate path that aliases the pinned root on a case-insensitive filesy
     const calls = [];
     const v = verdict(dir, fakeDocker(calls));
     assert.equal(v.status, "BLOCKED", JSON.stringify(v));
-    assert.match(v.reasons[0], /"TESTS\/judge\.mjs" resolves inside the pinned case root/);
+    assert.match(v.reasons[0], /a candidate path resolves inside the pinned case root/);
+    assert.doesNotMatch(JSON.stringify(v.reasons), /TESTS/, "the candidate path is not quoted (round 6)");
     assert.equal(calls.length, 0);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

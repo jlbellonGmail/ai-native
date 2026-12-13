@@ -55,28 +55,33 @@ const notPlain = () => new TypeError("the product returned a value that is not p
 /**
  * A detached copy of a value as plain JSON data, read from property descriptors: no getter, toJSON hook, proxy trap or
  * other product code runs while it is copied, so the copy is what the value held when the case asserted on it (Codex
- * review of the split, rounds 1 and 5). Only what a JSON round trip keeps unchanged is accepted: null, booleans,
- * well-formed strings, finite numbers other than -0, arrays without holes and plain objects whose enumerable own
- * properties are data properties with string keys; anything else (a function, undefined, a class instance, an accessor,
- * an enumerable symbol key, a proxy) throws, so the judge never compares what the product did not return. Non-enumerable
- * properties are not copied, as the strict deepEqual of the in-process case did not compare them.
+ * review of the split, rounds 1, 5 and 6). Accepted: null, booleans, well-formed strings, finite numbers other than -0,
+ * and ordinary arrays and objects of this realm (prototype exactly Array.prototype or Object.prototype, checked before
+ * any key is read) whose own properties are exactly their data: an array's indices without holes plus its length, an
+ * object's enumerable data properties with string keys. Anything else throws, so the case fails: a function, undefined,
+ * a class instance, an accessor, a proxy, an exotic object, and any other own property, enumerable or not (a
+ * Symbol.toStringTag or other metadata that a strict deepEqual of the original could have compared).
  */
 function plain(value, depth = 0) {
   if (value === null || typeof value === "boolean") return value;
   if (typeof value === "string") { if (!value.isWellFormed()) throw notPlain(); return value; }
   if (typeof value === "number") { if (!Number.isFinite(value) || Object.is(value, -0)) throw notPlain(); return value; }
-  if (typeof value !== "object" || types.isProxy(value) || depth > 28) throw notPlain();
-  const own = (k) => { const d = Object.getOwnPropertyDescriptor(value, k); if (!d || !Object.hasOwn(d, "value")) throw notPlain(); return plain(d.value, depth + 1); };
-  const enumerable = Reflect.ownKeys(value).filter((k) => Object.getOwnPropertyDescriptor(value, k)?.enumerable);
-  if (Array.isArray(value)) {
-    if (Object.getPrototypeOf(value) !== Array.prototype) throw notPlain();
-    const { value: length } = Object.getOwnPropertyDescriptor(value, "length");
-    if (enumerable.length !== length || !enumerable.every((k, i) => k === String(i))) throw notPlain();
-    return Array.from({ length }, (_, i) => own(String(i)));
+  if (typeof value !== "object" || types.isProxy(value) || types.isModuleNamespaceObject(value) || depth > 28) throw notPlain();
+  const array = Array.isArray(value);
+  if (Object.getPrototypeOf(value) !== (array ? Array.prototype : Object.prototype)) throw notPlain();
+  const data = (k, enumerable = true) => {
+    const d = Object.getOwnPropertyDescriptor(value, k);
+    if (!d || !Object.hasOwn(d, "value") || d.enumerable !== enumerable) throw notPlain();
+    return d.value;
+  };
+  const keys = Reflect.ownKeys(value);
+  if (array) {
+    const length = data("length", false);
+    if (keys.length !== length + 1 || keys[length] !== "length" || !keys.slice(0, length).every((k, i) => k === String(i))) throw notPlain();
+    return Array.from({ length }, (_, i) => plain(data(String(i)), depth + 1));
   }
-  if (Object.getPrototypeOf(value) !== Object.prototype) throw notPlain();
   const out = {};
-  for (const k of enumerable) { if (typeof k !== "string" || k === "__proto__") throw notPlain(); out[k] = own(k); }
+  for (const k of keys) { if (typeof k !== "string" || k === "__proto__") throw notPlain(); out[k] = plain(data(k), depth + 1); }
   return out;
 }
 
@@ -162,21 +167,26 @@ const OBSERVATIONS = [
 // bounded, well-formed text: a cut never leaves half of a surrogate pair, which the evaluator would refuse for the
 // whole observation (Codex review of the split, round 2)
 const text = (x, n) => { const s = String(x ?? "").toWellFormed().slice(0, n); return /[\uD800-\uDBFF]$/.test(s) ? s.slice(0, -1) : s; };
-// A string data property of a thrown object, own or inherited, read from property descriptors: no getter, toString,
-// Symbol.toPrimitive or proxy trap runs, so a thrown value can neither abort the observation nor write to stdout while
-// it is described (Codex review of the split, rounds 4 and 5). Anything else reads as undefined.
-function dataString(o, key) {
-  for (let x = o; x !== null && (typeof x === "object" || typeof x === "function"); x = Object.getPrototypeOf(x)) {
-    if (types.isProxy(x)) return undefined;
-    const d = Object.getOwnPropertyDescriptor(x, key);
-    if (d) return Object.hasOwn(d, "value") && typeof d.value === "string" ? d.value : undefined;
-  }
-  return undefined;
-}
-/** The { name, message } of a thrown value, bounded and well-formed, without running any of its code. */
+// The intrinsic error prototypes of this realm: the only objects other than the thrown error itself whose name is read.
+const ERROR_PROTOTYPES = new Set([Error, TypeError, RangeError, SyntaxError, ReferenceError, EvalError, URIError, AggregateError].map((c) => c.prototype));
+const stringData = (o, k) => { const d = Object.getOwnPropertyDescriptor(o, k); return d && Object.hasOwn(d, "value") && typeof d.value === "string" ? d.value : undefined; };
+/**
+ * The { name, message } of a thrown value, bounded and well-formed, without running any of its code (Codex review of
+ * the split, rounds 4 to 6). Only a native Error (not a proxy) is described: its own string data properties, and the name
+ * of an intrinsic error prototype. Any other object or function (an exotic object, a module namespace, a vm global)
+ * gets a fixed description; nothing of it is read. A primitive is converted, which runs no product code. Whatever
+ * happens, the result is a valid record: a thrown value fails its case only.
+ */
 function threw(error) {
   if (error !== null && (typeof error === "object" || typeof error === "function")) {
-    return { name: text(dataString(error, "name"), 200) || "Error", message: text(dataString(error, "message"), 2000) };
+    try {
+      if (types.isNativeError(error) && !types.isProxy(error)) {
+        const proto = Object.getPrototypeOf(error);
+        const name = stringData(error, "name") ?? (ERROR_PROTOTYPES.has(proto) ? stringData(proto, "name") : undefined);
+        return { name: text(name, 200) || "Error", message: text(stringData(error, "message"), 2000) };
+      }
+    } catch { /* described below */ }
+    return { name: "Error", message: "a value that is not a native Error was thrown" };
   }
   return { name: "Error", message: text(typeof error === "symbol" ? error.description : error, 2000) };
 }

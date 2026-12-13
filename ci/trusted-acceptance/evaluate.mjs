@@ -388,7 +388,7 @@ export function stage(repo, base, head, b, configFiles, datasets, exclude = new 
     const fold = (p) => p.normalize("NFC").toLowerCase();
     const pinnedRoot = fold(b.pin.root);
     const excluded = new Set([...exclude].map(fold));
-    for (const e of got) if (fold(e.path) === pinnedRoot || fold(e.path).startsWith(`${pinnedRoot}/`) || excluded.has(fold(e.path))) block(`candidate path ${JSON.stringify(e.path).slice(0, 160)} resolves inside the pinned case root`);
+    for (const e of got) if (fold(e.path) === pinnedRoot || fold(e.path).startsWith(`${pinnedRoot}/`) || excluded.has(fold(e.path))) block("a candidate path resolves inside the pinned case root (not quoted: a path is candidate text, and reasons are rendered as Markdown; the diff shows it)");
     for (const e of got) { const data = git(repo, ["cat-file", "blob", e.oid], { text: false }); if (data === null) block(`${e.path} at ${head.slice(0, 12)} cannot be read (absent or over the size bound)`); put(e.path, data, e.mode); }
     // BASE: the pinned root (manifest-verified, less the judge files of split runners), its manifest, the runners' configuration and the plan datasets
     for (const p of Object.keys(b.manifest.files)) if (!exclude.has(p)) put(p, readBlob(repo, base, p));
