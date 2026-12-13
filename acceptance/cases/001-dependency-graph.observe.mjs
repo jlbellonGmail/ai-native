@@ -118,7 +118,9 @@ const OBSERVATIONS = [
   }],
 ];
 
-const text = (x, n) => String(x ?? "").slice(0, n);
+// bounded, well-formed text: a cut never leaves half of a surrogate pair, which the evaluator would refuse for the
+// whole observation (Codex review of the split, round 2)
+const text = (x, n) => { const s = String(x ?? "").toWellFormed().slice(0, n); return /[\uD800-\uDBFF]$/.test(s) ? s.slice(0, -1) : s; };
 /** Runs every observation in order: { v: 1, cases: { [id]: { value } | { threw: { name, message } } } }. */
 export async function observe() {
   const cases = {};

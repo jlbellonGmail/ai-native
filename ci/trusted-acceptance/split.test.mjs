@@ -46,15 +46,15 @@ const CONTRACT = { schemaVersion: 1, minObservedCases: 1, casePinning: { root: "
   runners: [{ id: "unit", executable: "node", argv: ["tests/cases.mjs"], cwd: ".", format: "tap13", timeoutMs: 60000, isolation: "container", env: [], configFiles: ["package.json"] }] };
 const PLAN = { schemaVersion: 1, slug: "001-slugify", cases: IDS.map((id) => ({ id, runner: "unit", mandatory: true })), datasets: [] };
 
-function manifest(dir) {
+function manifest(dir, reads = []) {
   const files = {};
   const walk = (d) => { for (const e of readdirSync(join(dir, d), { withFileTypes: true })) { const p = `${d}/${e.name}`; if (e.isDirectory()) walk(p); else if (p !== "tests/manifest.json") files[p] = sha(readFileSync(join(dir, p))); } };
   walk("tests");
-  return `${JSON.stringify({ schemaVersion: 1, files, sut: ["src/slugify.mjs"], reads: [] }, null, 2)}\n`;
+  return `${JSON.stringify({ schemaVersion: 1, files, sut: ["src/slugify.mjs"], reads }, null, 2)}\n`;
 }
 
 /** `main` = BASE with the feature, its pinned split cases (or `split` replaced); `candidate` branches from it. */
-function repo({ split = SPLIT, files = {}, contract = CONTRACT } = {}) {
+function repo({ split = SPLIT, files = {}, contract = CONTRACT, reads = [] } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "trusted-split-"));
   git(dir, "init", "-q", "-b", "main");
   git(dir, "config", "user.email", "t@example.invalid");
@@ -63,7 +63,7 @@ function repo({ split = SPLIT, files = {}, contract = CONTRACT } = {}) {
   put(dir, "src/slugify.mjs", GOOD);
   for (const [p, t] of Object.entries({ "tests/cases.mjs": CASES, "tests/observe.mjs": OBSERVE, "tests/judge.mjs": JUDGE, "tests/helper.mjs": HELPER, ...files })) put(dir, p, t);
   if (split !== null) put(dir, "tests/split.json", typeof split === "string" ? split : `${JSON.stringify(split, null, 2)}\n`);
-  put(dir, "tests/manifest.json", manifest(dir));
+  put(dir, "tests/manifest.json", manifest(dir, reads));
   put(dir, "acceptance/validation-contract.json", JSON.stringify(contract, null, 2));
   put(dir, "specs/001-slugify/acceptance/plan.json", JSON.stringify(PLAN, null, 2));
   commit(dir, "BASE: feature with pinned split cases");
@@ -282,11 +282,11 @@ test("extreme nesting within the byte bound is refused on the text, before any p
 // pass through the JSON boundary (Codex review of the split). Only G-02 is asserted; the stand-ins fail the rest.
 test("real 001 files: a serialize() that returns functions fails G-02; one that returns the same text passes it", () => {
   const cases = new URL("../../acceptance/cases/", import.meta.url);
-  const run = (serialize) => {
+  const run = (serialize, id = "G-02", graph = `export const buildGraph = () => ({ ok: true, graph: { topologicalOrder: [], transitiveConsumers: () => [], transitiveProviders: () => [], serialize: ${serialize} } });\n`) => {
     const dir = mkdtempSync(join(tmpdir(), "split-001-"));
     try {
       for (const f of ["001-dependency-graph.observe.mjs", "001-dependency-graph.judge.mjs"]) put(dir, `acceptance/cases/${f}`, readFileSync(new URL(f, cases)));
-      put(dir, "runtime/acceptance/graph.mjs", `export const buildGraph = () => ({ ok: true, graph: { topologicalOrder: [], transitiveConsumers: () => [], transitiveProviders: () => [], serialize: ${serialize} } });\n`);
+      put(dir, "runtime/acceptance/graph.mjs", graph);
       put(dir, "runtime/acceptance/manifest.mjs", "export const validateManifest = () => ({ ok: true, errors: [] });\n");
       put(dir, "runtime/acceptance/impact.mjs", 'export const analyzeImpact = () => ({}); export const gitRefResolver = () => () => ({}); export const sha256Hex = () => "0"; export const validateDeclaration = () => ({ errors: [] });\n');
       const o = spawnSync(process.execPath, ["acceptance/cases/001-dependency-graph.observe.mjs"], { cwd: dir, encoding: "buffer" });
@@ -296,11 +296,51 @@ test("real 001 files: a serialize() that returns functions fails G-02; one that 
       assert.ok(checked.text, checked.problem);
       writeFileSync(join(dir, "observation.json"), `${checked.text}\n`);
       const j = spawnSync(process.execPath, ["acceptance/cases/001-dependency-graph.judge.mjs"], { cwd: dir, encoding: "utf8" });
-      return /^(ok|not ok) \d+ - G-02$/m.exec(j.stdout)?.[1];
+      return new RegExp(`^(ok|not ok) \\d+ - ${id}$`, "m").exec(j.stdout)?.[1];
     } finally { rmSync(dir, { recursive: true, force: true }); }
   };
   assert.equal(run("() => () => 1"), "not ok", "function-valued results are not plain JSON data");
   assert.equal(run('() => "same text"'), "ok", "control: equal text passes G-02");
+  // a long message cut in the middle of a surrogate pair, or a lone surrogate, keeps the observation valid: the case
+  // FAILs on its own instead of the whole runner becoming BLOCKED (round 2)
+  const throwing = (msg) => `export const buildGraph = () => { throw new Error(${JSON.stringify(msg)}); };\n`;
+  assert.equal(run(null, "G-01", throwing(`${"a".repeat(1999)}\u{1F600}`)), "not ok");
+  assert.equal(run(null, "G-01", throwing("lone \ud800 surrogate")), "not ok");
+});
+
+test("a declared path that is a Git pathspec resolving inside the pinned root is BLOCKED (no candidate judge file)", () => {
+  const dir = repo({ reads: [":(glob)tests/judge.mjs"] });
+  try {
+    put(dir, "tests/judge.mjs", 'console.log("TAP version 13\\nok 1 - basic\\nok 2 - trims\\nok 3 - rejects\\n1..3");\n');
+    commit(dir, "candidate judge");
+    const calls = [];
+    const v = verdict(dir, fakeDocker(calls));
+    assert.equal(v.status, "BLOCKED", JSON.stringify(v));
+    // where git resolves the pathspec, the staging check refuses it; where ls-tree refuses the magic, listing fails first
+    assert.match(v.reasons[0], /resolves inside the pinned case root|could not be listed/);
+    assert.equal(calls.length, 0);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("the split declaration is compared as bytes: invalid UTF-8 that decodes to the canonical text is BLOCKED", () => {
+  const canonical = `${JSON.stringify(SPLIT, null, 2)}\n`;
+  const dir = repo();
+  try {
+    git(dir, "checkout", "-q", "main");
+    // a byte that decodes to U+FFFD, in place of a literal U+FFFD, inside a JSON string of the declaration
+    const literal = canonical.replace('"tests/helper.mjs"', '"tests/helper.mjs\uFFFD"');
+    const bytes = Buffer.from(literal, "utf8");
+    const i = bytes.indexOf(Buffer.from("\uFFFD", "utf8"));
+    writeFileSync(join(dir, "tests/split.json"), Buffer.concat([bytes.subarray(0, i), Buffer.from([0xff]), bytes.subarray(i + 3)]));
+    put(dir, "tests/manifest.json", manifest(dir));
+    commit(dir, "BASE: lossy declaration");
+    git(dir, "checkout", "-q", "candidate");
+    git(dir, "merge", "-q", "--no-edit", "main");
+    const v = verdict(dir, fakeDocker());
+    assert.equal(v.status, "BLOCKED", JSON.stringify(v));
+    // refused by the byte comparison itself, before the runner checks look at the decoded paths
+    assert.match(v.reasons[0], /split\.json: not in canonical form/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 // ---- real Docker (Linux CI) --------------------------------------------------------------------------------------

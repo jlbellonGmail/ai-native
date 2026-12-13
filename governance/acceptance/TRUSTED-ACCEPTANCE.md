@@ -23,7 +23,8 @@ is only the system under test, and only in the paths BASE declares.
   * from the candidate, only the paths the BASE manifest declares (`sut` modules, `reads` prefixes). Each `sut` module
     must be one regular file at exactly its path, also when a `reads` prefix covers it.
 
-  Symlinks and submodules there are BLOCKED. Nothing else of the candidate exists.
+  Symlinks and submodules there are BLOCKED, and so is a candidate path that resolves inside the pinned case root.
+  Nothing else of the candidate exists.
 * **Container.** Image `node:24.11.1-bookworm`, pinned by digest. Isolation:
   * staging mounted read-only at `/work`, read-only root filesystem, tmpfs `/tmp`;
   * `--network none`, `--cap-drop ALL`, `no-new-privileges`, user 1000;

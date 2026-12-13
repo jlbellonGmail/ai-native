@@ -144,7 +144,8 @@ export function readSplit(repo, base, b, runnerIds) {
   if (!sameKeys(s, ["schemaVersion", "runners"]) || s.schemaVersion !== 1 || !isObj(s.runners)) block(`${path}: not a version 1 judge/SUT split declaration`);
   // JSON.parse keeps the last of duplicated members: only the canonical text is accepted, so a second, empty
   // "runners" cannot silently send a runner back in-process (Codex review of the split)
-  if (`${JSON.stringify(s, null, 2)}\n` !== readBlob(repo, base, path).toString("utf8")) block(`${path}: not in canonical form (JSON.stringify with 2-space indent and one trailing newline; duplicated keys are refused)`);
+  // compared as bytes: a lossy UTF-8 decoding cannot make two different files equal (round 2)
+  if (!Buffer.from(`${JSON.stringify(s, null, 2)}\n`, "utf8").equals(readBlob(repo, base, path))) block(`${path}: not in canonical form (JSON.stringify with 2-space indent and one trailing newline; duplicated keys are refused)`);
   const pinned = (p) => typeof p === "string" && cleanPath(p) && p.startsWith(`${b.pin.root}/`) && p.endsWith(".mjs") && Object.hasOwn(b.manifest.files, p);
   const out = new Map();
   for (const [id, d] of Object.entries(s.runners)) {
@@ -381,6 +382,9 @@ export function stage(repo, base, head, b, configFiles, datasets, exclude = new 
       if (!sutEntries.some((e) => e.path === x)) block(`candidate SUT module ${x} is not a file at the head`);
     }
     const got = entries(repo, head, declared);
+    // the declared paths are Git pathspecs: whatever they resolve to, no candidate file may land in the pinned root
+    // (where a judge file left out of this staging would otherwise be replaced by the candidate's copy; round 2)
+    for (const e of got) if (e.path === b.pin.root || e.path.startsWith(`${b.pin.root}/`) || exclude.has(e.path)) block(`candidate path ${JSON.stringify(e.path).slice(0, 160)} resolves inside the pinned case root`);
     for (const e of got) { const data = git(repo, ["cat-file", "blob", e.oid], { text: false }); if (data === null) block(`${e.path} at ${head.slice(0, 12)} cannot be read (absent or over the size bound)`); put(e.path, data, e.mode); }
     // BASE: the pinned root (manifest-verified, less the judge files of split runners), its manifest, the runners' configuration and the plan datasets
     for (const p of Object.keys(b.manifest.files)) if (!exclude.has(p)) put(p, readBlob(repo, base, p));
