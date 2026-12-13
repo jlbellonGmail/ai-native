@@ -35,6 +35,19 @@ Estado: propuesta en el PR #200 hacia `develop`. No está publicada en ninguna r
   - `runtime/consumer/l3.test.mjs`: incluye un corte real de `spawnSync` con shell, el lock base frente al del PR, la comparación por valor efectivo, un lock base que no es objeto y la posición en `canonical()`.
   - Validadores de contratos, paridad y core.
 
+## Integración y aceptación de confianza
+
+- **Estado.** El check requerido `ai-native/trusted-acceptance` da BLOCKED en este PR: «candidate SUT module evaluation/pilot-gi/pilot.mjs is not a file at the head».
+- **Causa (13/12/2026).** Al usar `develop` como base, el manifiesto `acceptance/cases/manifest.json` ya declara el SUT de v4.1.0, que solo existe en las ramas de #190. Es el bloqueo que anticipa `governance/acceptance/TRUSTED-ACCEPTANCE.md` («Sequence for v4.1.0»). No es un defecto de este cambio.
+- **Reproducción local.** Se corrió el evaluador de `develop` (`ci/trusted-acceptance/evaluate.mjs`, base `5c7796a`, SHAs completos) en la imagen fijada `node:24.11.1-bookworm`:
+  - este PR solo: BLOCKED, igual que en CI;
+  - #190 solo: PASS, con 001, 002 y 003 en exit 0;
+  - merge local de #190 + este PR: PASS, con los mismos digests de salida.
+- **Orden de integración.** Primero #190 en `develop`. Después se actualiza este PR contra `develop`. El único conflicto está en `canonical()` de `runtime/bootstrap/install.mjs` y se resuelve con este orden:
+  `schemaVersion, platform, profiles, productDir, productTimeoutMinutes, governance, mcpProfiles, packs, overrides`.
+  En el merge local, `l3.test.mjs` y `bootstrap.test.mjs` dieron 60/60.
+- **Qué no se cambió.** No se tocaron ni el manifiesto ni el check.
+
 ## Fuera de alcance
 
 - `timeout-minutes` del job en `l3-consumer.yml` (plano de control).
