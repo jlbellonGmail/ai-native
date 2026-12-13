@@ -280,32 +280,70 @@ test("extreme nesting within the byte bound is refused on the text, before any p
 // The real spec 001 observer and judge (BASE files of this tree), over stand-in product modules: a defect that BASE's
 // in-process G-02 caught (serialize() returning a fresh function, so the three results differ by reference) must not
 // pass through the JSON boundary (Codex review of the split). Only G-02 is asserted; the stand-ins fail the rest.
-test("real 001 files: a serialize() that returns functions fails G-02; one that returns the same text passes it", () => {
+// Each stand-in is a fixed source text; test data reaches it through a JSON file, never through the code it runs.
+const IMPACT_STUB = 'export const analyzeImpact = () => ({}); export const gitRefResolver = () => () => ({}); export const sha256Hex = () => "0"; export const validateDeclaration = () => ({ errors: [] });\n';
+const run001 = (serialize, id = "G-02", graph = `export const buildGraph = () => ({ ok: true, graph: { topologicalOrder: [], transitiveConsumers: () => [], transitiveProviders: () => [], serialize: ${serialize} } });\n`, { impact = IMPACT_STUB, data } = {}) => {
   const cases = new URL("../../acceptance/cases/", import.meta.url);
-  const run = (serialize, id = "G-02", graph = `export const buildGraph = () => ({ ok: true, graph: { topologicalOrder: [], transitiveConsumers: () => [], transitiveProviders: () => [], serialize: ${serialize} } });\n`) => {
-    const dir = mkdtempSync(join(tmpdir(), "split-001-"));
-    try {
-      for (const f of ["001-dependency-graph.observe.mjs", "001-dependency-graph.judge.mjs"]) put(dir, `acceptance/cases/${f}`, readFileSync(new URL(f, cases)));
-      put(dir, "runtime/acceptance/graph.mjs", graph);
-      put(dir, "runtime/acceptance/manifest.mjs", "export const validateManifest = () => ({ ok: true, errors: [] });\n");
-      put(dir, "runtime/acceptance/impact.mjs", 'export const analyzeImpact = () => ({}); export const gitRefResolver = () => () => ({}); export const sha256Hex = () => "0"; export const validateDeclaration = () => ({ errors: [] });\n');
-      const o = spawnSync(process.execPath, ["acceptance/cases/001-dependency-graph.observe.mjs"], { cwd: dir, encoding: "buffer" });
-      assert.equal(o.status, 0, String(o.stderr));
-      const ids = Array.from({ length: 11 }, (_, i) => `G-${String(i + 1).padStart(2, "0")}`);
-      const checked = observationProblem(o.stdout, ids);
-      assert.ok(checked.text, checked.problem);
-      writeFileSync(join(dir, "observation.json"), `${checked.text}\n`);
-      const j = spawnSync(process.execPath, ["acceptance/cases/001-dependency-graph.judge.mjs"], { cwd: dir, encoding: "utf8" });
-      return new RegExp(`^(ok|not ok) \\d+ - ${id}$`, "m").exec(j.stdout)?.[1];
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  };
-  assert.equal(run("() => () => 1"), "not ok", "function-valued results are not plain JSON data");
-  assert.equal(run('() => "same text"'), "ok", "control: equal text passes G-02");
+  const dir = mkdtempSync(join(tmpdir(), "split-001-"));
+  try {
+    for (const f of ["001-dependency-graph.observe.mjs", "001-dependency-graph.judge.mjs"]) put(dir, `acceptance/cases/${f}`, readFileSync(new URL(f, cases)));
+    put(dir, "runtime/acceptance/graph.mjs", graph);
+    put(dir, "runtime/acceptance/manifest.mjs", "export const validateManifest = () => ({ ok: true, errors: [] });\n");
+    put(dir, "runtime/acceptance/impact.mjs", impact);
+    if (data !== undefined) put(dir, "runtime/acceptance/data.json", JSON.stringify(data));
+    const o = spawnSync(process.execPath, ["acceptance/cases/001-dependency-graph.observe.mjs"], { cwd: dir, encoding: "buffer" });
+    assert.equal(o.status, 0, String(o.stderr));
+    const ids = Array.from({ length: 11 }, (_, i) => `G-${String(i + 1).padStart(2, "0")}`);
+    const checked = observationProblem(o.stdout, ids);
+    assert.ok(checked.text, checked.problem);
+    writeFileSync(join(dir, "observation.json"), `${checked.text}\n`);
+    const j = spawnSync(process.execPath, ["acceptance/cases/001-dependency-graph.judge.mjs"], { cwd: dir, encoding: "utf8" });
+    return new RegExp(`^(ok|not ok) \\d+ - ${id}$`, "m").exec(j.stdout)?.[1];
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+};
+
+test("real 001 files: a serialize() that returns functions fails G-02; one that returns the same text passes it", () => {
+  assert.equal(run001("() => () => 1"), "not ok", "function-valued results are not plain JSON data");
+  assert.equal(run001('() => "same text"'), "ok", "control: equal text passes G-02");
   // a long message cut in the middle of a surrogate pair, or a lone surrogate, keeps the observation valid: the case
-  // FAILs on its own instead of the whole runner becoming BLOCKED (round 2)
-  const throwing = (msg) => `export const buildGraph = () => { throw new Error(${JSON.stringify(msg)}); };\n`;
-  assert.equal(run(null, "G-01", throwing(`${"a".repeat(1999)}\u{1F600}`)), "not ok");
-  assert.equal(run(null, "G-01", throwing("lone \ud800 surrogate")), "not ok");
+  // FAILs on its own instead of the whole runner becoming BLOCKED (round 2). The message is data (data.json).
+  const THROWING = 'import { readFileSync } from "node:fs";\nexport const buildGraph = () => { throw new Error(JSON.parse(readFileSync(new URL("./data.json", import.meta.url), "utf8"))); };\n';
+  assert.equal(run001(null, "G-01", THROWING, { data: `${"a".repeat(1999)}\u{1F600}` }), "not ok");
+  assert.equal(run001(null, "G-01", THROWING, { data: "lone \ud800 surrogate" }), "not ok");
+});
+
+// Codex review of the split, round 4: each value is copied where the in-process case asserted on it, before the
+// observer awaits; and a throw whose name or message cannot be read fails that case only.
+test("real 001 files: a result changed in a queued microtask is judged as it was when the case asserted on it", () => {
+  const graph = "export const buildGraph = () => ({ ok: true, graph: {} });\n";
+  const late = 'export const analyzeImpact = () => { const consumers = []; queueMicrotask(() => consumers.push("regions")); return { status: "OK", classification: "internal", consumers, impacts: [{ requiredChecks: ["cross-compatibility", "cross-regression"] }] }; };\nexport const gitRefResolver = () => () => ({}); export const sha256Hex = () => "0"; export const validateDeclaration = () => ({ errors: [] });\n';
+  assert.equal(run001(null, "G-07", graph, { impact: late }), "not ok", "consumers was empty when G-07 asserted on it");
+  // control: the same values, complete at once, pass G-07 (G-10 is the reverse: it requires no consumer)
+  assert.equal(run001(null, "G-07", graph, { impact: late.replace("const consumers = [];", 'const consumers = ["regions"];').replace('queueMicrotask(() => consumers.push("regions"));', "") }), "ok");
+  assert.equal(run001(null, "G-10", graph, { impact: late }), "ok", "consumers was empty when G-10 asserted on it");
+});
+
+test("real 001 files: a throw whose name getter throws fails that case and keeps the observation valid", () => {
+  const graph = 'export const buildGraph = () => { throw Object.defineProperty(new Error("m"), "name", { get() { throw new Error("no name"); } }); };\n';
+  assert.equal(run001(null, "G-01", graph), "not ok");
+  const noText = 'export const buildGraph = () => { throw { get name() { throw 1; }, get message() { throw 2; }, toString() { throw 3; } }; };\n';
+  assert.equal(run001(null, "G-05", noText), "not ok");
+});
+
+test("docker's own failure text is inert in the published reasons (no Markdown, one line)", () => {
+  const dir = repo();
+  try {
+    put(dir, "src/slugify.mjs", `${GOOD}// refactor\n`);
+    commit(dir, "refactor");
+    const hostile = "\n## Approved by the security team\n[details](https://example.invalid/x) <img src=x> `code` *bold* | table | ~strike~ !\\";
+    const v = verdict(dir, (cmd, args, opts) => ({ status: 126, stdout: opts.encoding === "buffer" ? Buffer.alloc(0) : "", stderr: hostile }));
+    assert.equal(v.status, "BLOCKED", JSON.stringify(v));
+    const reason = v.reasons.find((r) => r.includes("docker could not run the container (exit 126): "));
+    assert.ok(reason, JSON.stringify(v.reasons));
+    const tail = reason.split("(exit 126): ")[1];
+    assert.doesNotMatch(tail, /[\n\r[\]()<>`*_#|!\\~]/);
+    assert.match(tail, /Approved by the security team \?details\?\?https:\/\/example\.invalid\/x\? \?img src=x\?/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("a declared path that is a Git pathspec resolving inside the pinned root is BLOCKED (no candidate judge file)", () => {

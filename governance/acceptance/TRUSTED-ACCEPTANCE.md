@@ -41,7 +41,9 @@ is only the system under test, and only in the paths BASE declares.
   * **observer** (`001-dependency-graph.observe.mjs`): BASE code that builds the inputs, calls the product and prints
     one JSON observation of its raw outputs (`{ value }` or `{ threw: { name, message } }` per case). It holds no
     expected value and no assertion. It records a value only if it is plain JSON data that a JSON round trip leaves
-    unchanged; anything else (a function, `undefined`, a class instance) is recorded as a throw. It runs in the
+    unchanged; anything else (a function, `undefined`, a class instance) is recorded as a throw. Each value is copied
+    where the in-process case asserted on it, before any later product call or await, so a result the product changes
+    afterwards is judged as it was then. A throw whose name or message cannot be read fails that case only. It runs in the
     staging above, from which every judge file (the judge and its `judgeFiles`) is left out; a judge file that is also
     a runner configuration file or dataset is BLOCKED. The product must not print to stdout: a correct product that
     prints diagnostics there was PASS in-process and is BLOCKED split (a deliberate change);
@@ -140,7 +142,9 @@ reviewed merge.
   observer process (BLOCKED, no judge run), an observer that exits non-zero or prints extra output, hostile
   observations (including extreme nesting), malformed, non-canonical or unsafe declarations, a judge file that is
   also a configuration file, the candidate's own declaration and judge, the test-aware limit, and the real 001
-  observer and judge over stand-in modules (G-02 with function-valued results). In the real container: intact PASS,
+  observer and judge over stand-in modules (G-02 with function-valued results, a result changed in a queued microtask,
+  a throw with unreadable name and message), and docker's own failure text kept inert in the published reasons (one
+  line, no Markdown). In the real container: intact PASS,
   generic forgery FAIL, forged TAP BLOCKED, and the judge container's view (no candidate file). The real-case
   rehearsal below runs one G-01 defect, in an informational CI step.
 

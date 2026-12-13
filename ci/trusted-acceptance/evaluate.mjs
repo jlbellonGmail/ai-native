@@ -493,9 +493,16 @@ function runOne({ work, runner, run, docker, binary = false }) {
   return { exitCode: r.status, stdout, stderr: String(r.stderr ?? "").slice(-2000), error: r.error ? String(r.error.code ?? r.error.message) : null, signal: r.signal ?? null };
 }
 
+/**
+ * Candidate-influenced text made inert for a reason: one line of plain printable ASCII without Markdown punctuation, so
+ * main's caller, which renders reasons as Markdown in the published check, shows it as text (no heading, link, image or
+ * HTML; Codex review of the split, round 4).
+ */
+export const inertText = (s, n) => String(s ?? "").slice(-n).replace(/[^\x20-\x7e]+/g, " ").replace(/[\x5b\x5d()<>`*_#|!\\~]/g, "?").trim();
+
 /** Why a container run proves nothing (it did not complete, or docker could not start it), or null. */
 const containerProblem = (r) => (r.error || r.signal ? `the container did not complete (${r.error ?? r.signal})`
-  : r.exitCode === 125 || r.exitCode === 126 || r.exitCode === 127 ? `docker could not run the container (exit ${r.exitCode}): ${r.stderr.slice(-300)}` : null);
+  : r.exitCode === 125 || r.exitCode === 126 || r.exitCode === 127 ? `docker could not run the container (exit ${r.exitCode}): ${inertText(r.stderr, 300)}` : null);
 
 /** The verdict entry of one runner from the TAP that decides it (the runner's own, or its judge's). */
 function judged(w, r, mode, extra = {}) {

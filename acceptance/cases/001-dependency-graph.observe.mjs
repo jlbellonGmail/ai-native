@@ -62,13 +62,13 @@ function plain(value) {
   return data;
 }
 
-// Each observation computes exactly the expressions the in-process case asserted on, in the same order. A case that
-// throws here is a case the in-process form failed too, so the judge's verdict equals the in-process one.
+// Each observation computes exactly the expressions the in-process case asserted on, in the same order, and copies each
+// one (plain) at the point the case asserted on it, before any later product call or await: a result the product changes
+// afterwards (a later call, a queued microtask) cannot change what the judge sees (Codex review of the split, rounds 3
+// and 4). A case that throws here is a case the in-process form failed too, so the judge's verdict equals the in-process one.
 const OBSERVATIONS = [
   // AC-1: valid Locales -> Regions -> Countries resolves; identical input, identical output
   ["G-01", () => {
-    // each value is copied when the in-process case asserted on it: a later call cannot change what the judge sees
-    // (Codex review of the split, round 3)
     const r = buildGraph(manifest());
     const ok = plain(r.ok);
     const topologicalOrder = plain(r.graph.topologicalOrder);
@@ -76,67 +76,75 @@ const OBSERVATIONS = [
     return { ok, topologicalOrder, transitiveConsumers, transitiveProviders: plain(r.graph.transitiveProviders("countries")) };
   }],
   ["G-02", () => {
-    const first = buildGraph(manifest()).graph.serialize();
+    const first = plain(buildGraph(manifest()).graph.serialize());
     const m = manifest();
     m.modules.reverse();
     m.dependencies.reverse();
-    return { first, reversed: buildGraph(m).graph.serialize(), again: buildGraph(manifest()).graph.serialize() };
+    const reversed = plain(buildGraph(m).graph.serialize());
+    return { first, reversed, again: plain(buildGraph(manifest()).graph.serialize()) };
   }],
-  ["G-03", () => [null, { schemaVersion: 2, modules: [], dependencies: [] }, { ...manifest(), extra: true }].map((bad) => validateManifest(bad).ok)],
+  ["G-03", () => [null, { schemaVersion: 2, modules: [], dependencies: [] }, { ...manifest(), extra: true }].map((bad) => plain(validateManifest(bad).ok))],
   // AC-2: duplicates, unknown references, cycles and contract mismatches fail closed
   ["G-04", () => {
     const m = manifest();
     m.modules.push({ id: "locales", contracts: [] });
-    return { errors: validateManifest(m).errors.join("\n") };
+    return { errors: plain(validateManifest(m).errors.join("\n")) };
   }],
   ["G-05", () => {
     const m = manifest();
     m.dependencies.push({ consumer: "locales", provider: "countries", contract: "countries.api" });
     const r = buildGraph(m);
-    return { ok: r.ok, errors: r.errors.join("\n") };
+    const ok = plain(r.ok);
+    return { ok, errors: plain(r.errors.join("\n")) };
   }],
   ["G-06", () => {
     const m = manifest();
     m.dependencies[0].contract = "nope";
-    return { errors: validateManifest(m).errors.join("\n") };
+    return { errors: plain(validateManifest(m).errors.join("\n")) };
   }],
   // AC-3: public change declarations resolve impact; undeclared or deceptive ones fail closed
   ["G-07", () => withRepo(({ dir, c1, c2 }) => {
     const { graph } = buildGraph(manifest());
     const r = analyzeImpact({ graph, changedPaths: ["locales/contract.json"], declarations: [declaration(c1, c2)], resolveRef: gitRefResolver(dir) });
-    return { status: r.status, consumers: r.consumers, requiredChecks: r.impacts[0].requiredChecks };
+    const status = plain(r.status);
+    const consumers = plain(r.consumers);
+    return { status, consumers, requiredChecks: plain(r.impacts[0].requiredChecks) };
   })],
   ["G-08", () => withRepo(({ dir }) => {
     const { graph } = buildGraph(manifest());
     const r = analyzeImpact({ graph, changedPaths: ["locales/contract.json"], resolveRef: gitRefResolver(dir) });
-    return { status: r.status, errors: r.errors.join() };
+    const status = plain(r.status);
+    return { status, errors: plain(r.errors.join()) };
   })],
   ["G-09", () => withRepo(({ dir, c1, c2 }) => {
     const { graph } = buildGraph(manifest());
     const resolve = gitRefResolver(dir);
     const d = declaration(c1, c2);
-    return {
-      tampered: validateDeclaration(graph, { ...d, candidateRef: { ...d.candidateRef, sha256: sha256Hex("tampered") } }, resolve).errors.join(),
-      mutableRef: validateDeclaration(graph, { ...d, candidateRef: { ...d.candidateRef, commit: "main" } }, resolve).errors.join(),
-      forgedOwner: validateDeclaration(graph, { ...d, providerId: "forged" }, resolve).errors.join(),
-    };
+    const tampered = plain(validateDeclaration(graph, { ...d, candidateRef: { ...d.candidateRef, sha256: sha256Hex("tampered") } }, resolve).errors.join());
+    const mutableRef = plain(validateDeclaration(graph, { ...d, candidateRef: { ...d.candidateRef, commit: "main" } }, resolve).errors.join());
+    return { tampered, mutableRef, forgedOwner: plain(validateDeclaration(graph, { ...d, providerId: "forged" }, resolve).errors.join()) };
   })],
   // AC-4: internal-only changes are proven against the declared inventory
   ["G-10", () => {
     const { graph } = buildGraph(manifest());
     const r = analyzeImpact({ graph, changedPaths: ["locales/internal.py", "regions/service.py"], resolveRef: () => ({ ok: true }) });
-    return { classification: r.classification, consumers: r.consumers };
+    const classification = plain(r.classification);
+    return { classification, consumers: plain(r.consumers) };
   }],
   ["G-11", () => {
     const { graph } = buildGraph(manifest());
     const r = analyzeImpact({ graph, changedPaths: ["../outside/contract.json"], resolveRef: () => ({ ok: true }) });
-    return { status: r.status, classification: r.classification };
+    const status = plain(r.status);
+    return { status, classification: plain(r.classification) };
   }],
 ];
 
 // bounded, well-formed text: a cut never leaves half of a surrogate pair, which the evaluator would refuse for the
 // whole observation (Codex review of the split, round 2)
 const text = (x, n) => { const s = String(x ?? "").toWellFormed().slice(0, n); return /[\uD800-\uDBFF]$/.test(s) ? s.slice(0, -1) : s; };
+// what a thrown value says about itself, read defensively: a throwing name or message getter (or toString) is one more
+// failure of that case, never an escape that aborts the whole observation (Codex review of the split, round 4)
+const said = (read, n) => { try { return text(read(), n); } catch { return ""; } };
 /** Runs every observation in order: { v: 1, cases: { [id]: { value } | { threw: { name, message } } } }. */
 export async function observe() {
   const cases = {};
@@ -144,7 +152,7 @@ export async function observe() {
     try {
       cases[id] = { value: plain(await fn()) };
     } catch (error) {
-      cases[id] = { threw: { name: text(error?.name, 200) || "Error", message: text(error?.message ?? error, 2000) } };
+      cases[id] = { threw: { name: said(() => error?.name, 200) || "Error", message: said(() => error?.message ?? error, 2000) } };
     }
   }
   return { v: 1, cases };
