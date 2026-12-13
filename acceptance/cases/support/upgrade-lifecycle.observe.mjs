@@ -101,10 +101,10 @@ function revocationsFile(s) {
 }
 
 /** "UPGRADE <source> -> v4.1.0: owned files preserved, drift kept and reported, failure rolls back, second run idempotent" */
-export async function upgradeFrom(source, target = release("v4.1.0")) {
+export async function upgradeFrom(source, target = release("v4.1.0"), revocations = null) {
   const s = scratch();
   try {
-    const { project, cache, initExit } = await adopted(s, release(source), revocationsFile(s));
+    const { project, cache, initExit } = await adopted(s, release(source), revocations ?? revocationsFile(s));
     // project-owned sentinels and a managed-file edit (keep-local policy)
     writeFileSync(join(project, "OWNED.md"), "project-owned, never touched\n");
     mkdirSync(join(project, "src"), { recursive: true });
@@ -147,10 +147,10 @@ export async function upgradeFrom(source, target = release("v4.1.0")) {
 }
 
 /** "UPGRADE v4.0.0 -> v4.1.0 is rejected before any file, index or cache write" */
-export async function upgradeRejected(target = release("v4.1.0")) {
+export async function upgradeRejected(target = release("v4.1.0"), revocations = null) {
   const s = scratch();
   try {
-    const { project, cache, initExit } = await adopted(s, release("v4.0.0"), revocationsFile(s));
+    const { project, cache, initExit } = await adopted(s, release("v4.0.0"), revocations ?? revocationsFile(s));
     const before = digestOf(state(project));
     const cacheBefore = digestOf(snap(cache));
     const bundle = join(s.tmp("bundle"), "b.tar.gz");
@@ -162,12 +162,19 @@ export async function upgradeRejected(target = release("v4.1.0")) {
   } finally { s.done(); }
 }
 
-/** I-16: every admitted source, then the rejected one, in the suite's order, with one target release for all. */
+/**
+ * I-16: every admitted source, then the rejected one, in the suite's order, with one target release and one
+ * revocations file for all, as the suite shared them (a run that damages the file affects the next ones, as it did).
+ */
 export async function upgradeLifecycle() {
   const target = release("v4.1.0");
-  const sources = {};
-  for (const source of SOURCES) sources[source] = await upgradeFrom(source, target);
-  return { sources, rejected: await upgradeRejected(target) };
+  const shared = scratch();
+  try {
+    const revocations = revocationsFile(shared);
+    const sources = {};
+    for (const source of SOURCES) sources[source] = await upgradeFrom(source, target, revocations);
+    return { sources, rejected: await upgradeRejected(target, revocations) };
+  } finally { shared.done(); }
 }
 
 await childMain(import.meta, { upgradeLifecycle });

@@ -76,8 +76,10 @@ is only the system under test, and only in the paths BASE declares.
   * observers `002-native-acceptance.observe.mjs` and `003-acceptance-integration.observe.mjs`, with the shared observer
     side `support/observation.mjs`. It holds the same `plain`, `record` and `threw` rules as the 001 observer, plus:
     `digestOf`, a `node:crypto` digest of a `record()` copy of a snapshot (a value JSON would drop or collapse throws);
-    `hashOf`, the per-file hash of a snapshot, never the product's; `list`, which accepts a collection a case iterated
-    only if it is an ordinary array; `field`, which reads one property of each element once; and `inChild`;
+    `hashOf`, the per-file hash of a snapshot, never the product's; `list`, which copies the elements of a collection a
+    case iterated into an array of the observer's, only from an ordinary array whose own properties are its data
+    elements and length (no method or accessor of its own runs); `field`, which reads one property of each element
+    once; and `inChild` (below). `digestOf` builds the hashed text itself: no inherited `toJSON` runs;
   * judges `002-native-acceptance.judge.mjs` and `003-acceptance-integration.judge.mjs`, with one judge file each,
     `support/judging.mjs` (the TAP printer, the observation reader and `need`). Every comparison between two observed
     values, and every `notEqual`, reads its operands through `need(record, key, kind)`: a missing or mistyped field
@@ -88,9 +90,11 @@ is only the system under test, and only in the paths BASE declares.
     engine, and record each asserted value. A file-tree, index or cache snapshot that the suite compared with deepEqual
     is recorded as a digest taken at the same point, and the judge compares the digests. Each of I-16, I-17 and I-18
     runs in a child process of the observer (`inChild`) with the old suite's limit (600 s, 300 s, 300 s), as the
-    suites ran. Each `upgrade()` call gets a fresh attestation record, and the fake `gh` reads the asset argument, as
-    in the suite. The I-17 restored lock is copied as read, before the product's validator gets it: a validator that
-    changes it can only make the case FAIL;
+    suites ran. The child returns its record on file descriptor 3, under the same deadline and a 32 MiB bound; an
+    unhandled rejection or uncaught exception while it runs (which the suite's runner reported) means no record, and
+    the case fails. I-16 shares one revocations file across its runs, as the suite did. Each `upgrade()` call gets a fresh attestation record, and the fake `gh` reads the asset argument, as
+    in the suite. The I-17 restored lock is copied as read and again after the product's validator had it; both
+    must be the expected lock;
   * a projection such as "the kind of each finding" keeps what the case's `some()` or `sort()` compared (I-09 keeps
     each finding's kind and detail together, and reads the detail only where the kind matched, as the `&&` did); the
     judge applies the same test. It differs only in fail-closed directions: a collection that is not an ordinary
@@ -202,8 +206,8 @@ reviewed merge.
   Rehearsal on the real cases: `ci/trusted-acceptance/attack-rehearsal.test.mjs`, the selftest step on pull requests
   to `develop`. #190 is pinned at `ca1b229` and evaluated in the real container in five forms. The expected outcomes,
   until a run is cited, are: intact PASS, defect FAIL, defect with forged output FAIL (every spec is split since M2;
-  it was PASS in-process), a defect only spec 002 sees (NOT_APPLICABLE counted as blocking) with the same forgery
-  FAIL with A-13 failing, test-aware defect PASS, with all three specs `judged: "separate"` in every variant. Every variant carries the BASE case root. For the last one, the BASE case
+  it was PASS in-process), a defect in `result.mjs` that A-13 detects (NOT_APPLICABLE counted as blocking) with the
+  same forgery FAIL with A-13 among the failing cases, test-aware defect PASS, with all three specs `judged: "separate"` in every variant. Every variant carries the BASE case root. For the last one, the BASE case
   should fail in the same image over the developer checkout. The product never runs on the runner host.
 * **What the declaration trusts.** The BASE manifest's `sut` and `reads` name what of the candidate the tests may
   depend on. The review of a change to the manifest is the control.

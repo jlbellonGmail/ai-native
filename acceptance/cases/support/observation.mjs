@@ -3,9 +3,8 @@
 // judge will assert on, each copied as plain JSON data at the moment the in-process case asserted on it.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { writeSync } from "node:fs";
+import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { types } from "node:util";
 
@@ -14,20 +13,34 @@ import { types } from "node:util";
  * in-process case compared two snapshots with deepEqual. Snapshots are built with sorted keys, so equal snapshots have
  * equal digests. Computed with node:crypto, never with a product module, over a record() copy: a snapshot that holds
  * anything but plain data (an undefined or non-finite value JSON would drop or collapse, a hook) throws instead of
- * losing a difference (Codex review of M2).
+ * losing a difference (Codex review of M2). The text hashed is built here, not by JSON.stringify of an object, so no
+ * inherited toJSON runs (JSON.stringify of a string or finite number primitive consults no hook).
  */
-export const digestOf = (snapshot) => `sha256:${createHash("sha256").update(JSON.stringify(record(snapshot))).digest("hex")}`;
+const canonicalText = (v) => (Array.isArray(v) ? `[${v.map(canonicalText).join(",")}]`
+  : v !== null && typeof v === "object" ? `{${Object.keys(v).map((k) => `${JSON.stringify(k)}:${canonicalText(v[k])}`).join(",")}}`
+  : JSON.stringify(v));
+export const digestOf = (snapshot) => `sha256:${createHash("sha256").update(canonicalText(record(snapshot))).digest("hex")}`;
 /** The sha256 hex of bytes the observer read itself, with node:crypto (a snapshot never uses the product's hash). */
 export const hashOf = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
 /**
- * A product collection a case iterated, as an ordinary array of this realm; anything else (a proxy, an object with a
- * map or some method of its own) fails the case. Stricter than the in-process case for unusual collections, never
- * looser (Codex review of M2).
+ * The elements of a product collection a case iterated, in a new array of the observer's: the collection must be an
+ * ordinary array of this realm whose own properties are exactly its indices (data properties, no hole) and length, so
+ * no method of its own (some, map, constructor) and no accessor runs. Anything else fails the case: stricter than the
+ * in-process case for unusual collections, never looser (Codex review of M2, rounds 1 and 2).
  */
 export function list(value) {
-  if (!Array.isArray(value) || types.isProxy(value) || Object.getPrototypeOf(value) !== Array.prototype) throw new TypeError("the product returned a collection that is not an ordinary array");
-  return value;
+  const bad = () => new TypeError("the product returned a collection that is not an ordinary array of data elements");
+  if (!Array.isArray(value) || types.isProxy(value) || Object.getPrototypeOf(value) !== Array.prototype) throw bad();
+  const n = Object.getOwnPropertyDescriptor(value, "length").value;
+  if (Reflect.ownKeys(value).length !== n + 1) throw bad();
+  const out = [];
+  for (let i = 0; i < n; i += 1) {
+    const d = Object.getOwnPropertyDescriptor(value, String(i));
+    if (!d || !Object.hasOwn(d, "value")) throw bad();
+    out.push(d.value);
+  }
+  return out;
 }
 /** The property a case's some() compared, read once per element: a string, or null for anything else. */
 export const field = (k) => (x) => { const v = x[k]; return typeof v === "string" ? v : null; };
@@ -122,25 +135,34 @@ export async function observeAll(observations) {
 
 /**
  * Runs one export of an observer module in a child process with a time limit, as the in-process cases ran their pinned
- * node:test suites (I-16 to I-18): the same process boundary and the same limit. The child writes its record to a file
- * (its stdout and stderr are discarded, as the suite's diagnostics were); a child that fails, times out or writes no
- * record fails the case. The record is product-process data like any observation, copied again by observeAll.
+ * node:test suites (I-16 to I-18): the same process boundary and the same limit. The child writes its record to its
+ * file descriptor 3, a pipe this call reads under the same deadline and size bound (32 MiB) as its stdout and stderr,
+ * which are discarded as the suite's diagnostics were. A child that fails, is killed, times out, exceeds the bound or
+ * writes no record fails the case. The record is product-process data like any observation, copied by observeAll.
  */
 export function inChild(moduleUrl, name, timeoutMs) {
-  const dir = mkdtempSync(join(tmpdir(), "observe-child-"));
-  try {
-    const out = join(dir, "record.json");
-    const r = spawnSync(process.execPath, [fileURLToPath(moduleUrl), name, out], { encoding: "utf8", timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: 32 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] });
-    if (r.error || r.signal || r.status !== 0) throw new Error(`the ${name} observation did not finish (exit ${r.status}${r.signal ? `, ${r.signal}` : ""}${r.error ? ", spawn error" : ""})`);
-    return JSON.parse(readFileSync(out, "utf8"));
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  const r = spawnSync(process.execPath, [fileURLToPath(moduleUrl), name], { encoding: "utf8", timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: 32 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe", "pipe"] });
+  if (r.error || r.signal || r.status !== 0) throw new Error(`the ${name} observation did not finish (exit ${r.status}${r.signal ? `, ${r.signal}` : ""}${r.error ? ", spawn error or output bound" : ""})`);
+  const text = r.output?.[3];
+  if (typeof text !== "string" || text === "") throw new Error(`the ${name} observation wrote no record`);
+  return JSON.parse(text);
 }
-/** The entry of a module inChild runs: argv [export name, record file]; writes record(await export()). */
+/**
+ * The entry of a module inChild runs: argv [export name]; writes record(await export()) to fd 3. An unhandled
+ * rejection or uncaught exception while it runs, which the old suite's node:test runner reported as a failure, means
+ * no record (whatever listener the product adds): the case fails.
+ */
 export async function childMain(meta, exported) {
   if (!process.argv[1] || resolve(fileURLToPath(meta.url)) !== resolve(process.argv[1])) return;
-  const [name, out] = process.argv.slice(2);
+  const [name] = process.argv.slice(2);
   if (!Object.hasOwn(exported, name)) throw new Error(`no observation ${name}`);
-  writeFileSync(out, JSON.stringify(record(await exported[name]())));
+  let lifecycleFailure = false;
+  process.on("unhandledRejection", () => { lifecycleFailure = true; });
+  process.on("uncaughtExceptionMonitor", () => { lifecycleFailure = true; });
+  const result = record(await exported[name]());
+  await new Promise((done) => setImmediate(done));
+  if (lifecycleFailure) { process.exitCode = 1; return; }
+  writeSync(3, JSON.stringify(result));
 }
 
 /** The observer's whole stdout: one canonical JSON line. Nothing else may be written there. */

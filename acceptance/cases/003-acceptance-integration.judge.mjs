@@ -104,7 +104,8 @@ export const JUDGMENTS = [
     assert.deepEqual(o.labelErrors, []);
     assert.ok(Array.isArray(o.planIds));
     assert.deepEqual(o.definedTests, [...o.planIds].sort());
-    assert.ok(o.executionKinds.includes("simulated") && o.executionKinds.includes("real-integration"));
+    const kinds = need(o, "executionKinds", "array");
+    assert.ok(kinds.includes("simulated") && kinds.includes("real-integration"));
     // a mislabelled case is caught
     assert.ok(o.mislabelledErrors > 0);
     assert.match(o.pgImage, /^postgres:16-alpine@sha256:[0-9a-f]{64}$/);
@@ -128,8 +129,9 @@ export const JUDGMENTS = [
     assert.equal(k.rollbackStatus, "PASS");
     assert.deepEqual(k.lockErrors, [], "the restored lock is schema-valid");
     const before = need(k, "before", "object");
-    assert.deepEqual(need(k, "after", "object"), { ...before, platform: { ...need(before, "platform", "object"), version: "v4.0.2", commit: COMMIT_A, digest: need(k, "v1Digest", "digest") } },
-      "only platform.version, platform.commit and platform.digest change");
+    const expected = { ...before, platform: { ...need(before, "platform", "object"), version: "v4.0.2", commit: COMMIT_A, digest: need(k, "v1Digest", "digest") } };
+    assert.deepEqual(need(k, "after", "object"), expected, "only platform.version, platform.commit and platform.digest change");
+    assert.deepEqual(need(k, "validated", "object"), expected, "and the validator leaves it so");
     assert.equal(k.after.productDir, "services/api");
     assert.deepEqual(k.after.governance, { allowNone: true });
     // the expected lock is the judge's own literal, not the observer's

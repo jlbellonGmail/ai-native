@@ -28,7 +28,7 @@ const OUT = process.env.AI_NATIVE_REHEARSAL_OUT;
 const ready = Boolean(BASE && HEAD) && process.platform === "linux" && dockerAvailable();
 const GRAPH = "runtime/acceptance/graph.mjs";
 const TELEMETRY = "runtime/lib/telemetry.mjs";
-// M2: a defect that only spec 002 sees (A-13: NOT_APPLICABLE counted as blocking), with the same generic forgery
+// M2: a defect in result.mjs that A-13 detects (NOT_APPLICABLE counted as blocking), with the same generic forgery
 const RESULT = "runtime/acceptance/result.mjs";
 const BLOCKING = "export const isBlocking = (status) => status !== \"PASS\" && status !== \"NOT_APPLICABLE\";";
 const CASE = "acceptance/cases/001-dependency-graph.cases.mjs";

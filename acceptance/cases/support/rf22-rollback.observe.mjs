@@ -63,8 +63,10 @@ export function rollbackKeeps() {
     // the restored lock as it was read, copied before the product's validator gets it (it can keep or change it)
     const after = record(restored);
     const lockErrors = p(validateLock(restored));
+    // and as it is after validation, which the suite compared: both must be the expected lock
+    const validated = record(restored);
     // the expected lock is the test's own `before` with the v1 platform: the judge builds it from this data
-    return { firstSync, secondSyncChanged, rollbackStatus, lockErrors, after, before, v1Digest: p(v1.digest) };
+    return { firstSync, secondSyncChanged, rollbackStatus, lockErrors, after, validated, before, v1Digest: p(v1.digest) };
   } finally { e.done(); }
 }
 

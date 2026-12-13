@@ -191,6 +191,7 @@ test("judges: a partial record (omitted or mistyped operands of a comparison) fa
   const upgraded = (s) => ({ initExit: 0, before: D("1"), failedStatus: "FAIL", failedText: "ROLLED_BACK", afterFailure: D("1"), cutoffAfterFailure: false, acceptanceDirAfterFailure: false, okState: "READY", lockVersion: "v4.1.0", owned: "project-owned, never touched\n", app: "print('owned')\n", cutoffSlugs: ["001-existing"], cutoffFrom: s, warnings: s.startsWith("v3.") ? "MAJOR_CROSSING" : "", after1: D("2"), againState: "UP_TO_DATE", afterAgain: D("2") });
   const lock = { schemaVersion: 1, platform: { repo: "github:o/ai-native", version: "v4.1.0", commit: "a".repeat(40), digest: `sha256:${"1".repeat(64)}`, channel: "stable" }, profiles: ["factory"], mcpProfiles: [], packs: [], overrides: {} };
   const keepsBefore = { schemaVersion: 1, platform: { repo: "r", version: "v4.1.0", commit: "b".repeat(40), digest: D("b") }, productDir: "services/api", governance: { allowNone: true } };
+  const restoredLock = { ...keepsBefore, platform: { ...keepsBefore.platform, version: "v4.0.2", commit: "a".repeat(40), digest: D("c") } };
   const refused = (extra) => ({ extra, firstSync: "PASS", secondSyncChanged: true, cacheEntries: 1, status: "FAIL", firstError: "ai-native.lock.json: x", lockText: "t", lockWritten: "t", stateBefore: D("3"), stateAfter: D("3") });
   for (const [fn, complete, omissions] of [
     [j002["A-14"], { statuses: { BLOCKED: ERR, STALE: ERR, NOT_RUN: ERR }, fail: "FAIL", consolidated: "FAIL" }, ["consolidated"]],
@@ -200,9 +201,9 @@ test("judges: a partial record (omitted or mistyped operands of a comparison) fa
     [j003["I-07"], { text: "PENDING_APPROVAL: NOT_APPLICABLE_PENDING_APPROVAL\n### DOWNGRADE / governance findings (1)", pending: "BLOCKED" }, ["pending"]],
     [j003["I-16"], { sources: Object.fromEntries(SOURCES.map((s) => [s, upgraded(s)])), rejected: { initExit: 0, status: "FAIL", errors: "UPGRADE_MATRIX: v4.0.0 -> v4.1.0 is not an admitted path", before: D("4"), after: D("4"), cacheBefore: D("5"), cacheAfter: D("5") } },
       ["sources/v4.0.1/afterFailure", "rejected/cacheAfter"]],
-    [j003["I-17"], { keeps: { firstSync: "PASS", secondSyncChanged: true, rollbackStatus: "PASS", lockErrors: [], before: keepsBefore, after: { ...keepsBefore, platform: { ...keepsBefore.platform, version: "v4.0.2", commit: "a".repeat(40), digest: D("c") } }, v1Digest: D("c") },
+    [j003["I-17"], { keeps: { firstSync: "PASS", secondSyncChanged: true, rollbackStatus: "PASS", lockErrors: [], before: keepsBefore, after: restoredLock, validated: restoredLock, v1Digest: D("c") },
       bytes: { shuffledText: `${JSON.stringify(lock, null, 2)}\n`, fullKeys: ["schemaVersion", "platform", "profiles", "productDir", "governance", "mcpProfiles", "packs", "overrides"] }, schema: { outKeys: ["a"], top: ["a"], outPlatformKeys: ["b"], plat: ["b"] } },
-      ["schema/outPlatformKeys"]],
+      ["schema/outPlatformKeys", "keeps/validated"]],
     [j003["I-18"], { refuses: [refused({ notInSchema: 1 }), refused({ productDir: "../escape" })] }, ["refuses/0/stateAfter"]],
   ]) {
     assert.equal(passes(fn, complete), true, `complete record: ${JSON.stringify(complete).slice(0, 80)}`);
@@ -215,7 +216,7 @@ test("judges: a partial record (omitted or mistyped operands of a comparison) fa
   const i16 = j003["I-16"];
   const r = { initExit: 0, status: "FAIL", errors: "UPGRADE_MATRIX: v4.0.0 -> v4.1.0 is not an admitted path", before: D("4"), after: D("4") };
   assert.equal(passes(i16, { sources: Object.fromEntries(SOURCES.map((s) => [s, upgraded(s)])), rejected: r }), false, "both cache digests omitted");
-  assert.equal(passes(j003["I-17"], { keeps: { firstSync: "PASS", secondSyncChanged: true, rollbackStatus: "PASS", lockErrors: [], before: keepsBefore, after: { ...keepsBefore, platform: { ...keepsBefore.platform, version: "v4.0.2", commit: "a".repeat(40), digest: D("c") } }, v1Digest: D("c") }, bytes: { shuffledText: `${JSON.stringify(lock, null, 2)}\n`, fullKeys: ["schemaVersion", "platform", "profiles", "productDir", "governance", "mcpProfiles", "packs", "overrides"] }, schema: {} }), false, "both schema key lists omitted");
+  assert.equal(passes(j003["I-17"], { keeps: { firstSync: "PASS", secondSyncChanged: true, rollbackStatus: "PASS", lockErrors: [], before: keepsBefore, after: restoredLock, validated: restoredLock, v1Digest: D("c") }, bytes: { shuffledText: `${JSON.stringify(lock, null, 2)}\n`, fullKeys: ["schemaVersion", "platform", "profiles", "productDir", "governance", "mcpProfiles", "packs", "overrides"] }, schema: {} }), false, "both schema key lists omitted");
   // fingerprints are scalar digests: two copies of one array are not two different fingerprints
   assert.equal(passes(j002["A-26"], { secretStatus: "BLOCKED", secretText: "x", unreadableStatus: "BLOCKED", fingerprintA: ["x"], fingerprintB: ["x"] }), false);
 });
@@ -227,10 +228,21 @@ test("digestOf(), list(), field(): snapshots of plain data only; ordinary arrays
     assert.throws(() => digestOf(snapshot), /not plain JSON data/, name);
   }
   assert.notEqual(digestOf({ files: { a: hashOf("1") } }), digestOf({ files: { a: hashOf("1"), b: hashOf("") } }));
+  // an inherited toJSON never runs while a snapshot is hashed
+  const plainDigest = digestOf({ files: { a: "1" } });
+  Object.defineProperty(Object.prototype, "toJSON", { configurable: true, writable: true, value() { return {}; } });
+  try {
+    assert.equal(digestOf({ files: { a: "1" } }), plainDigest);
+    assert.notEqual(digestOf({ files: { a: "1" } }), digestOf({ files: { a: "2" } }));
+  } finally { delete Object.prototype.toJSON; }
   assert.equal(hashOf("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
-  const ordinary = [1];
-  assert.equal(list(ordinary), ordinary);
-  for (const [name, v] of [["proxy", new Proxy([1], {})], ["array-like", { length: 1, 0: 1, map: () => [] }], ["other realm", vm.runInNewContext("[1]")], ["reparented", Object.setPrototypeOf([1], Object.create(Array.prototype))], ["undefined", undefined]]) {
+  const ordinary = [1, { k: "x" }];
+  const copied = list(ordinary);
+  assert.deepEqual(copied, ordinary);
+  assert.notEqual(copied, ordinary, "a new array of the observer's");
+  for (const [name, v] of [["proxy", new Proxy([1], {})], ["array-like", { length: 1, 0: 1, map: () => [] }], ["other realm", vm.runInNewContext("[1]")], ["reparented", Object.setPrototypeOf([1], Object.create(Array.prototype))], ["undefined", undefined],
+    ["own some()", Object.assign([{ kind: "A" }], { some: () => false })], ["own constructor", Object.assign([1], { constructor: Object })],
+    ["accessor element", Object.defineProperty([0], "0", { get() { throw new Error("ran"); } })], ["hole", [1, , 3]]]) {
     assert.throws(() => list(v), /not an ordinary array/, name);
   }
   let reads = 0;
@@ -238,4 +250,29 @@ test("digestOf(), list(), field(): snapshots of plain data only; ordinary arrays
   assert.equal(field("kind")(flip), "A");
   assert.equal(reads, 1, "one read per element");
   assert.equal(field("kind")({ kind: 1 }), null);
+});
+
+test("inChild(): the record comes back on fd 3; a failure, a lifecycle error, a timeout or no record fails the case", async () => {
+  const { inChild } = await import("../../acceptance/cases/support/observation.mjs");
+  const dir = mkdtempSync(join(tmpdir(), "in-child-"));
+  try {
+    const mod = join(dir, "child.mjs");
+    const observation = new URL("../../acceptance/cases/support/observation.mjs", import.meta.url).href;
+    writeFileSync(mod, [
+      `import { childMain } from ${JSON.stringify(observation)};`,
+      'export const ok = async () => { process.stdout.write("diagnostics"); return { a: [1, "x"] }; };',
+      'export const throws = () => { throw new Error("x"); };',
+      // a rejection nobody handles, behind a listener of the product's own: the old runner reported it
+      'export const rejects = async () => { process.on("unhandledRejection", () => {}); Promise.reject(new Error("lost")); await new Promise((r) => setTimeout(r, 50)); return { a: 1 }; };',
+      'export const hangs = () => new Promise(() => { setInterval(() => {}, 1000); });',
+      'export const silent = () => { process.exit(0); };',
+      'export const notPlain = () => ({ f: () => 1 });',
+      "await childMain(import.meta, { ok, throws, rejects, hangs, silent, notPlain });",
+    ].join("\n"));
+    const url = (await import("node:url")).pathToFileURL(mod);
+    assert.deepEqual(inChild(url, "ok", 60000), { a: [1, "x"] });
+    for (const [name, limit, pattern] of [["throws", 60000, /did not finish/], ["rejects", 60000, /did not finish|wrote no record/], ["hangs", 3000, /did not finish/], ["silent", 60000, /wrote no record/], ["notPlain", 60000, /did not finish/], ["absent", 60000, /did not finish/]]) {
+      assert.throws(() => inChild(url, name, limit), pattern, name);
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
