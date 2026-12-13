@@ -1,11 +1,14 @@
 {
   "schemaVersion": 1,
   "files": {
-    "acceptance/cases/001-dependency-graph.cases.mjs": "sha256:a31a63a2af95b3dfb1ac20ac231ad0ed798a1fb1eb94683e6eb54e6713da2c0d",
+    "acceptance/cases/001-dependency-graph.cases.mjs": "sha256:5e64ec118c8f12ed18344ebe44972e2e9f39c39744e1bd21d61e073490cae998",
+    "acceptance/cases/001-dependency-graph.judge.mjs": "sha256:ea00061f6f3ea9ebb976a869dee8b1ee2ebdbef0ebd434629bc616d1796e21e4",
+    "acceptance/cases/001-dependency-graph.observe.mjs": "sha256:3e0f4508f2076e7241129bf201a2512f2626127a00b868fe08ce80bfa583f3e0",
     "acceptance/cases/002-native-acceptance.cases.mjs": "sha256:d816f98fb9b0a5662870be65d6195317c63f08b5ad4b71469c687d77582eb524",
     "acceptance/cases/003-acceptance-integration.cases.mjs": "sha256:5c6de23e401935e636aea07327235b595adbe7ccadc9fee070254145552ba9cd",
     "acceptance/cases/generate-plans.cjs": "sha256:c073b34a1e2f2428d8d52113873f7624e41d6c3f92f8c87426b7bfcf20108a7e",
     "acceptance/cases/harness.mjs": "sha256:1635982542c392b213e478390e85613f980726b99cd64f03c5ba1f6b81780025",
+    "acceptance/cases/split.json": "sha256:66e4d1fe976f39bce833ba1c44d8d214dfb711cb56250592b989bd06fb3dcc92",
     "acceptance/cases/support/consumer-fixture.mjs": "sha256:4615f08adfdd27846080d50739dc22f5d00470f58f5fbc134cb131b7e7aa14cc",
     "acceptance/cases/support/rf22-rollback.suite.mjs": "sha256:3a5c14a5bb3f1d3b14e53aff4e0371c9582374eedf40750c64dc13d545b064ec",
     "acceptance/cases/support/upgrade-lifecycle.suite.mjs": "sha256:b14454d1f1f866a34e7a73fa033b7adb90e155aa33f447e45cefda314215cbd5",

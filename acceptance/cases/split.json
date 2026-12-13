@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "runners": {
+    "spec-001": {
+      "observer": "acceptance/cases/001-dependency-graph.observe.mjs",
+      "judge": "acceptance/cases/001-dependency-graph.judge.mjs",
+      "judgeFiles": []
+    }
+  }
+}
