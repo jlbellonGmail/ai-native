@@ -384,7 +384,11 @@ export function stage(repo, base, head, b, configFiles, datasets, exclude = new 
     const got = entries(repo, head, declared);
     // the declared paths are Git pathspecs: whatever they resolve to, no candidate file may land in the pinned root
     // (where a judge file left out of this staging would otherwise be replaced by the candidate's copy; round 2)
-    for (const e of got) if (e.path === b.pin.root || e.path.startsWith(`${b.pin.root}/`) || exclude.has(e.path)) block(`candidate path ${JSON.stringify(e.path).slice(0, 160)} resolves inside the pinned case root`);
+    // compared folded (case, Unicode normalization), so a filesystem alias of the root or of a judge file is refused too
+    const fold = (p) => p.normalize("NFC").toLowerCase();
+    const pinnedRoot = fold(b.pin.root);
+    const excluded = new Set([...exclude].map(fold));
+    for (const e of got) if (fold(e.path) === pinnedRoot || fold(e.path).startsWith(`${pinnedRoot}/`) || excluded.has(fold(e.path))) block(`candidate path ${JSON.stringify(e.path).slice(0, 160)} resolves inside the pinned case root`);
     for (const e of got) { const data = git(repo, ["cat-file", "blob", e.oid], { text: false }); if (data === null) block(`${e.path} at ${head.slice(0, 12)} cannot be read (absent or over the size bound)`); put(e.path, data, e.mode); }
     // BASE: the pinned root (manifest-verified, less the judge files of split runners), its manifest, the runners' configuration and the plan datasets
     for (const p of Object.keys(b.manifest.files)) if (!exclude.has(p)) put(p, readBlob(repo, base, p));

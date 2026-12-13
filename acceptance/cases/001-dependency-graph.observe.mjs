@@ -51,13 +51,29 @@ function withRepo(fn) {
 const ref = (commit, content) => ({ commit, path: "locales/contract.json", sha256: sha256Hex(content) });
 const declaration = (c1, c2, over = {}) => ({ providerId: "locales", contractId: "locales.api", previousRef: ref(c1, '{"v":1}'), candidateRef: ref(c2, '{"v":2}'), compatibility: "incompatible", ...over });
 
+/**
+ * A copy of a value as plain JSON data. Only JSON data crosses to the judge, and only when it crosses unchanged: a value
+ * that JSON would drop or alter (a function, undefined, a non-finite number, a class instance) throws, so the judge
+ * never compares what the product did not return (Codex review of the split: G-02 with function-valued results).
+ */
+function plain(value) {
+  const data = value === undefined ? undefined : JSON.parse(JSON.stringify(value));
+  if (value === undefined || !isDeepStrictEqual(data, value)) throw new TypeError("the product returned a value that is not plain JSON data");
+  return data;
+}
+
 // Each observation computes exactly the expressions the in-process case asserted on, in the same order. A case that
 // throws here is a case the in-process form failed too, so the judge's verdict equals the in-process one.
 const OBSERVATIONS = [
   // AC-1: valid Locales -> Regions -> Countries resolves; identical input, identical output
   ["G-01", () => {
+    // each value is copied when the in-process case asserted on it: a later call cannot change what the judge sees
+    // (Codex review of the split, round 3)
     const r = buildGraph(manifest());
-    return { ok: r.ok, topologicalOrder: r.graph.topologicalOrder, transitiveConsumers: r.graph.transitiveConsumers("locales"), transitiveProviders: r.graph.transitiveProviders("countries") };
+    const ok = plain(r.ok);
+    const topologicalOrder = plain(r.graph.topologicalOrder);
+    const transitiveConsumers = plain(r.graph.transitiveConsumers("locales"));
+    return { ok, topologicalOrder, transitiveConsumers, transitiveProviders: plain(r.graph.transitiveProviders("countries")) };
   }],
   ["G-02", () => {
     const first = buildGraph(manifest()).graph.serialize();
@@ -126,13 +142,7 @@ export async function observe() {
   const cases = {};
   for (const [id, fn] of OBSERVATIONS) {
     try {
-      const value = await fn();
-      // only JSON data crosses to the judge, and only when it crosses unchanged: a value that JSON would drop or alter
-      // (a function, undefined, a non-finite number, a class instance) is recorded as a throw, so the judge never
-      // compares what the product did not return (Codex review of the split: G-02 with function-valued results)
-      const data = value === undefined ? undefined : JSON.parse(JSON.stringify(value));
-      if (value === undefined || !isDeepStrictEqual(data, value)) throw new TypeError("the product returned a value that is not plain JSON data");
-      cases[id] = { value: data };
+      cases[id] = { value: plain(await fn()) };
     } catch (error) {
       cases[id] = { threw: { name: text(error?.name, 200) || "Error", message: text(error?.message ?? error, 2000) } };
     }

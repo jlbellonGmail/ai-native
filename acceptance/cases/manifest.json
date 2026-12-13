@@ -3,7 +3,7 @@
   "files": {
     "acceptance/cases/001-dependency-graph.cases.mjs": "sha256:5e64ec118c8f12ed18344ebe44972e2e9f39c39744e1bd21d61e073490cae998",
     "acceptance/cases/001-dependency-graph.judge.mjs": "sha256:ea00061f6f3ea9ebb976a869dee8b1ee2ebdbef0ebd434629bc616d1796e21e4",
-    "acceptance/cases/001-dependency-graph.observe.mjs": "sha256:b071329183972b9740f957c4aa3ddad8be4b8d9359fdcc6bc9bfa2ef489c75b1",
+    "acceptance/cases/001-dependency-graph.observe.mjs": "sha256:52f5f56a7c442b907a4b019fe95753b9b0498207464c62d1b181fbb348b34c26",
     "acceptance/cases/002-native-acceptance.cases.mjs": "sha256:d816f98fb9b0a5662870be65d6195317c63f08b5ad4b71469c687d77582eb524",
     "acceptance/cases/003-acceptance-integration.cases.mjs": "sha256:5c6de23e401935e636aea07327235b595adbe7ccadc9fee070254145552ba9cd",
     "acceptance/cases/generate-plans.cjs": "sha256:c073b34a1e2f2428d8d52113873f7624e41d6c3f92f8c87426b7bfcf20108a7e",

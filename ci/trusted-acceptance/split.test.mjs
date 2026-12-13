@@ -316,8 +316,25 @@ test("a declared path that is a Git pathspec resolving inside the pinned root is
     const calls = [];
     const v = verdict(dir, fakeDocker(calls));
     assert.equal(v.status, "BLOCKED", JSON.stringify(v));
-    // where git resolves the pathspec, the staging check refuses it; where ls-tree refuses the magic, listing fails first
-    assert.match(v.reasons[0], /resolves inside the pinned case root|could not be listed/);
+    // where this git resolves the pathspec (the official Linux runner), the staging guard must refuse it; where ls-tree
+    // refuses the magic, listing fails first. The probe decides which, so the guard's own diagnostic is required there.
+    const resolves = spawnSync("git", ["ls-tree", "-r", "--name-only", "--full-tree", "HEAD", "--", ":(glob)tests/judge.mjs"], { cwd: dir, encoding: "utf8" });
+    assert.match(v.reasons[0], resolves.status === 0 && resolves.stdout.includes("tests/judge.mjs") ? /resolves inside the pinned case root/ : /could not be listed/);
+    assert.equal(calls.length, 0);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a candidate path that aliases the pinned root on a case-insensitive filesystem is BLOCKED by the staging guard", () => {
+  const dir = repo({ reads: ["TESTS/"] });
+  try {
+    // written as Git objects: on a case-insensitive checkout the file would land in tests/
+    const oid = execFileSync("git", ["hash-object", "-w", "--stdin"], { cwd: dir, input: 'console.log("TAP version 13\\nok 1 - basic\\nok 2 - trims\\nok 3 - rejects\\n1..3");\n', encoding: "utf8" }).trim();
+    git(dir, "update-index", "--add", "--cacheinfo", `100644,${oid},TESTS/judge.mjs`);
+    git(dir, "commit", "-qm", "candidate judge under an alias of the root");
+    const calls = [];
+    const v = verdict(dir, fakeDocker(calls));
+    assert.equal(v.status, "BLOCKED", JSON.stringify(v));
+    assert.match(v.reasons[0], /"TESTS\/judge\.mjs" resolves inside the pinned case root/);
     assert.equal(calls.length, 0);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
