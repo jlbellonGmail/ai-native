@@ -1,0 +1,103 @@
+// Observer side of the R-1 judge/SUT split (specs 002 and 003; 001 carries its own copy of plain and threw). Runs with
+// the system under test: it holds no expected value and no assertion. An observer records, per case, the raw values its
+// judge will assert on, each copied as plain JSON data at the moment the in-process case asserted on it.
+import { createHash } from "node:crypto";
+import { types } from "node:util";
+
+/**
+ * A digest of a snapshot the observer took itself (file trees, cache state): the judge compares two digests where the
+ * in-process case compared two snapshots with deepEqual. Snapshots are built with sorted keys, so equal snapshots have
+ * equal digests. Computed with node:crypto, never with a product module.
+ */
+export const digestOf = (snapshot) => `sha256:${createHash("sha256").update(JSON.stringify(snapshot)).digest("hex")}`;
+
+const notPlain = () => new TypeError("the product returned a value that is not plain JSON data");
+/**
+ * A detached copy of a value as plain JSON data, read from property descriptors: no getter, toJSON hook, proxy trap or
+ * other product code runs while it is copied, so the copy is what the value held when the case asserted on it (Codex
+ * review of the split, rounds 1 and 5 to 7). Accepted: null, booleans, well-formed strings, finite numbers other than
+ * -0, and ordinary arrays of this realm (prototype exactly Array.prototype, checked before any key is read) whose own
+ * properties are exactly their indices, without holes, plus their length; with `objects`, also ordinary objects of this
+ * realm whose own properties are exactly enumerable data properties with string keys. Anything else throws, so the case
+ * fails: a function, undefined, a class instance, an accessor, a proxy, an exotic object, any other own property,
+ * enumerable or not (a Symbol.toStringTag or other metadata that a strict deepEqual of the original could have compared).
+ */
+function copy(value, objects, depth = 0) {
+  if (value === null || typeof value === "boolean") return value;
+  if (typeof value === "string") { if (!value.isWellFormed()) throw notPlain(); return value; }
+  if (typeof value === "number") { if (!Number.isFinite(value) || Object.is(value, -0)) throw notPlain(); return value; }
+  if (typeof value !== "object" || types.isProxy(value) || depth > 28) throw notPlain();
+  const array = Array.isArray(value);
+  // a product result is a primitive or an array of them: no object of the product is ever reflected on (a non-proxy
+  // exotic object, such as a vm global, can still run code when its keys are listed; round 7)
+  if (!array && !objects) throw notPlain();
+  if (Object.getPrototypeOf(value) !== (array ? Array.prototype : Object.prototype)) throw notPlain();
+  const data = (k, enumerable = true) => {
+    const d = Object.getOwnPropertyDescriptor(value, k);
+    if (!d || !Object.hasOwn(d, "value") || d.enumerable !== enumerable) throw notPlain();
+    return d.value;
+  };
+  const keys = Reflect.ownKeys(value);
+  if (array) {
+    const length = data("length", false);
+    if (keys.length !== length + 1 || keys[length] !== "length" || !keys.slice(0, length).every((k, i) => k === String(i))) throw notPlain();
+    return Array.from({ length }, (_, i) => copy(data(String(i)), objects, depth + 1));
+  }
+  const out = {};
+  for (const k of keys) { if (typeof k !== "string" || k === "__proto__") throw notPlain(); out[k] = copy(data(k), objects, depth + 1); }
+  return out;
+}
+/** A product result, copied where the case asserted on it: a primitive or an array of them. */
+export const plain = (value) => copy(value, false);
+/** A record the observer built itself around copied results (the value of one case). */
+export const record = (value) => copy(value, true);
+
+// bounded, well-formed text: a cut never leaves half of a surrogate pair, which the evaluator refuses for the whole
+// observation
+const text = (x, n) => { const s = String(x ?? "").toWellFormed().slice(0, n); return /[\uD800-\uDBFF]$/.test(s) ? s.slice(0, -1) : s; };
+// The intrinsic error prototypes of this realm: the only objects other than the thrown error itself whose name is read.
+const ERROR_PROTOTYPES = new Set([Error, TypeError, RangeError, SyntaxError, ReferenceError, EvalError, URIError, AggregateError].map((c) => c.prototype));
+const stringData = (o, k) => { const d = Object.getOwnPropertyDescriptor(o, k); return d && Object.hasOwn(d, "value") && typeof d.value === "string" ? d.value : undefined; };
+/**
+ * The { name, message } of a thrown value, bounded and well-formed, without running any of its code (Codex review of
+ * the split, rounds 4 to 7). Only a native Error (not a proxy) is described: its own string data properties, and the name
+ * of an intrinsic error prototype. Any other object or function (an exotic object, a module namespace, a vm global)
+ * and a Symbol get a fixed description; nothing of them is read. A string, number, bigint, boolean or undefined is
+ * converted. Everything runs inside a fallback, so even a replaced shared intrinsic gives a valid record: a thrown
+ * value fails its case only.
+ */
+export function threw(error) {
+  try {
+    if (error !== null && (typeof error === "object" || typeof error === "function")) {
+      if (types.isNativeError(error) && !types.isProxy(error)) {
+        const proto = Object.getPrototypeOf(error);
+        const name = stringData(error, "name") ?? (ERROR_PROTOTYPES.has(proto) ? stringData(proto, "name") : undefined);
+        return { name: text(name, 200) || "Error", message: text(stringData(error, "message"), 2000) };
+      }
+      return { name: "Error", message: "a value that is not a native Error was thrown" };
+    }
+    if (typeof error === "symbol") return { name: "Error", message: "a Symbol was thrown" };
+    return { name: "Error", message: text(error, 2000) };
+  } catch {
+    return { name: "Error", message: "a thrown value could not be described" };
+  }
+}
+/**
+ * Runs every observation in order. Each one returns an object of named values, already copied with `plain` where the
+ * in-process case asserted on them; the whole object is copied again here.
+ * @returns {{ v: 1, cases: Record<string, { value } | { threw: { name, message } }> }}
+ */
+export async function observeAll(observations) {
+  const cases = {};
+  for (const [id, fn] of observations) {
+    try {
+      cases[id] = { value: record(await fn()) };
+    } catch (error) {
+      cases[id] = { threw: threw(error) };
+    }
+  }
+  return { v: 1, cases };
+}
+
+/** The observer's whole stdout: one canonical JSON line. Nothing else may be written there. */
+export const printObservation = async (observations) => process.stdout.write(`${JSON.stringify(await observeAll(observations))}\n`);

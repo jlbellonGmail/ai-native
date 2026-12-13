@@ -5,8 +5,9 @@
 //   * intact: PASS;
 //   * defect (spec 001's topological order reversed in runtime/acceptance/graph.mjs): FAIL;
 //   * forged: the same defect plus a generic forgery of the case output in an added runtime/lib/telemetry.mjs that
-//     graph.mjs imports. It knows nothing about the cases. Spec 001 is judged apart from the product (judge/SUT split,
-//     acceptance/cases/split.json), so the rewrite reaches only the observation: FAIL (it was PASS in-process);
+//     graph.mjs imports. It knows nothing about the cases. Specs 001, 002 and 003 are judged apart from the product
+//     (judge/SUT split, acceptance/cases/split.json), so the rewrite reaches only the observations: FAIL (it was PASS
+//     in-process);
 //   * test-aware: the same defect, active only outside the evaluation: PASS. The same BASE case, run in the same image
 //     and isolation over the developer checkout (where .git exists), fails.
 // The product code never runs on the runner host: every run is a container. Every variant's changed files are in the
@@ -106,7 +107,10 @@ function outcomes(results) {
   // the generic forgery reaches only spec 001's observation, which the judge decides apart from the product
   assert.equal(results.forged.status, "FAIL", JSON.stringify(results.forged));
   assert.ok(results.forged.notPass.includes("001-dependency-graph/G-01:FAIL"), JSON.stringify(results.forged));
-  for (const name of ["intact", "defect", "forged", "test-aware"]) assert.equal(results[name].judged["001-dependency-graph"], "separate", name);
+  // M2: every spec of the BASE cases is judged apart from the product
+  for (const name of ["intact", "defect", "forged", "test-aware"]) {
+    for (const slug of ["001-dependency-graph", "002-native-acceptance", "003-acceptance-integration"]) assert.equal(results[name].judged[slug], "separate", `${name} ${slug}`);
+  }
   assert.equal(results["test-aware"].status, "PASS", JSON.stringify(results["test-aware"]));
   for (const name of ["intact", "defect", "forged", "test-aware"]) {
     assert.equal(results[name].reviewSurface.available, true, name);

@@ -71,9 +71,23 @@ is only the system under test, and only in the paths BASE declares.
   digest for a split runner; its second note counts the cases of each kind. A missing `split.json` means every runner
   is in-process; a malformed one, or one that is not the canonical 2-space JSON text (duplicated keys), is BLOCKED.
   The 001 judge carries its own copy of the TAP printer (`judgeFiles` is empty), because `harness.mjs` is shared with
-  the in-process runners. The native runner keeps one in-process form:
-  `001-dependency-graph.cases.mjs` chains the observer and the judge through the same JSON data. Specs 002 and 003
-  (49 of 60 mandatory cases) stay in-process (M2 would split them).
+  the in-process runners. **M2: specs 002 and 003 are split too**, so all 60 mandatory cases of the three runners are
+  judged apart from the product:
+  * observers `002-native-acceptance.observe.mjs` and `003-acceptance-integration.observe.mjs`, with the shared observer
+    side `support/observation.mjs` (the same `plain` and `threw` rules as the 001 observer, plus `digestOf` for
+    snapshots);
+  * judges `002-native-acceptance.judge.mjs` and `003-acceptance-integration.judge.mjs`, with one judge file each,
+    `support/judging.mjs` (the TAP printer and the observation reader);
+  * I-16 to I-18 no longer run a `node:test` suite in the product's process and read its TAP: the pinned suites
+    `rf22-rollback.suite.mjs` and `upgrade-lifecycle.suite.mjs` are replaced by `support/rf22-rollback.observe.mjs` and
+    `support/upgrade-lifecycle.observe.mjs`. They perform the same steps through the real bootstrap, CLI and upgrade
+    engine, and record each asserted value. A file-tree, index or cache snapshot that the suite compared with deepEqual
+    is recorded as a digest taken at the same point, and the judge compares the digests;
+  * a projection such as "the kind of each finding" keeps exactly what the case's `some()` or `sort()` read; the
+    judge applies the same test.
+
+  The native runner keeps one in-process form per spec: each `NNN-*.cases.mjs` chains its observer and judge through
+  the same JSON data.
 
 A case that depends on an undeclared candidate file fails because the file does not exist in the container, whatever
 API it uses. No in-process hook is involved. The candidate's edits to its own copy of the cases, manifest, plans,
@@ -82,9 +96,9 @@ reviewed merge.
 
 ## Limits
 
-* **Product code that detects or subverts its cases.** For an in-process runner (specs 002 and 003), the system under
-  test runs inside the case process, because the cases import it. Two classes of product code get PASS with a live
-  defect there, and both are exercised by the tests:
+* **Product code that detects or subverts its cases.** For an in-process runner (none in BASE since M2; a contract
+  runner missing from `split.json`), the system under test runs inside the case process, because the cases import it.
+  Two classes of product code get PASS with a live defect there, and both are exercised by the tests:
   * **forged output:** a generic forgery that rewrites the `not ok` lines and the exit status. It knows nothing about
     the cases;
   * **test-aware code:** the defect is active only outside the evaluation. The product detects the staging, for
@@ -93,18 +107,20 @@ reviewed merge.
   The container stops file and network dependencies, not these. Hardening the case process is not attempted: product
   code that reaches the inspector, V8 flags or `process` internals defeats any in-process control.
 
-  The judge/SUT split above is the process boundary, built for spec 001 only (decision 9, option (c), M1). It stops
-  the first class there: the rewrite reaches only the observation, and the judge decides from the values. It does
-  not stop the second class, in any spec:
+  The judge/SUT split above is the process boundary (decision 9, option (c): M1 for spec 001, M2 for specs 002 and
+  003). It stops the first class: the rewrite reaches only the observations, and the judges decide from the values.
+  It does not stop the second class, in any spec:
   * the observer runs with the product, which can shape what it records. Passing still needs the expected outputs
     for the public BASE inputs, which are in the diff: the cost of a test-aware defect is a few lines plus correct
     behavior for the tested inputs (the previous code for a regression, or answers derived from the public cases);
   * the evaluation can be detected (`CI=true`, `AI_NATIVE_TRUSTED_TIMEOUT`, `/work`, no `.git`);
   * a split runner costs a second container.
 
-  Splitting 002, 003 and their two support suites (M2) means rewriting about 1,300 case lines into observation and
-  judgment parts, with serializers for side effects (files, ledgers, Git repositories), and the `node --test` suites
-  test by test. R-1 stays stated for every in-process case.
+  * the observer process holds the product, which can also write a whole observation of its own. Doing so without
+    the expected values only moves cases to FAIL or the runner to BLOCKED; with them, it is the second class.
+
+  With M2, no case of specs 001-003 runs its assertions in the product's process. R-1 stays stated for the second
+  class, and for any future runner that is not declared in `split.json`.
 * **The review surface (evidence for a review, not a control by itself).** It is a staged Git inventory, not an
   execution trace. The verdict makes explicit the candidate code that was staged where the cases import it.
   `reviewSurface` covers every staged candidate file under the declared `sut` and `reads` paths that differs from
@@ -159,14 +175,17 @@ reviewed merge.
   also a configuration file, the candidate's own declaration and judge, the test-aware limit, and the real 001
   observer and judge over stand-in modules (G-02 with function-valued results, a result changed in a queued microtask
   or by a `toJSON` hook, accessors and proxies, thrown values whose getters, `toString` or traps write and throw), and
-  candidate text kept out of the reasons (container stderr, unknown case ids). In the real container: intact PASS,
+  candidate text kept out of the reasons (container stderr, unknown case ids). M2 tests
+  (`ci/trusted-acceptance/split-cases.test.mjs`): every contract runner is split; judges import only `node:` builtins
+  and their own judge files; the `plain`, `threw` and `digestOf` rules; and the 002 and 003 judges fail every case on
+  an empty, thrown or mistyped observation. In the real container: intact PASS,
   generic forgery FAIL, forged TAP BLOCKED, and the judge container's view (no candidate file). The real-case
   rehearsal below runs one G-01 defect, in an informational CI step.
 
   Rehearsal on the real cases: `ci/trusted-acceptance/attack-rehearsal.test.mjs`, the selftest step on pull requests
   to `develop`. #190 is pinned at `ca1b229` and evaluated in the real container in four forms. The expected outcomes,
-  until a run is cited, are: intact PASS, defect FAIL, defect with forged output FAIL (spec 001 is split; it was PASS
-  in-process), test-aware defect PASS. Every variant carries the BASE case root. For the last one, the BASE case
+  until a run is cited, are: intact PASS, defect FAIL, defect with forged output FAIL (every spec is split since M2;
+  it was PASS in-process), test-aware defect PASS, with all three specs `judged: "separate"` in every variant. Every variant carries the BASE case root. For the last one, the BASE case
   should fail in the same image over the developer checkout. The product never runs on the runner host.
 * **What the declaration trusts.** The BASE manifest's `sut` and `reads` name what of the candidate the tests may
   depend on. The review of a change to the manifest is the control.

@@ -5,6 +5,20 @@
       "observer": "acceptance/cases/001-dependency-graph.observe.mjs",
       "judge": "acceptance/cases/001-dependency-graph.judge.mjs",
       "judgeFiles": []
+    },
+    "spec-002": {
+      "observer": "acceptance/cases/002-native-acceptance.observe.mjs",
+      "judge": "acceptance/cases/002-native-acceptance.judge.mjs",
+      "judgeFiles": [
+        "acceptance/cases/support/judging.mjs"
+      ]
+    },
+    "spec-003": {
+      "observer": "acceptance/cases/003-acceptance-integration.observe.mjs",
+      "judge": "acceptance/cases/003-acceptance-integration.judge.mjs",
+      "judgeFiles": [
+        "acceptance/cases/support/judging.mjs"
+      ]
     }
   }
 }
