@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { writeTar } from "../../../runtime/bootstrap/tar.mjs";
 import { sha256 } from "../../../runtime/bootstrap/cache.mjs";
 import { sync, rollback, validateLock, canonical, LOCK_FILE } from "../../../runtime/bootstrap/install.mjs";
-import { childMain, digestOf, plain as p, record } from "./observation.mjs";
+import { childMain, digestOf, inSteps, plain as p, record } from "./observation.mjs";
 
 export const COMMIT_A = "a".repeat(40);
 export const COMMIT_B = "b".repeat(40);
@@ -115,8 +115,15 @@ export function canonicalSchema() {
   return { top, plat, outKeys, outPlatformKeys: p(Object.keys(out.platform)) };
 }
 
-/** I-17: the suite's rollback-keeps test and its two canonical() tests, in its order; I-18: its rollback-refuses test. */
-export const rollbackKeepsAll = () => ({ keeps: rollbackKeeps(), bytes: canonicalBytes(), schema: canonicalSchema() });
+/**
+ * I-17: the suite's rollback-keeps test and its two canonical() tests, in its order and with the suite's boundary
+ * between them (inSteps): work the product's validator or rollback leaves pending runs before the next step is
+ * recorded, as it ran before the suite's next subtest; I-18: its rollback-refuses test.
+ */
+export const rollbackKeepsAll = async () => {
+  const [keeps, bytes, schema] = await inSteps([rollbackKeeps, canonicalBytes, canonicalSchema]);
+  return { keeps, bytes, schema };
+};
 export const rollbackRefusesAll = () => ({ refuses: rollbackRefuses() });
 
 await childMain(import.meta, { rollbackKeepsAll, rollbackRefusesAll });

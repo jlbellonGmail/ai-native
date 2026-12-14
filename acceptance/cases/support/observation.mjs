@@ -190,6 +190,21 @@ export function inChild(moduleUrl, name, timeoutMs) {
   if (body === "") throw new Error(`the ${name} observation wrote no record`);
   return JSON.parse(body);
 }
+/**
+ * Runs the steps of a child observation in order, each one after the event loop ran the work the previous step left
+ * pending (microtasks, due timers and immediates). node:test started each subtest of the old pinned suite only after
+ * the previous one completed, so work a product call queued ran before the next subtest. Without that boundary it ran
+ * at exit, after every step was recorded: a later step could be PASS where the suite's later subtest failed (focused
+ * review of the M2 head, I-17). A failure of that work is still reported by the guard.
+ */
+export async function inSteps(steps) {
+  const out = [];
+  for (const [i, step] of steps.entries()) {
+    if (i > 0) await new Promise((resolve_) => setImmediate(resolve_));
+    out.push(await step());
+  }
+  return out;
+}
 /** The entry of a module inChild runs: argv [export name]; writes record(await export()) to fd 3, once. */
 export async function childMain(meta, exported) {
   if (!process.argv[1] || resolve(fileURLToPath(meta.url)) !== resolve(process.argv[1])) return;

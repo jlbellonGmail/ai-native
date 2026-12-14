@@ -294,7 +294,7 @@ test("inChild(): the record comes back on fd 3; a failure, a lifecycle error, a 
     const mod = join(dir, "child.mjs");
     const observation = new URL("../../acceptance/cases/support/observation.mjs", import.meta.url).href;
     writeFileSync(mod, [
-      `import { childMain } from ${JSON.stringify(observation)};`,
+      `import { childMain, inSteps } from ${JSON.stringify(observation)};`,
       'export const ok = async () => { process.stdout.write("diagnostics"); return { a: [1, "x"] }; };',
       'export const throws = () => { throw new Error("x"); };',
       // a rejection nobody handles, behind a listener of the product's own: the old runner reported it
@@ -308,12 +308,31 @@ test("inChild(): the record comes back on fd 3; a failure, a lifecycle error, a 
       'export const exitThrow = () => { process.on("uncaughtException", () => {}); process.on("exit", () => { throw new Error("at exit"); }); return { a: 1 }; };',
       'export const lateThrow = () => { process.on("uncaughtException", () => {}); setTimeout(() => { throw new Error("late"); }, 100); return { a: 1 }; };',
       'export const notPlain = () => ({ f: () => 1 });',
-      "await childMain(import.meta, { ok, throws, rejects, hangs, silent, notPlain, late, lateThrow, exitThrow });",
+      // I-17: a step that leaves work pending (as a product validator or rollback can) and a later step that reads what it changes
+      'let state = "before";',
+      'export const queued = () => { setImmediate(() => { state = "changed"; }); return state; };',
+      'export const read = () => state;',
+      'export const steps = () => inSteps([queued, read]);',
+      'export const plainSteps = async () => [queued(), read()];',
+      // pending work that fails between two steps: the guard withholds the marker, as the suite's runner reported it
+      'export const failing = () => { setImmediate(() => { throw new Error("late"); }); return 1; };',
+      'export const failingSteps = () => inSteps([failing, read]);',
+      "await childMain(import.meta, { ok, throws, rejects, hangs, silent, notPlain, late, lateThrow, exitThrow, steps, plainSteps, failingSteps });",
     ].join("\n"));
     const url = (await import("node:url")).pathToFileURL(mod);
     assert.deepEqual(inChild(url, "ok", 60000), { a: [1, "x"] });
     for (const [name, limit, pattern] of [["throws", 60000, /did not finish/], ["rejects", 60000, /did not complete cleanly/], ["late", 60000, /did not complete cleanly/], ["lateThrow", 60000, /did not complete cleanly/], ["exitThrow", 60000, /did not complete cleanly|did not finish/], ["hangs", 3000, /did not finish/], ["silent", 60000, /wrote no record/], ["notPlain", 60000, /did not finish/], ["absent", 60000, /did not finish/]]) {
       assert.throws(() => inChild(url, name, limit), pattern, name);
     }
+    // inSteps(): the suite's boundary between its subtests. The work the first step left pending runs before the second
+    // step is recorded; in one tick it runs only at exit, after both were recorded
+    assert.deepEqual(inChild(url, "steps", 60000), ["before", "changed"]);
+    assert.deepEqual(inChild(url, "plainSteps", 60000), ["before", "before"]);
+    // work left pending that fails between the steps is a lifecycle failure of the child: the case fails
+    assert.throws(() => inChild(url, "failingSteps", 60000), /did not (finish|complete cleanly)/, "failingSteps");
+    // I-17's observation is composed of the suite's three tests, in its order, through inSteps
+    const rollback = read("acceptance/cases/support/rf22-rollback.observe.mjs");
+    assert.match(rollback, /await inSteps\(\[rollbackKeeps, canonicalBytes, canonicalSchema\]\)/);
+    assert.match(read("acceptance/cases/003-acceptance-integration.observe.mjs"), /\["I-17", \(\) => inChild\([^\n]*"rollbackKeepsAll", 300000\)\]/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
