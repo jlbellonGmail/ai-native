@@ -8,8 +8,8 @@ name: pilot
 # really unavailable (evaluation/m52/offline-real.mjs): Ubuntu inside
 # `docker run --network none`; Windows with the in-process net-guard (no Linux
 # containers on that runner; weaker, labelled as such in the evidence). The
-# build-HEAD -> sync --from-file -> adapters path runs in ci.yml on Ubuntu and
-# Windows (runtime/pilot/fixture.test.mjs).
+# build-HEAD -> sync --from-file -> adapters path runs in ci.yml on Ubuntu
+# (runtime/pilot/fixture.test.mjs); Windows left the required CI in v4.1.0.
 
 on:
   pull_request:

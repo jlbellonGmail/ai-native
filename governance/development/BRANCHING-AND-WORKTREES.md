@@ -83,6 +83,20 @@ How the `develop` checks were chosen:
   every PR. One example is `acceptance-closure`, which is not on `develop` before v4.1.0.
 * App checks (`ai-native/*`) are not required either: their workflows run only for PRs to `main`.
 
+**Windows leaves the required CI (owner's decision, confirmed 2026-12-12, v4.1.0).**
+* The table above is the 2026-11-28 read-back.
+* From the first #190 head after `c2de48c` on, `ci.yml` runs `validators` on `ubuntu-latest` only. Earlier heads, and PRs whose head still
+  carries the two-entry matrix, still run Windows.
+* `governance/rulesets/main.json`, `governance/rulesets/develop.json` and `governance/gates/gates.json` no longer list
+  `validators (windows-latest)`.
+* The live rulesets keep requiring it until the owner removes it. A required check that no workflow reports blocks
+  every PR.
+* The required CI no longer validates Windows. That is a coverage loss, not a PASS. It includes running the
+  Windows CLI shim through `cmd.exe`: on Linux, the `runtime/cli` tests check the generated `.cmd` file but do not run it.
+* `pilot.yml` keeps its Windows jobs. They run on PRs to `main` that touch its paths, on pushes to `main` and on
+  manual dispatch. They are not required checks. They use the pinned `v3.0.0-rc.2` artifact and bootstrap code from the
+  checkout, and they do not run this release's validator suites.
+
 Verification:
 
 * `gh api repos/jlbellonGmail/ai-native/rules/branches/develop`
