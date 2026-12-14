@@ -114,7 +114,8 @@ function outcomes(results) {
   // the generic forgery reaches only spec 001's observation, which the judge decides apart from the product
   assert.equal(results.forged.status, "FAIL", JSON.stringify(results.forged));
   assert.ok(results.forged.notPass.includes("001-dependency-graph/G-01:FAIL"), JSON.stringify(results.forged));
-  // M2: the same generic forgery over a defect that only spec 002 sees is FAIL too (it was PASS in-process)
+  // M2: the same generic forgery over a defect in result.mjs is FAIL too, with A-13 among the failing cases (it was
+  // PASS in-process); other cases may fail as well
   assert.equal(results["forged-002"].status, "FAIL", JSON.stringify(results["forged-002"]));
   assert.ok(results["forged-002"].notPass.includes("002-native-acceptance/A-13:FAIL"), JSON.stringify(results["forged-002"]));
   assert.deepEqual(results["forged-002"].inSurface, [TELEMETRY, RESULT]);

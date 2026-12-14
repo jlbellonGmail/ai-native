@@ -25,7 +25,19 @@ const reply = (body, status = 200) => ({ ok: status < 300, status, json: async (
 const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8" });
 const files = (root) => readdirSync(root, { recursive: true }).map(String).filter((q) => !/^\.git([\\/]|$)/.test(q)).sort();
 // each file measured with node:crypto: the product's sha256 is an input of the fake GitHub only, never of a snapshot
-const snap = (root) => Object.fromEntries(files(root).flatMap((q) => { try { return [[q, hashOf(readFileSync(join(root, q)))]]; } catch { return []; } }));
+// and, as the suite did, with the product's sha256 too (a file it cannot hash is left out of that map, as it was):
+// both maps must match where the suite compared snapshots
+const snap = (root) => {
+  const trusted = {};
+  const product = {};
+  for (const q of files(root)) {
+    let bytes;
+    try { bytes = readFileSync(join(root, q)); } catch { continue; }
+    trusted[q] = hashOf(bytes);
+    try { product[q] = sha256(bytes); } catch { /* left out, as the suite's try did */ }
+  }
+  return { trusted, product };
+};
 const state = (root) => ({ files: snap(root), status: git(root, "status", "--porcelain", "-uall"), index: git(root, "ls-files", "-s") });
 const lockOf = (project) => JSON.parse(readFileSync(join(project, "ai-native.lock.json"), "utf8"));
 
@@ -54,6 +66,9 @@ function release(version) {
 /** What GitHub serves and whether gh verifies, as in the suite; only what `init` needs. */
 function world(s, { releases, revocations }) {
   const log = { engineOut: "" };
+  // the suite's CLI diagnostics, collected as it did (push returns the new length)
+  const out = [];
+  const err = [];
   const list = releases.map((r) => ({
     tag_name: r.version, draft: false, prerelease: false, immutable: true,
     assets: [{ name: `ai-native-${r.version}.tar.gz`, digest: r.rel.digest }, { name: "ai-native-cli.mjs", digest: `sha256:${sha256(r.cli)}` }],
@@ -80,8 +95,8 @@ function world(s, { releases, revocations }) {
     }
     return spawnSync(cmd, args, opts);
   };
-  const run = (argv, { cwd, cache }) => main(argv, { fetchImpl, spawn, cwd, env: { ...process.env, AI_NATIVE_CACHE: cache, AI_NATIVE_HOME: s.tmp("home"), GIT_TERMINAL_PROMPT: "0" }, out: () => {}, err: () => {}, repo: SLUG });
-  return { log, run };
+  const run = (argv, { cwd, cache }) => main(argv, { fetchImpl, spawn, cwd, env: { ...process.env, AI_NATIVE_CACHE: cache, AI_NATIVE_HOME: s.tmp("home"), GIT_TERMINAL_PROMPT: "0" }, out: (m) => out.push(m), err: (m) => err.push(m), repo: SLUG });
+  return { log, run, err };
 }
 
 /** A repository adopted at `r`, with its own cache: `init` through the real CLI. */
@@ -91,6 +106,7 @@ async function adopted(s, r, revocations) {
   git(project, "init", "-q");
   const w = world(s, { releases: [r], revocations });
   const initExit = p(await w.run(["init", "--profile", "python-service"], { cwd: project, cache }));
+  void (w.log.engineOut + w.err.join("\n")); // the suite's assertion message, evaluated as it was
   return { project, cache, initExit };
 }
 

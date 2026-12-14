@@ -113,7 +113,7 @@ export const OBSERVATIONS = [
     const admitted = {};
     for (const tag of ["v4.0.1", "v4.0.2", "v3.4.2", "v3.4.3"]) admitted[tag] = p(admitSource({ lock: fixtureLock(tag), target: "v4.1.0" }).ok);
     const crossingWarnings = p(admitSource({ lock: fixtureLock("v3.4.3"), target: "v4.1.0" }).warnings.join());
-    return { admitted, crossingWarnings, matrixSources: p(list(loadUpgradeMatrix().admitted).map((r) => r.source)) };
+    return { admitted, crossingWarnings, matrixSources: p(list(loadUpgradeMatrix().admitted).map(field("source"))) };
   }],
   ["I-11", () => {
     const rejected = {};
@@ -159,7 +159,7 @@ export const OBSERVATIONS = [
     const planErrors = p(validatePlan(plan, { spec: parseSpecAcceptance(read("evaluation/pilot-gi/overlay/spec.md")), runners: vc.runners }).errors);
     const labelErrors = p(pilot.labelErrors(plan));
     const definedTests = p(pilot.definedTests(read(`evaluation/pilot-gi/overlay/${pilot.TEST_FILE}`)));
-    const planIds = p(list(plan.cases).map((k) => k.id));
+    const planIds = p(list(plan.cases).map(field("id")));
     const executionKinds = p(list(plan.cases).map(field("executionKind")));
     // a mislabelled case is caught
     const mislabelledErrors = p(pilot.labelErrors({ cases: [{ ...plan.cases[0], executionKind: "simulated" }] }).length);

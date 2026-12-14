@@ -245,11 +245,20 @@ test("digestOf(), list(), field(): snapshots of plain data only; ordinary arrays
     ["accessor element", Object.defineProperty([0], "0", { get() { throw new Error("ran"); } })], ["hole", [1, , 3]]]) {
     assert.throws(() => list(v), /not an ordinary array/, name);
   }
+  // a getter is never run (it could change what the case saw in a later element): the case fails instead
   let reads = 0;
-  const flip = { get kind() { reads += 1; return reads === 1 ? "A" : 7; } };
-  assert.equal(field("kind")(flip), "A");
-  assert.equal(reads, 1, "one read per element");
+  const flip = { get kind() { reads += 1; return "A"; } };
+  assert.throws(() => field("kind")(flip), /not a data property/);
+  assert.equal(reads, 0, "the getter never ran");
+  class Finding { get kind() { reads += 1; return "A"; } }
+  for (const [name, v] of [["inherited getter", new Finding()], ["proxy", new Proxy({ kind: "A" }, {})], ["primitive", "A"], ["null", null]]) {
+    assert.throws(() => field("kind")(v), /not a data property/, name);
+  }
+  assert.equal(reads, 0);
+  assert.equal(field("kind")({ kind: "A" }), "A");
   assert.equal(field("kind")({ kind: 1 }), null);
+  assert.equal(field("kind")({}), null, "absent from a plain object");
+  assert.equal(field("kind")(Object.create(null)), null);
 });
 
 test("inChild(): the record comes back on fd 3; a failure, a lifecycle error, a timeout or no record fails the case", async () => {
@@ -266,12 +275,16 @@ test("inChild(): the record comes back on fd 3; a failure, a lifecycle error, a 
       'export const rejects = async () => { process.on("unhandledRejection", () => {}); Promise.reject(new Error("lost")); await new Promise((r) => setTimeout(r, 50)); return { a: 1 }; };',
       'export const hangs = () => new Promise(() => { setInterval(() => {}, 1000); });',
       'export const silent = () => { process.exit(0); };',
+      // a rejection scheduled to happen after the record is written, behind a listener of the product's own
+      'export const late = () => { process.on("unhandledRejection", () => {}); setTimeout(() => { Promise.reject(new Error("late")); }, 100); return { a: 1 }; };',
+      // an uncaught exception after the record, behind a listener of the product's own
+      'export const lateThrow = () => { process.on("uncaughtException", () => {}); setTimeout(() => { throw new Error("late"); }, 100); return { a: 1 }; };',
       'export const notPlain = () => ({ f: () => 1 });',
-      "await childMain(import.meta, { ok, throws, rejects, hangs, silent, notPlain });",
+      "await childMain(import.meta, { ok, throws, rejects, hangs, silent, notPlain, late, lateThrow });",
     ].join("\n"));
     const url = (await import("node:url")).pathToFileURL(mod);
     assert.deepEqual(inChild(url, "ok", 60000), { a: [1, "x"] });
-    for (const [name, limit, pattern] of [["throws", 60000, /did not finish/], ["rejects", 60000, /did not finish|wrote no record/], ["hangs", 3000, /did not finish/], ["silent", 60000, /wrote no record/], ["notPlain", 60000, /did not finish/], ["absent", 60000, /did not finish/]]) {
+    for (const [name, limit, pattern] of [["throws", 60000, /did not finish/], ["rejects", 60000, /did not complete cleanly/], ["late", 60000, /did not complete cleanly/], ["lateThrow", 60000, /did not complete cleanly/], ["hangs", 3000, /did not finish/], ["silent", 60000, /wrote no record/], ["notPlain", 60000, /did not finish/], ["absent", 60000, /did not finish/]]) {
       assert.throws(() => inChild(url, name, limit), pattern, name);
     }
   } finally { rmSync(dir, { recursive: true, force: true }); }

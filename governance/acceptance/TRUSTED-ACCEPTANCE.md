@@ -79,7 +79,7 @@ is only the system under test, and only in the paths BASE declares.
     `hashOf`, the per-file hash of a snapshot, never the product's; `list`, which copies the elements of a collection a
     case iterated into an array of the observer's, only from an ordinary array whose own properties are its data
     elements and length (no method or accessor of its own runs); `field`, which reads one property of each element
-    once; and `inChild` (below). `digestOf` builds the hashed text itself: no inherited `toJSON` runs;
+    from its descriptor (an own data property, or absent from a plain object; a getter or proxy fails the case); and `inChild` (below). `digestOf` builds the hashed text itself: no inherited `toJSON` runs;
   * judges `002-native-acceptance.judge.mjs` and `003-acceptance-integration.judge.mjs`, with one judge file each,
     `support/judging.mjs` (the TAP printer, the observation reader and `need`). Every comparison between two observed
     values, and every `notEqual`, reads its operands through `need(record, key, kind)`: a missing or mistyped field
@@ -90,9 +90,11 @@ is only the system under test, and only in the paths BASE declares.
     engine, and record each asserted value. A file-tree, index or cache snapshot that the suite compared with deepEqual
     is recorded as a digest taken at the same point, and the judge compares the digests. Each of I-16, I-17 and I-18
     runs in a child process of the observer (`inChild`) with the old suite's limit (600 s, 300 s, 300 s), as the
-    suites ran. The child returns its record on file descriptor 3, under the same deadline and a 32 MiB bound; an
-    unhandled rejection or uncaught exception while it runs (which the suite's runner reported) means no record, and
-    the case fails. I-16 shares one revocations file across its runs, as the suite did. Each `upgrade()` call gets a fresh attestation record, and the fake `gh` reads the asset argument, as
+    suites ran. `support/child-guard.mjs` is loaded first (`--import`). The child returns its record on file descriptor 3, under the same deadline and a 32 MiB bound; an
+    unhandled rejection or uncaught exception at any time before exit, even after the record (which the suite's
+    runner reported), withholds the guard's completion marker, and the case fails. Snapshots hash each file with
+    `node:crypto` and, as the suite did, with the product's `sha256`: both must match. The CLI diagnostics are
+    collected and joined as the suite's assertion message did. I-16 shares one revocations file across its runs, as the suite did. Each `upgrade()` call gets a fresh attestation record, and the fake `gh` reads the asset argument, as
     in the suite. The I-17 restored lock is copied as read and again after the product's validator had it; both
     must be the expected lock;
   * a projection such as "the kind of each finding" keeps what the case's `some()` or `sort()` compared (I-09 keeps

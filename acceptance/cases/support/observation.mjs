@@ -42,8 +42,24 @@ export function list(value) {
   }
   return out;
 }
-/** The property a case's some() compared, read once per element: a string, or null for anything else. */
-export const field = (k) => (x) => { const v = x[k]; return typeof v === "string" ? v : null; };
+/**
+ * The property a case's some() compared, per element, read from its descriptor: a string, or null for anything else.
+ * The element must be an object that is not a proxy, and the property an own data property (or absent from a plain
+ * object): a getter, which could change what the case saw elsewhere, is never run, and fails the case instead
+ * (Codex review of M2, round 3).
+ */
+export const field = (k) => (x) => {
+  const bad = () => new TypeError(`the product returned an element whose ${k} is not a data property`);
+  if (x === null || typeof x !== "object" || types.isProxy(x)) throw bad();
+  const d = Object.getOwnPropertyDescriptor(x, k);
+  if (d === undefined) {
+    const proto = Object.getPrototypeOf(x);
+    if (proto !== Object.prototype && proto !== null) throw bad();
+    return null;
+  }
+  if (!Object.hasOwn(d, "value")) throw bad();
+  return typeof d.value === "string" ? d.value : null;
+};
 
 const notPlain = () => new TypeError("the product returned a value that is not plain JSON data");
 /**
@@ -135,34 +151,31 @@ export async function observeAll(observations) {
 
 /**
  * Runs one export of an observer module in a child process with a time limit, as the in-process cases ran their pinned
- * node:test suites (I-16 to I-18): the same process boundary and the same limit. The child writes its record to its
- * file descriptor 3, a pipe this call reads under the same deadline and size bound (32 MiB) as its stdout and stderr,
- * which are discarded as the suite's diagnostics were. A child that fails, is killed, times out, exceeds the bound or
- * writes no record fails the case. The record is product-process data like any observation, copied by observeAll.
+ * node:test suites (I-16 to I-18): the same process boundary and the same limit. support/child-guard.mjs is loaded
+ * first (--import), before the module and the product. The child writes its record to its file descriptor 3, a pipe
+ * this call reads under the same deadline and size bound (32 MiB) as its stdout and stderr, which are discarded as the
+ * suite's diagnostics were; the guard appends its completion marker on a clean exit. A child that fails, is killed,
+ * times out, exceeds the bound, has a lifecycle failure (an unhandled rejection or uncaught exception at any time,
+ * which the suite's runner reported) or writes no record fails the case. The record is product-process data like any
+ * observation, copied by observeAll.
  */
+const CHILD_GUARD = new URL("./child-guard.mjs", import.meta.url).href;
+const CHILD_COMPLETE = "\nai-native-observation-child-complete\n";
 export function inChild(moduleUrl, name, timeoutMs) {
-  const r = spawnSync(process.execPath, [fileURLToPath(moduleUrl), name], { encoding: "utf8", timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: 32 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe", "pipe"] });
+  const r = spawnSync(process.execPath, ["--import", CHILD_GUARD, fileURLToPath(moduleUrl), name], { encoding: "utf8", timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: 32 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe", "pipe"] });
   if (r.error || r.signal || r.status !== 0) throw new Error(`the ${name} observation did not finish (exit ${r.status}${r.signal ? `, ${r.signal}` : ""}${r.error ? ", spawn error or output bound" : ""})`);
   const text = r.output?.[3];
-  if (typeof text !== "string" || text === "") throw new Error(`the ${name} observation wrote no record`);
-  return JSON.parse(text);
+  if (typeof text !== "string" || !text.endsWith(CHILD_COMPLETE)) throw new Error(`the ${name} observation did not complete cleanly (a lifecycle failure, or no completion)`);
+  const body = text.slice(0, -CHILD_COMPLETE.length);
+  if (body === "") throw new Error(`the ${name} observation wrote no record`);
+  return JSON.parse(body);
 }
-/**
- * The entry of a module inChild runs: argv [export name]; writes record(await export()) to fd 3. An unhandled
- * rejection or uncaught exception while it runs, which the old suite's node:test runner reported as a failure, means
- * no record (whatever listener the product adds): the case fails.
- */
+/** The entry of a module inChild runs: argv [export name]; writes record(await export()) to fd 3, once. */
 export async function childMain(meta, exported) {
   if (!process.argv[1] || resolve(fileURLToPath(meta.url)) !== resolve(process.argv[1])) return;
   const [name] = process.argv.slice(2);
   if (!Object.hasOwn(exported, name)) throw new Error(`no observation ${name}`);
-  let lifecycleFailure = false;
-  process.on("unhandledRejection", () => { lifecycleFailure = true; });
-  process.on("uncaughtExceptionMonitor", () => { lifecycleFailure = true; });
-  const result = record(await exported[name]());
-  await new Promise((done) => setImmediate(done));
-  if (lifecycleFailure) { process.exitCode = 1; return; }
-  writeSync(3, JSON.stringify(result));
+  writeSync(3, JSON.stringify(record(await exported[name]())));
 }
 
 /** The observer's whole stdout: one canonical JSON line. Nothing else may be written there. */
