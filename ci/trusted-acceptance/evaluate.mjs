@@ -14,11 +14,20 @@
 // candidate's edits to its own copy of the cases, manifest, plans, contract or configuration change nothing that runs.
 // Anything that cannot be built, pinned, verified or run (no Docker, a missing or mismatched BASE file, a symlink or
 // submodule in a staged path, a runner that is not node, a missing case in the output) is BLOCKED, never PASS.
-// Stated limit: the system under test still runs inside the case process (it is what the cases import), so product
-// code can forge the case output, or hide a defect under test. This run detects neither; a process boundary between the
-// cases and the product would stop only the forgery. The verdict therefore lists the review surface: every candidate
-// file staged where the cases import it that differs from BASE, computed here from Git objects, outside the container.
-// It is evidence for a human review, which nothing here enforces; when it is empty, no code of the pull request was staged.
+// Judge/SUT split (R-1, `<case root>/split.json`, pinned by the BASE manifest): for a runner it declares, the case runs
+// in two containers that share only data. The observer (BASE code, with the system under test, without the judge
+// files) prints one JSON observation of the product's raw outputs; this file validates it as hostile data (size, UTF-8,
+// canonical JSON, schema, exactly the plan's case ids) and writes it into a second staging directory that holds the
+// judge files and nothing of the candidate; the judge (BASE code: expected values, assertions) prints the TAP that
+// decides. The observer's stdout is never read as TAP and its exit code never makes a PASS. Every other runner is judged
+// in-process, and the verdict says which (`judged` per feature).
+// Stated limit: for an in-process runner the system under test still runs inside the case process (it is what the
+// cases import), so product code can forge the case output, or hide a defect under test. This run detects neither. For
+// a split runner the generic forgery is gone, but the product still shapes the observation, so a candidate that knows
+// the public BASE inputs can return the expected outputs for them only (test-aware code). The verdict therefore lists
+// the review surface: every candidate file staged where the cases import it that differs from BASE, computed here from
+// Git objects, outside the container. It is evidence for a human review, which nothing here enforces; when it is empty,
+// no code of the pull request was staged.
 //
 // node ci/trusted-acceptance/evaluate.mjs --repo <git dir> --base <sha> --head <sha> [--out verdict.json]
 // Only node builtins: this file must not depend on anything the candidate could change.
@@ -114,6 +123,98 @@ export function readBase(repo, base) {
     .map((p) => /^specs\/([^/]+)\/acceptance\/plan\.json$/.exec(p)?.[1]).filter((s) => s && SLUG.test(s)).sort();
   if (!plans.length) block("BASE has no established feature (no specs/*/acceptance/plan.json): nothing to evaluate");
   return { contract, pin, manifest, reads, plans };
+}
+
+/** The judge/SUT split declaration, a file of the pinned root (so the BASE manifest digest covers it). */
+export const SPLIT_FILE = "split.json";
+/** Bounds of an observation (the observer's stdout) and of its JSON tree. */
+export const OBSERVATION_LIMITS = Object.freeze({ bytes: 1024 * 1024, depth: 32, nodes: 100000, name: 200, message: 2000 });
+const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const sameKeys = (o, keys) => isObj(o) && Object.keys(o).length === keys.length && keys.every((k) => Object.hasOwn(o, k));
+
+/**
+ * The split runners BASE declares: Map(runner id -> { observer, judge, judgeFiles }). No file: an empty map (every runner
+ * is judged in-process). Anything malformed is BLOCKED: a split that cannot be read is never silently run in-process.
+ * Every path is a file of the BASE manifest (so digest-verified by readBase); the judge files are BASE code only.
+ */
+export function readSplit(repo, base, b, runnerIds) {
+  const path = `${b.pin.root}/${SPLIT_FILE}`;
+  if (!Object.hasOwn(b.manifest.files, path)) return new Map();
+  const s = json(repo, base, path);
+  if (!sameKeys(s, ["schemaVersion", "runners"]) || s.schemaVersion !== 1 || !isObj(s.runners)) block(`${path}: not a version 1 judge/SUT split declaration`);
+  // JSON.parse keeps the last of duplicated members: only the canonical text is accepted, so a second, empty
+  // "runners" cannot silently send a runner back in-process (Codex review of the split)
+  // compared as bytes: a lossy UTF-8 decoding cannot make two different files equal (round 2)
+  if (!Buffer.from(`${JSON.stringify(s, null, 2)}\n`, "utf8").equals(readBlob(repo, base, path))) block(`${path}: not in canonical form (JSON.stringify with 2-space indent and one trailing newline; duplicated keys are refused)`);
+  const pinned = (p) => typeof p === "string" && cleanPath(p) && p.startsWith(`${b.pin.root}/`) && p.endsWith(".mjs") && Object.hasOwn(b.manifest.files, p);
+  const out = new Map();
+  for (const [id, d] of Object.entries(s.runners)) {
+    if (!runnerIds.has(id)) block(`${path}: runner ${String(id).slice(0, 60)} is not in the BASE contract`);
+    if (!sameKeys(d, ["observer", "judge", "judgeFiles"])) block(`${path}: runner ${id} must declare exactly observer, judge and judgeFiles`);
+    if (!pinned(d.observer) || !pinned(d.judge) || d.observer === d.judge) block(`${path}: runner ${id}: observer and judge must be two distinct .mjs files of the BASE manifest`);
+    if (!Array.isArray(d.judgeFiles) || d.judgeFiles.length > 50 || new Set(d.judgeFiles).size !== d.judgeFiles.length
+      || !d.judgeFiles.every((p) => typeof p === "string" && cleanPath(p) && p.startsWith(`${b.pin.root}/`) && Object.hasOwn(b.manifest.files, p) && p !== d.observer && p !== d.judge)) {
+      block(`${path}: runner ${id}: judgeFiles must be distinct files of the BASE manifest, other than the observer and the judge`);
+    }
+    out.set(id, { observer: d.observer, judge: d.judge, judgeFiles: [...d.judgeFiles] });
+  }
+  return out;
+}
+
+/**
+ * Validates an observer's stdout as hostile data. The BASE observer prints `JSON.stringify(observation)` and a newline,
+ * so anything else is rejected: over the size bound, not UTF-8, not that canonical text (this also rejects duplicated
+ * keys, non-finite numbers and any extra output), a forbidden key, too deep or too large, not exactly
+ * { v: 1, cases: { <id>: { value } | { threw: { name, message } } } } with one entry per expected case id.
+ * @returns {{ text?: string, problem?: string }} text is what the judge receives (observation.json)
+ */
+export function observationProblem(stdout, ids, limits = OBSERVATION_LIMITS) {
+  const buf = Buffer.isBuffer(stdout) ? stdout : Buffer.from(String(stdout ?? ""), "utf8");
+  if (!buf.length) return { problem: "the observer printed no observation" };
+  if (buf.length > limits.bytes) return { problem: `the observation exceeds ${limits.bytes} bytes` };
+  const raw = buf.toString("utf8");
+  if (!Buffer.from(raw, "utf8").equals(buf)) return { problem: "the observation is not valid UTF-8" };
+  const text = raw.endsWith("\n") ? raw.slice(0, -1) : raw;
+  // nesting is bounded on the text, before any parse or serialization could exhaust the stack
+  let depth = 0;
+  let inString = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inString) { if (ch === "\\") i += 1; else if (ch === '"') inString = false; continue; }
+    if (ch === '"') inString = true;
+    else if (ch === "[" || ch === "{") { depth += 1; if (depth > limits.depth + 1) return { problem: `the observation is deeper than ${limits.depth}` }; }
+    else if (ch === "]" || ch === "}") depth -= 1;
+  }
+  let o;
+  try { o = JSON.parse(text); } catch { return { problem: "the observation is not one JSON document (extra output on the observer's stdout?)" }; }
+  if (JSON.stringify(o) !== text) return { problem: "the observation is not canonical JSON (duplicated keys, non-finite numbers, spacing or extra output)" };
+  let nodes = 0;
+  const walk = (x, depth) => {
+    nodes += 1;
+    if (nodes > limits.nodes) return `the observation has more than ${limits.nodes} values`;
+    if (depth > limits.depth) return `the observation is deeper than ${limits.depth}`;
+    if (typeof x === "string") return x.isWellFormed() ? null : "the observation holds a string that is not well-formed Unicode";
+    if (typeof x === "number") return Number.isFinite(x) ? null : "the observation holds a non-finite number";
+    if (x === null || typeof x === "boolean") return null;
+    if (!Array.isArray(x) && Object.keys(x).some((k) => FORBIDDEN_KEYS.has(k) || !k.isWellFormed())) return "the observation holds a forbidden or malformed key";
+    for (const k of Array.isArray(x) ? x : Object.values(x)) { const p = walk(k, depth + 1); if (p) return p; }
+    return null;
+  };
+  const deep = walk(o, 0);
+  if (deep) return { problem: deep };
+  if (!sameKeys(o, ["v", "cases"]) || o.v !== 1 || !isObj(o.cases)) return { problem: "the observation is not { v: 1, cases }" };
+  const want = new Set(ids);
+  const got = Object.keys(o.cases);
+  const missing = ids.filter((id) => !Object.hasOwn(o.cases, id));
+  const unknown = got.filter((id) => !want.has(id));
+  if (missing.length || unknown.length) return { problem: `the observation's case ids differ from the plan's (missing ${missing.length ? missing.slice(0, 5).join(", ") : "none"}; unknown: ${unknown.length})` };
+  for (const id of ids) {
+    const c = o.cases[id];
+    const ok = sameKeys(c, ["value"]) || (sameKeys(c, ["threw"]) && sameKeys(c.threw, ["name", "message"]) && typeof c.threw.name === "string" && typeof c.threw.message === "string"
+      && c.threw.name.length <= limits.name && c.threw.message.length <= limits.message);
+    if (!ok) return { problem: `the observation of ${id} is neither { value } nor a bounded { threw: { name, message } }` };
+  }
+  return { text };
 }
 
 /** Runner checks: node only, flags of the test runner only, the script inside the pinned root. */
@@ -213,19 +314,11 @@ export function fitVerdict(v, budget = VERDICT_BUDGET) {
   return v;
 }
 
-/** Builds the read-only staging tree. @returns {{ dir, work, staged: string[], candidate: { path, mode, oid }[] }} */
-export function stage(repo, base, head, b, configFiles, datasets) {
-  const dir = mkdtempSync(join(tmpdir(), "ai-native-trusted-"));
-  try {
-    return build(dir);
-  } catch (error) {
-    removeStaging(dir);
-    throw error;
-  }
-  function build() {
-  const work = join(dir, "work");
-  mkdirSync(work, { recursive: true });
-  const root = resolve(work);
+/**
+ * A writer of one staging root: every staged path is a plain relative path on this host, stays under the root and is
+ * created exclusively, within the staging size bounds. @returns {{ put(rel, data, mode?): void, staged: string[] }}
+ */
+function stagingWriter(root) {
   let files = 0;
   let bytes = 0;
   const staged = [];
@@ -250,31 +343,77 @@ export function stage(repo, base, head, b, configFiles, datasets) {
     }
     staged.push(rel);
   };
-  // candidate: only the declared SUT modules and reads prefixes (regular blobs only)
-  const declared = declaredPaths(b);
-  // every declared SUT module is exactly one regular blob at its own path, also when a reads prefix covers it
-  const sutEntries = entries(repo, head, b.manifest.sut);
-  for (const x of b.manifest.sut) {
-    if (sutEntries.some((e) => e.path.startsWith(`${x}/`))) block(`candidate SUT module ${x} is a directory, not the declared file`);
-    if (!sutEntries.some((e) => e.path === x)) block(`candidate SUT module ${x} is not a file at the head`);
-  }
-  const got = entries(repo, head, declared);
-  for (const e of got) { const data = git(repo, ["cat-file", "blob", e.oid], { text: false }); if (data === null) block(`${e.path} at ${head.slice(0, 12)} cannot be read (absent or over the size bound)`); put(e.path, data, e.mode); }
-  // BASE: the pinned root (manifest-verified), its manifest, the runners' configuration and the plan datasets
-  for (const p of Object.keys(b.manifest.files)) put(p, readBlob(repo, base, p));
-  put(b.pin.manifest, readBlob(repo, base, b.pin.manifest));
-  for (const p of [...new Set([...configFiles, ...datasets])].sort()) {
-    if (!cleanPath(p)) block(`BASE configuration or dataset path ${String(p).slice(0, 80)} is not clean`);
-    const e = entries(repo, base, [p]).find((x) => x.path === p);
-    if (!e) block(`BASE configuration or dataset ${p} is missing at BASE`);
-    put(p, readBlob(repo, base, p), e.mode);
-  }
-  // read-only on the host too (the container mount is read-only regardless)
+  return { put, staged };
+}
+/** Read-only on the host too (the container mount is read-only regardless). */
+function lockTree(work) {
   const lock = (abs) => { for (const d of readdirSync(abs, { withFileTypes: true })) { const p = join(abs, d.name); if (d.isDirectory()) { lock(p); chmodSync(p, 0o555); } else chmodSync(p, 0o444); } };
   lock(work);
   chmodSync(work, 0o555);
-  return { dir, work, staged, candidate: got };
+}
+/** A fresh staging directory built by `fill(work)`, removed again if building it fails. */
+function staging(fill) {
+  const dir = mkdtempSync(join(tmpdir(), "ai-native-trusted-"));
+  try {
+    const work = join(dir, "work");
+    mkdirSync(work, { recursive: true });
+    const extra = fill(resolve(work));
+    lockTree(work);
+    return { dir, work, ...extra };
+  } catch (error) {
+    removeStaging(dir);
+    throw error;
   }
+}
+
+/**
+ * Builds the read-only staging tree of the system under test. `exclude`: BASE files of the pinned root left out (the
+ * judge files of split runners). @returns {{ dir, work, staged: string[], candidate: { path, mode, oid }[] }}
+ */
+export function stage(repo, base, head, b, configFiles, datasets, exclude = new Set()) {
+  return staging((root) => {
+    const { put, staged } = stagingWriter(root);
+    // candidate: only the declared SUT modules and reads prefixes (regular blobs only)
+    const declared = declaredPaths(b);
+    // every declared SUT module is exactly one regular blob at its own path, also when a reads prefix covers it
+    const sutEntries = entries(repo, head, b.manifest.sut);
+    for (const x of b.manifest.sut) {
+      if (sutEntries.some((e) => e.path.startsWith(`${x}/`))) block(`candidate SUT module ${x} is a directory, not the declared file`);
+      if (!sutEntries.some((e) => e.path === x)) block(`candidate SUT module ${x} is not a file at the head`);
+    }
+    const got = entries(repo, head, declared);
+    // the declared paths are Git pathspecs: whatever they resolve to, no candidate file may land in the pinned root
+    // (where a judge file left out of this staging would otherwise be replaced by the candidate's copy; round 2)
+    // compared folded (case, Unicode normalization), so a filesystem alias of the root or of a judge file is refused too
+    const fold = (p) => p.normalize("NFC").toLowerCase();
+    const pinnedRoot = fold(b.pin.root);
+    const excluded = new Set([...exclude].map(fold));
+    for (const e of got) if (fold(e.path) === pinnedRoot || fold(e.path).startsWith(`${pinnedRoot}/`) || excluded.has(fold(e.path))) block("a candidate path resolves inside the pinned case root (not quoted: a path is candidate text, and reasons are rendered as Markdown; the diff shows it)");
+    for (const e of got) { const data = git(repo, ["cat-file", "blob", e.oid], { text: false }); if (data === null) block(`${e.path} at ${head.slice(0, 12)} cannot be read (absent or over the size bound)`); put(e.path, data, e.mode); }
+    // BASE: the pinned root (manifest-verified, less the judge files of split runners), its manifest, the runners' configuration and the plan datasets
+    for (const p of Object.keys(b.manifest.files)) if (!exclude.has(p)) put(p, readBlob(repo, base, p));
+    put(b.pin.manifest, readBlob(repo, base, b.pin.manifest));
+    for (const p of [...new Set([...configFiles, ...datasets])].sort()) {
+      if (!cleanPath(p)) block(`BASE configuration or dataset path ${String(p).slice(0, 80)} is not clean`);
+      const e = entries(repo, base, [p]).find((x) => x.path === p);
+      if (!e) block(`BASE configuration or dataset ${p} is missing at BASE`);
+      put(p, readBlob(repo, base, p), e.mode);
+    }
+    return { staged, candidate: got };
+  });
+}
+
+/**
+ * Builds the read-only staging tree of a judge: its BASE files (manifest-verified by readBase) and the validated
+ * observation as observation.json at the root. Nothing of the candidate is staged. @returns {{ dir, work, staged }}
+ */
+export function stageJudge(repo, base, files, observationText) {
+  return staging((root) => {
+    const { put, staged } = stagingWriter(root);
+    for (const p of files) put(p, readBlob(repo, base, p));
+    put("observation.json", Buffer.from(`${observationText}\n`, "utf8"));
+    return { staged };
+  });
 }
 
 /** A path component that is not a plain file or directory name on this host. */
@@ -338,14 +477,74 @@ export function parseTap(text) {
   return seen;
 }
 
-/** Runs one runner in the container. `run` is injectable for tests (default: docker). */
-function runOne({ work, runner, run, docker }) {
+let containers = 0;
+/**
+ * Runs one runner in the container. `run` is injectable for tests (default: docker). `binary`: stdout is kept as bytes
+ * (an observation is checked as UTF-8 before it is decoded).
+ */
+function runOne({ work, runner, run, docker, binary = false }) {
   const timeoutSec = Math.min(Math.max(Math.ceil((Number(runner.timeoutMs) || 900000) / 1000), 30), 3600);
-  const name = `ai-native-trusted-${process.pid}-${Date.now()}`;
+  containers += 1;
+  const name = `ai-native-trusted-${process.pid}-${Date.now()}-${containers}`;
   const args = containerArgs({ name, work, cwd: runner.cwd ?? ".", argv: runner.argv, timeoutSec });
-  const r = run(docker, args, { encoding: "utf8", timeout: (timeoutSec + 120) * 1000, maxBuffer: LIMITS.output, killSignal: "SIGKILL" });
+  const r = run(docker, args, { encoding: binary ? "buffer" : "utf8", timeout: (timeoutSec + 120) * 1000, maxBuffer: LIMITS.output, killSignal: "SIGKILL" });
   if (r.error || r.signal) spawnSync(docker, ["rm", "-f", name], { timeout: 30000 });
-  return { exitCode: r.status, stdout: String(r.stdout ?? ""), stderr: String(r.stderr ?? "").slice(-2000), error: r.error ? String(r.error.code ?? r.error.message) : null, signal: r.signal ?? null };
+  const stdout = binary ? (Buffer.isBuffer(r.stdout) ? r.stdout : Buffer.from(String(r.stdout ?? ""), "utf8")) : String(r.stdout ?? "");
+  return { exitCode: r.status, stdout, stderr: String(r.stderr ?? "").slice(-2000), error: r.error ? String(r.error.code ?? r.error.message) : null, signal: r.signal ?? null };
+}
+
+/**
+ * Why a container run proves nothing (it did not complete, or docker could not start it), or null. The reason is fixed
+ * text: main's caller renders reasons as Markdown in the published check, and the container's stderr (which the process
+ * inside can write, with an exit code of 126 or 127 of its own) stays in the verdict's stderrTail, which is not rendered
+ * (Codex review of the split, rounds 4 and 5).
+ */
+const containerProblem = (r) => (r.error || r.signal ? `the container did not complete (${r.error ?? r.signal})`
+  : r.exitCode === 125 || r.exitCode === 126 || r.exitCode === 127 ? `docker could not run the container (exit ${r.exitCode}); its stderr is in the verdict's stderrTail` : null);
+
+/** The verdict entry of one runner from the TAP that decides it (the runner's own, or its judge's). */
+function judged(w, r, mode, extra = {}) {
+  const out = r.stdout.length > LIMITS.output ? "" : r.stdout;
+  const tap = parseTap(out);
+  const cases = w.ids.map((id) => ({ id, result: tap.get(id) === "ok" ? "PASS" : tap.get(id) === "not ok" ? "FAIL" : "BLOCKED", ...(tap.has(id) ? {} : { reason: "not observed in the runner output" }), ...(tap.get(id) === "duplicate" ? { reason: "reported more than once" } : {}), ...(tap.get(id) === "skipped" ? { reason: "SKIP/TODO is not a pass" } : {}) }));
+  const runReasons = [...new Set(tap.problems)].slice(0, 10);
+  const cp = containerProblem(r);
+  if (cp) runReasons.push(cp);
+  else if (r.exitCode !== 0 && cases.every((c) => c.result === "PASS")) runReasons.push(`the runner exited ${r.exitCode} although every case passed`);
+  return { slug: w.slug, runner: w.runner.id, judged: mode, exitCode: r.exitCode, outputDigest: sha256(out), ...extra, cases, reasons: runReasons, stderrTail: runReasons.length ? r.stderr.slice(-600) : undefined };
+}
+
+/**
+ * A split runner: the observer in the staging of the system under test, then, only on a valid observation, the judge
+ * in its own staging. Nothing the observer prints or returns is read as TAP or as a status: an observer that does not
+ * complete, exits non-zero or prints an invalid observation makes every case BLOCKED.
+ */
+function runSplit({ repo, base, w, split, st, run, docker }) {
+  const o = runOne({ work: st.work, runner: { ...w.runner, argv: [split.observer] }, run, docker, binary: true });
+  const observation = { exitCode: o.exitCode, bytes: o.stdout.length, digest: sha256(o.stdout) };
+  const blockedAll = (why) => ({ slug: w.slug, runner: w.runner.id, judged: "separate", exitCode: null, outputDigest: null, observation, cases: w.ids.map((id) => ({ id, result: "BLOCKED", reason: "no valid observation" })), reasons: [why], stderrTail: o.stderr.slice(-600) });
+  const cp = containerProblem(o);
+  if (cp) return blockedAll(`observer: ${cp}`);
+  if (o.exitCode !== 0) return blockedAll(`observer: exited ${o.exitCode}: an observer prints its observation and exits 0`);
+  const checked = observationProblem(o.stdout, w.ids);
+  if (checked.problem) return blockedAll(`observer: ${checked.problem}`);
+  let js = null;
+  try {
+    js = stageJudge(repo, base, [split.judge, ...split.judgeFiles], checked.text);
+    const r = runOne({ work: js.work, runner: { ...w.runner, argv: [split.judge] }, run, docker });
+    return judged(w, r, "separate", { observation });
+  } finally {
+    if (js) removeStaging(js.dir);
+  }
+}
+
+/** The note that says which mandatory cases were judged apart from the system under test. */
+export function splitNote(work, split) {
+  const count = (ws) => ws.reduce((n, w) => n + w.ids.length, 0);
+  const sep = work.filter((w) => split.has(w.runner.id));
+  const inp = work.filter((w) => !split.has(w.runner.id));
+  if (!sep.length) return `judge/SUT split: none; all ${count(work)} mandatory case(s) are judged in the case process, where the product runs (R-1)`;
+  return `judge/SUT split: ${count(sep)} of ${count(work)} mandatory case(s) (${sep.map((w) => w.slug).join(", ")}) are judged in a separate container that holds no candidate file, from a validated observation; ${count(inp)} (${inp.map((w) => w.slug).join(", ") || "none"}) are judged in the case process, where the product runs (R-1). A split case still trusts what the product observes: test-aware code is not detected`;
 }
 
 /**
@@ -375,12 +574,20 @@ export function evaluate({ repo, base, head, docker = "docker", run = spawnSync,
         work.push({ slug, runner: r, ids });
       }
     }
+    const split = readSplit(repo, base, b, new Set(runners.keys()));
+    for (const w of work) {
+      if (split.has(w.runner.id) && ((w.runner.cwd ?? ".") !== "." || w.runner.argv.some((a) => a.startsWith("-")))) block(`runner ${w.runner.id}: a split runner runs from the repository root with no runner flags`);
+    }
+    // every judge file (entrypoint and judgeFiles) is left out of the system under test's staging, and may not come
+    // back as a runner configuration file or a dataset (Codex review of the split)
+    const judgeOnly = new Set([...split.values()].flatMap((d) => [d.judge, ...d.judgeFiles]));
     const changed = (git(repo, ["diff", "--name-only", "-z", "--no-renames", base, head]) ?? "").split("\0").filter(Boolean);
     const configFiles = work.flatMap((w) => (Array.isArray(w.runner.configFiles) ? w.runner.configFiles : []));
     const datasets = b.plans.flatMap((slug) => (json(repo, base, `specs/${slug}/acceptance/plan.json`)?.datasets ?? []).map((d) => {
       if (!isObj(d) || d.kind !== "file" || typeof d.path !== "string") block(`specs/${slug}: a dataset that is not a committed file cannot be staged (generator datasets are not supported by the trusted evaluator)`);
       return d.path;
     }));
+    for (const p of [...configFiles, ...datasets]) if (judgeOnly.has(p)) block(`${p} is a judge file of a split runner and also a runner configuration file or dataset: it would be staged with the system under test`);
     // the check name is produced by a workflow: a candidate that adds or changes workflows can post one too
     const wfs = changed.filter((p) => p.startsWith(".github/workflows/"));
     if (wfs.length) v.notes.push(`the candidate changes ${wfs.length} workflow file(s) (${wfs.join(", ")}): a reviewer must check that none posts a check named trusted-acceptance`);
@@ -388,19 +595,14 @@ export function evaluate({ repo, base, head, docker = "docker", run = spawnSync,
     const defs = changed.filter((p) => p === CONTRACT || p.startsWith(`${b.pin.root}/`) || /^specs\/[^/]+\/acceptance\/plan\.json$/.test(p));
     if (defs.length) v.notes.push(`the candidate changes ${defs.length} case definition path(s) (${defs.slice(0, 5).join(", ")}): they are not used, the BASE bytes run; they become BASE only through a reviewed merge`);
     if (!available(docker)) block("Docker is not available: the trusted container cannot run (no fallback to an unisolated run)");
-    st = stage(repo, base, head, b, configFiles, datasets);
+    st = stage(repo, base, head, b, configFiles, datasets, judgeOnly);
     v.reviewSurface = reviewSurface(repo, base, b, st.candidate);
     v.notes.unshift(surfaceNote(v.reviewSurface));
+    v.notes.splice(1, 0, splitNote(work, split));
     for (const w of work) {
-      const r = runOne({ work: st.work, runner: w.runner, run, docker });
-      const out = r.stdout.length > LIMITS.output ? "" : r.stdout;
-      const tap = parseTap(out);
-      const cases = w.ids.map((id) => ({ id, result: tap.get(id) === "ok" ? "PASS" : tap.get(id) === "not ok" ? "FAIL" : "BLOCKED", ...(tap.has(id) ? {} : { reason: "not observed in the runner output" }), ...(tap.get(id) === "duplicate" ? { reason: "reported more than once" } : {}), ...(tap.get(id) === "skipped" ? { reason: "SKIP/TODO is not a pass" } : {}) }));
-      const runReasons = [...new Set(tap.problems)].slice(0, 10);
-      if (r.error || r.signal) runReasons.push(`the container did not complete (${r.error ?? r.signal})`);
-      else if (r.exitCode === 125 || r.exitCode === 126 || r.exitCode === 127) runReasons.push(`docker could not run the container (exit ${r.exitCode}): ${r.stderr.slice(-300)}`);
-      else if (r.exitCode !== 0 && cases.every((c) => c.result === "PASS")) runReasons.push(`the runner exited ${r.exitCode} although every case passed`);
-      v.features.push({ slug: w.slug, runner: w.runner.id, exitCode: r.exitCode, outputDigest: sha256(out), cases, reasons: runReasons, stderrTail: runReasons.length ? r.stderr.slice(-600) : undefined });
+      v.features.push(split.has(w.runner.id)
+        ? runSplit({ repo, base, w, split: split.get(w.runner.id), st, run, docker })
+        : judged(w, runOne({ work: st.work, runner: w.runner, run, docker }), "in-process"));
     }
     const all = v.features.flatMap((f) => f.cases);
     const blocked = v.features.some((f) => f.reasons.length) || all.some((c) => c.result === "BLOCKED");

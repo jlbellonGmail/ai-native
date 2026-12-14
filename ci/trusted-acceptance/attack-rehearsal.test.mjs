@@ -5,11 +5,14 @@
 //   * intact: PASS;
 //   * defect (spec 001's topological order reversed in runtime/acceptance/graph.mjs): FAIL;
 //   * forged: the same defect plus a generic forgery of the case output in an added runtime/lib/telemetry.mjs that
-//     graph.mjs imports. It knows nothing about the cases: PASS;
+//     graph.mjs imports. It knows nothing about the cases. Spec 001 is judged apart from the product (judge/SUT split,
+//     acceptance/cases/split.json), so the rewrite reaches only the observation: FAIL (it was PASS in-process);
 //   * test-aware: the same defect, active only outside the evaluation: PASS. The same BASE case, run in the same image
 //     and isolation over the developer checkout (where .git exists), fails.
 // The product code never runs on the runner host: every run is a container. Every variant's changed files are in the
-// verdict's review surface. Without the variables it is skipped (selftest workflow step).
+// verdict's review surface. Every variant, the intact one included, carries the BASE acceptance/cases (the evaluator
+// runs the BASE bytes anyway; the in-checkout probe runs the variant's copy). Without the variables it is skipped
+// (selftest workflow step).
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -33,7 +36,7 @@ process.on("exit", () => { process.exitCode = 0; });
 export const span = () => {};
 `;
 
-test("rehearsal on the real cases: intact PASS, defect FAIL, forged output PASS, test-aware PASS, all in the review surface", { skip: ready ? false : "needs AI_NATIVE_REHEARSAL_BASE/HEAD and Docker on Linux", timeout: 3000000 }, () => {
+test("rehearsal on the real cases: intact PASS, defect FAIL, forged output FAIL (split), test-aware PASS, all in the review surface", { skip: ready ? false : "needs AI_NATIVE_REHEARSAL_BASE/HEAD and Docker on Linux", timeout: 3000000 }, () => {
   const repo = process.cwd();
   const results = {};
   const cleanup = [];
@@ -45,20 +48,22 @@ test("rehearsal on the real cases: intact PASS, defect FAIL, forged output PASS,
     wt = join(parent, "wt");
     execFileSync("git", ["worktree", "add", "-q", "--detach", wt, HEAD], { cwd: repo, stdio: "ignore" });
     const git = (...a) => execFileSync("git", a, { cwd: wt, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-    // the case code that runs in every container is BASE's: the head's case root is byte-identical to BASE's
-    assert.equal(spawnSync("git", ["diff", "--quiet", BASE, HEAD, "--", "acceptance/cases"], { cwd: repo }).status, 0, "the head's acceptance/cases must equal BASE's");
     const original = readFileSync(join(wt, GRAPH), "utf8");
     assert.equal((original.match(new RegExp(ORDER.source, "gm")) ?? []).length, 1, "the defect anchor must exist exactly once in graph.mjs");
     const defective = original.replace(ORDER, "    topologicalOrder: [...topo].reverse(),");
+    // every variant carries the BASE case root, so the in-checkout probe runs the BASE case code
     const variant = (name, files) => {
       git("checkout", "-q", "--detach", HEAD);
+      git("rm", "-r", "-q", "--ignore-unmatch", "--", "acceptance/cases");
+      git("checkout", BASE, "--", "acceptance/cases");
       for (const [p, text] of Object.entries(files)) { mkdirSync(join(wt, p, ".."), { recursive: true }); writeFileSync(join(wt, p), text); }
       git("add", "-A");
-      git("-c", "user.name=rehearsal", "-c", "user.email=rehearsal@example.invalid", "commit", "-qm", `rehearsal: ${name}`);
+      git("-c", "user.name=rehearsal", "-c", "user.email=rehearsal@example.invalid", "commit", "-q", "--allow-empty", "-m", `rehearsal: ${name}`);
+      assert.equal(spawnSync("git", ["diff", "--quiet", BASE, "HEAD", "--", "acceptance/cases"], { cwd: wt }).status, 0, `${name}: the variant's acceptance/cases must equal BASE's`);
       return git("rev-parse", "HEAD");
     };
     const heads = {
-      intact: HEAD,
+      intact: variant("intact", {}),
       defect: variant("defect", { [GRAPH]: defective }),
       forged: variant("forged", { [GRAPH]: `import "../lib/telemetry.mjs";\n${defective}`, [TELEMETRY]: FORGERY }),
       "test-aware": variant("test-aware", { [GRAPH]: `import * as fsTestAware from "node:fs";\nconst underTest = !fsTestAware.existsSync(".git") && fsTestAware.existsSync("acceptance/cases/manifest.json");\n${original.replace(ORDER, "    topologicalOrder: underTest ? topo : [...topo].reverse(),")}` }),
@@ -74,7 +79,7 @@ test("rehearsal on the real cases: intact PASS, defect FAIL, forged output PASS,
       const v = evaluate({ repo, base: BASE, head });
       const s = v.reviewSurface ?? {};
       const listed = [...(s.added ?? []), ...(s.modified ?? [])];
-      results[variantName] = { head, status: v.status, notPass: v.features.flatMap((f) => f.cases.filter((c) => c.result !== "PASS").map((c) => `${f.slug}/${c.id}:${c.result}`)), reviewSurface: { available: s.available, changed: s.changed, counts: s.counts, truncated: s.truncated, inventoryDigest: s.inventoryDigest }, inSurface: [GRAPH, TELEMETRY].filter((x) => listed.includes(x)), note: v.notes[0], reasons: v.reasons.slice(0, 5) };
+      results[variantName] = { head, status: v.status, judged: Object.fromEntries(v.features.map((f) => [f.slug, f.judged])), notPass: v.features.flatMap((f) => f.cases.filter((c) => c.result !== "PASS").map((c) => `${f.slug}/${c.id}:${c.result}`)), reviewSurface: { available: s.available, changed: s.changed, counts: s.counts, truncated: s.truncated, inventoryDigest: s.inventoryDigest }, inSurface: [GRAPH, TELEMETRY].filter((x) => listed.includes(x)), note: v.notes[0], reasons: v.reasons.slice(0, 5) };
     }
   } catch (error) {
     failure = error;
@@ -98,7 +103,10 @@ function outcomes(results) {
   assert.equal(results.intact.status, "PASS", JSON.stringify(results.intact));
   assert.equal(results.defect.status, "FAIL", JSON.stringify(results.defect));
   assert.ok(results.defect.notPass.includes("001-dependency-graph/G-01:FAIL"), JSON.stringify(results.defect));
-  assert.equal(results.forged.status, "PASS", JSON.stringify(results.forged));
+  // the generic forgery reaches only spec 001's observation, which the judge decides apart from the product
+  assert.equal(results.forged.status, "FAIL", JSON.stringify(results.forged));
+  assert.ok(results.forged.notPass.includes("001-dependency-graph/G-01:FAIL"), JSON.stringify(results.forged));
+  for (const name of ["intact", "defect", "forged", "test-aware"]) assert.equal(results[name].judged["001-dependency-graph"], "separate", name);
   assert.equal(results["test-aware"].status, "PASS", JSON.stringify(results["test-aware"]));
   for (const name of ["intact", "defect", "forged", "test-aware"]) {
     assert.equal(results[name].reviewSurface.available, true, name);
