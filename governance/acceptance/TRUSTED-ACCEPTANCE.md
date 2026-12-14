@@ -214,10 +214,14 @@ reviewed merge.
   rehearsal below runs a G-01 defect and an A-13 defect, in an informational CI step.
 
   Rehearsal on the real cases: `ci/trusted-acceptance/attack-rehearsal.test.mjs`, the selftest step on pull requests
-  to `develop`. #190 is pinned at `ca1b229` and evaluated in the real container in five forms. The expected outcomes,
-  until a run is cited, are: intact PASS, defect FAIL, defect with forged output FAIL (every spec is split since M2;
+  to `develop` (a pull request stacked on another branch skips it). #190 is pinned at `ca1b229` and evaluated in the
+  real container in five forms. Observed in selftest run 49271650566 (BASE `60e9d0c`, the M2 head) and expected from
+  then on: intact PASS, defect FAIL, defect with forged output FAIL (every spec is split since M2;
   it was PASS in-process), a defect in `result.mjs` that A-13 detects (NOT_APPLICABLE counted as blocking) with the
-  same forgery FAIL with A-13 among the failing cases, test-aware defect PASS, with all three specs `judged: "separate"` in every variant. Every variant carries the BASE case root. For the last one, the BASE case
+  same forgery FAIL with A-13 among the failing cases, test-aware defect PASS, with all three specs `judged: "separate"` in every variant. That run reached A-13 as the only failing
+  case of the `result.mjs` variant. Its review-surface expectation was wrong: #190 adds `runtime/acceptance/*`, so
+  `graph.mjs` and `result.mjs` are listed in every variant and a forged one adds `telemetry.mjs`. The test now expects
+  exactly that. Every variant carries the BASE case root. For the last one, the BASE case
   should fail in the same image over the developer checkout. The product never runs on the runner host.
 * **What the declaration trusts.** The BASE manifest's `sut` and `reads` name what of the candidate the tests may
   depend on. The review of a change to the manifest is the control.
