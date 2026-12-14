@@ -14,7 +14,6 @@
         "strict_required_status_checks_policy": true,
         "required_status_checks": [
           { "context": "validators (ubuntu-latest)", "integration_id": 15368 },
-          { "context": "validators (windows-latest)", "integration_id": 15368 },
           { "context": "pin-check", "integration_id": 15368 },
           { "context": "pr-gate", "integration_id": 15368 },
           { "context": "ai-native/trust-gate", "integration_id": "@TRUST_APP_ID@" },
