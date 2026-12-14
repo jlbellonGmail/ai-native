@@ -1,5 +1,5 @@
 // Observer side of the R-1 judge/SUT split (specs 002 and 003; 001 carries its own copy of plain and threw). Runs with
-// the system under test: it holds no expected value and no assertion. An observer records, per case, the raw values its
+// the system under test: it holds no assertion (only the value a some() compared, to stop where it stopped). An observer records, per case, the raw values its
 // judge will assert on, each copied as plain JSON data at the moment the in-process case asserted on it.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -29,19 +29,25 @@ export const hashOf = (bytes) => createHash("sha256").update(bytes).digest("hex"
  * collection must be an ordinary array of this realm whose own properties are its indices and length, so no method of
  * its own (some, map, constructor) runs, and each element must be a data property when it is read. Anything else
  * fails the case: stricter than the in-process case for unusual collections, never looser. The projection reads every
- * element where some() stopped at the first match; a malformed element after a match fails the case (Codex review of
- * M2, rounds 1 to 4).
+ * element read, up to the first match when `stop` is given: a some() projection passes the value the case's some()
+ * compared, so it stops exactly where some() stopped and reads no later element. The observer still decides nothing:
+ * the judge asserts on what was read (Codex review of M2, rounds 1 to 5).
  */
-export function each(value, fn) {
+export function each(value, fn, stop = null) {
   const bad = () => new TypeError("the product returned a collection that is not an ordinary array of data elements");
   if (!Array.isArray(value) || types.isProxy(value) || Object.getPrototypeOf(value) !== Array.prototype) throw bad();
   const n = Object.getOwnPropertyDescriptor(value, "length").value;
-  if (Reflect.ownKeys(value).length !== n + 1) throw bad();
+  // the own keys are exactly the indices 0..n-1 and length (a count alone would admit a hole plus an own `some`)
+  const keys = Reflect.ownKeys(value);
+  if (keys.length !== n + 1 || !keys.every((k) => k === "length" || (typeof k === "string" && /^(0|[1-9][0-9]*)$/.test(k) && Number(k) < n))) throw bad();
   const out = [];
   for (let i = 0; i < n; i += 1) {
     const d = Object.getOwnPropertyDescriptor(value, String(i));
     if (!d || !Object.hasOwn(d, "value")) throw bad();
-    out.push(fn(d.value));
+    const projected = fn(d.value);
+    out.push(projected);
+    // where the case's some() stopped, the projection stops: no later element is read (Codex review of M2, round 5)
+    if (stop && stop(projected)) break;
   }
   return out;
 }
@@ -63,7 +69,11 @@ export function fileHashes(root, paths, productHash) {
     let bytes;
     try { bytes = readFileSync(join(root, q)); } catch { continue; }
     trusted.push([q, hashOf(bytes)]);
-    try { product.push([q, productHash(bytes)]); } catch { /* left out, as the suite's try did */ }
+    let h;
+    try { h = productHash(bytes); } catch { continue; /* left out of the product list, as the suite's try did */ }
+    // a successful product hash must be a string: an object result could be changed by a later call
+    if (typeof h !== "string") throw new TypeError("the product hash returned a value that is not a string");
+    product.push([q, h]);
   }
   return { trusted, product };
 }

@@ -1,6 +1,6 @@
 // Observer of the acceptance cases of spec 003 (acceptance integration). Plan:
 // specs/003-acceptance-integration/acceptance/plan.json. R-1 judge/SUT split: inputs and raw product outputs only, no
-// expected value and no assertion. Each observation performs the same steps as the in-process case did, in the same
+// assertion (a some() projection holds the value the case compared, only to stop where some() stopped). Each observation performs the same steps as the in-process case did, in the same
 // order, and copies each value (plain) where the case asserted on it. A projection such as "the kind of each finding"
 // keeps exactly what the case's some() or sort() read, so the judge applies the same test to the same data. I-16 to
 // I-18 observe the upgrade and RF-22 behavior directly (support/*.observe.mjs) instead of reading the TAP of a node:test
@@ -87,7 +87,7 @@ export const OBSERVATIONS = [
   ["I-08", () => withConsumer({ buggy: true }, async (dir) => {
     const failed = await runFeatureAcceptance(dir, SLUG, { base: "main" });
     const status = p(failed.status);
-    return { status, caseStatuses: p(each(failed.cases, field("status"))) };
+    return { status, caseStatuses: p(each(failed.cases, field("status"), (status) => status === "FAIL")) };
   })],
   ["I-09", () => withConsumer({}, async (dir) => {
     // the feature exists at BASE; the candidate silently drops a mandatory case
@@ -99,7 +99,7 @@ export const OBSERVATIONS = [
     put(dir, `specs/${SLUG}/acceptance/plan.json`, JSON.stringify(plan));
     const found = acceptanceFindingsAgainstBase(dir, "main", [`specs/${SLUG}/acceptance/plan.json`]);
     // [kind, detail] of each finding, each property read once and kept together (a product result is never an object)
-    const findingPairs = p(each(found, (f) => { const kind = field("kind")(f); return [kind, kind === "CASE_REMOVED_OR_RENAMED" ? field("detail")(f) : null]; }));
+    const findingPairs = p(each(found, (f) => { const kind = field("kind")(f); return [kind, kind === "CASE_REMOVED_OR_RENAMED" ? field("detail")(f) : null]; }, ([kind, detail]) => kind === "CASE_REMOVED_OR_RENAMED" && detail === "slug-trims-edges"));
     // and a trivial runner never reaches the ledger as acceptance: the contract refuses it
     const contract = JSON.parse(readFileSync(join(dir, "acceptance/validation-contract.json"), "utf8"));
     contract.runners[0].argv = ["-e", "0"];
@@ -113,7 +113,7 @@ export const OBSERVATIONS = [
     const admitted = {};
     for (const tag of ["v4.0.1", "v4.0.2", "v3.4.2", "v3.4.3"]) admitted[tag] = p(admitSource({ lock: fixtureLock(tag), target: "v4.1.0" }).ok);
     const crossingWarnings = p(admitSource({ lock: fixtureLock("v3.4.3"), target: "v4.1.0" }).warnings.join());
-    return { admitted, crossingWarnings, matrixSources: p(each(loadUpgradeMatrix().admitted, field("source"))) };
+    return { admitted, crossingWarnings, matrixSources: p(each(loadUpgradeMatrix().admitted, (r) => r.source)) };
   }],
   ["I-11", () => {
     const rejected = {};
@@ -159,10 +159,10 @@ export const OBSERVATIONS = [
     const planErrors = p(validatePlan(plan, { spec: parseSpecAcceptance(read("evaluation/pilot-gi/overlay/spec.md")), runners: vc.runners }).errors);
     const labelErrors = p(pilot.labelErrors(plan));
     const definedTests = p(pilot.definedTests(read(`evaluation/pilot-gi/overlay/${pilot.TEST_FILE}`)));
-    const planIds = p(each(plan.cases, field("id")));
+    const planIds = p(each(plan.cases, (k) => k.id));
     // the case's two some() traversals, one projection each
-    const executionKinds = p(each(plan.cases, field("executionKind")));
-    const executionKindsAgain = p(each(plan.cases, field("executionKind")));
+    const executionKinds = p(each(plan.cases, field("executionKind"), (kind) => kind === "simulated"));
+    const executionKindsAgain = p(each(plan.cases, field("executionKind"), (kind) => kind === "real-integration"));
     // a mislabelled case is caught
     const mislabelledErrors = p(pilot.labelErrors({ cases: [{ ...plan.cases[0], executionKind: "simulated" }] }).length);
     return { contractOk, contractErrors, planErrors, labelErrors, definedTests, planIds, executionKinds, executionKindsAgain, mislabelledErrors, pgImage: p(pilot.PG_IMAGE) };

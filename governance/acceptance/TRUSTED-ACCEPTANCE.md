@@ -78,9 +78,11 @@ is only the system under test, and only in the paths BASE declares.
     `digestOf`, a `node:crypto` digest of a `record()` copy of a snapshot (a value JSON would drop or collapse throws);
     `hashOf`, the per-file hash of a snapshot, never the product's; `each`, which maps a collection a case iterated
     with `some()` or `map()` as those did (index order, each element read live when its turn comes, length taken
-    once), only over an ordinary array whose own properties are its data elements and length (no method or accessor of
+    once; for a `some()`, it stops at the element where `some()` stopped, so the observer holds the value `some()`
+    compared but still decides nothing), only over an ordinary array whose own keys are exactly its indices and
+    `length` (no method or accessor of
     its own runs); `field`, which reads one property of each element with one ordinary read, as the case did;
-    `fileHashes`, a snapshot's sorted `[path, hash]` entries (every path counts, `__proto__` included); and `inChild`
+    `fileHashes`, a snapshot's sorted `[path, hash]` entries (every path counts, `__proto__` included; a successful product hash must be a string); and `inChild`
     (below). `digestOf` builds the hashed text itself: no inherited `toJSON` runs;
   * judges `002-native-acceptance.judge.mjs` and `003-acceptance-integration.judge.mjs`, with one judge file each,
     `support/judging.mjs` (the TAP printer, the observation reader and `need`). Every comparison between two observed

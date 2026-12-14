@@ -260,6 +260,24 @@ test("digestOf(), each(), field(), fileHashes(): plain snapshots; ordinary array
     ["accessor element", Object.defineProperty([0], "0", { get() { throw new Error("ran"); } })], ["hole", [1, , 3]]]) {
     assert.throws(() => each(v, (x) => x), /not an ordinary array/, name);
   }
+  // each(..., stop): stops where some() stopped; no later element is read (a later getter could change other state)
+  let laterReads = 0;
+  const findings = [{ kind: "MANDATORY_LOWERED" }, { get kind() { laterReads += 1; return "X"; } }];
+  assert.deepEqual(each(findings, field("kind"), (k) => k === "MANDATORY_LOWERED"), ["MANDATORY_LOWERED"]);
+  assert.equal(laterReads, 0, "the element after the match is never read");
+  assert.deepEqual(each([{ kind: "A" }, { kind: "B" }], field("kind"), (k) => k === "Z"), ["A", "B"], "no match: every element");
+  // the own keys must be exactly the indices and length: a hole plus an own non-callable some has the right count
+  const holed = [, { kind: "MANDATORY_LOWERED" }];
+  holed.some = 1;
+  assert.equal(Reflect.ownKeys(holed).length, holed.length + 1);
+  assert.throws(() => each(holed, (x) => x), /not an ordinary array/);
+  // a successful product hash must be a string
+  const hashDir = mkdtempSync(join(tmpdir(), "file-hashes-type-"));
+  try {
+    writeFileSync(join(hashDir, "a.txt"), "a");
+    assert.throws(() => fileHashes(hashDir, ["a.txt"], () => ({ hex: "x" })), /not a string/);
+    assert.deepEqual(fileHashes(hashDir, ["a.txt"], () => { throw new Error("no"); }).product, [], "a throwing call is left out");
+  } finally { rmSync(hashDir, { recursive: true, force: true }); }
   // field(): one ordinary read per element, as the case read it; a string, or null
   let reads = 0;
   const once = { get kind() { reads += 1; return reads === 1 ? "A" : 7; } };

@@ -1,5 +1,6 @@
 // Observer of the acceptance cases of spec 002 (native acceptance). Plan: specs/002-native-acceptance/acceptance/plan.json.
-// R-1 judge/SUT split: inputs and raw product outputs only, no expected value and no assertion. Each observation
+// R-1 judge/SUT split: inputs and raw product outputs only, no assertion (a some() projection holds the value the
+// case compared, only to stop where some() stopped; see support/observation.mjs each). Each observation
 // performs the same steps as the in-process case did, in the same order, and copies each value (`plain`) at the moment
 // the case asserted on it. A projection such as "the kind of each finding" keeps exactly what the case's some() read
 // (a string, or null for anything that could not equal one), and an assertion message the case computed eagerly is
@@ -100,7 +101,7 @@ export const OBSERVATIONS = [
     const cand = buildPlan();
     cand.cases[0].mandatory = false;
     const d = detectDowngrades({ contract: CONTRACT, plan: buildPlan(), specText: SPEC, cutoff: null }, { contract: CONTRACT, plan: cand, specText: SPEC, cutoff: null });
-    const kinds = p(each(d.findings, field("kind")));
+    const kinds = p(each(d.findings, field("kind"), (kind) => kind === "MANDATORY_LOWERED"));
     return { kinds, forcesHumanGate: p(d.forcesHumanGate) };
   }],
   // AC-5: the manual is rendered from plan + contract and checked for parity
@@ -251,7 +252,7 @@ export const OBSERVATIONS = [
       writeFileSync(join(dir, "runtime/acceptance/downgrade.mjs"), "export const detectDowngrades = () => ({ findings: [] });\n");
       const head = commitAll(dir, "silent downgrade plus a rewritten detector");
       const v = analyze({ repo: dir, base, head });
-      const kinds = p(each(v.findings, field("kind")));
+      const kinds = p(each(v.findings, field("kind"), (kind) => kind === "MANDATORY_LOWERED"));
       const verdict = p(governanceVerdict({ findings: v.findings }).status);
       return { kinds, verdict, otherSha: p(governanceVerdict({ findings: [], trusted: { authenticated: true, headSha: "a".repeat(40), expectedHeadSha: "b".repeat(40), verdictJson: { status: "PASS" } } }).status) };
     } finally { rmSync(dir, { recursive: true, force: true }); }
