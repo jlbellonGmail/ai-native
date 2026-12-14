@@ -13,7 +13,7 @@ import { main, CLI_VERSION } from "../../../runtime/cli/ai-native.mjs";
 import { upgrade } from "../../../runtime/bootstrap/upgrade.mjs";
 import { sha256 } from "../../../runtime/bootstrap/cache.mjs";
 import { record, workingTreeRelease } from "./working-tree-release.mjs";
-import { childMain, digestOf, hashOf, plain as p } from "./observation.mjs";
+import { childMain, digestOf, fileHashes, plain as p } from "./observation.mjs";
 
 export const SOURCES = Object.freeze(["v4.0.1", "v4.0.2", "v3.4.2", "v3.4.3"]);
 
@@ -24,20 +24,8 @@ const URL_OF = (v, name) => `https://github.com/${SLUG}/releases/download/${v}/$
 const reply = (body, status = 200) => ({ ok: status < 300, status, json: async () => body, arrayBuffer: async () => { const b = Buffer.from(body); return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength); } });
 const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8" });
 const files = (root) => readdirSync(root, { recursive: true }).map(String).filter((q) => !/^\.git([\\/]|$)/.test(q)).sort();
-// each file measured with node:crypto: the product's sha256 is an input of the fake GitHub only, never of a snapshot
-// and, as the suite did, with the product's sha256 too (a file it cannot hash is left out of that map, as it was):
-// both maps must match where the suite compared snapshots
-const snap = (root) => {
-  const trusted = {};
-  const product = {};
-  for (const q of files(root)) {
-    let bytes;
-    try { bytes = readFileSync(join(root, q)); } catch { continue; }
-    trusted[q] = hashOf(bytes);
-    try { product[q] = sha256(bytes); } catch { /* left out, as the suite's try did */ }
-  }
-  return { trusted, product };
-};
+// each file hashed with node:crypto and, as the suite did, with the product's sha256: both lists must match
+const snap = (root) => fileHashes(root, files(root), sha256);
 const state = (root) => ({ files: snap(root), status: git(root, "status", "--porcelain", "-uall"), index: git(root, "ls-files", "-s") });
 const lockOf = (project) => JSON.parse(readFileSync(join(project, "ai-native.lock.json"), "utf8"));
 
@@ -117,8 +105,8 @@ function revocationsFile(s) {
 }
 
 /** "UPGRADE <source> -> v4.1.0: owned files preserved, drift kept and reported, failure rolls back, second run idempotent" */
-export async function upgradeFrom(source, target = release("v4.1.0"), revocations = null) {
-  const s = scratch();
+export async function upgradeFrom(source, target = release("v4.1.0"), revocations = null, shared = null) {
+  const s = shared ?? scratch();
   try {
     const { project, cache, initExit } = await adopted(s, release(source), revocations ?? revocationsFile(s));
     // project-owned sentinels and a managed-file edit (keep-local policy)
@@ -159,12 +147,12 @@ export async function upgradeFrom(source, target = release("v4.1.0"), revocation
     const againState = p(again.state);
     void again.text; // the suite's assertion message, read as it was
     return { initExit, before, failedStatus, failedText, afterFailure, cutoffAfterFailure, acceptanceDirAfterFailure, okState, lockVersion, owned, app, cutoffSlugs, cutoffFrom, warnings, after1, againState, afterAgain: digestOf(snap(project)) };
-  } finally { s.done(); }
+  } finally { if (!shared) s.done(); }
 }
 
 /** "UPGRADE v4.0.0 -> v4.1.0 is rejected before any file, index or cache write" */
-export async function upgradeRejected(target = release("v4.1.0"), revocations = null) {
-  const s = scratch();
+export async function upgradeRejected(target = release("v4.1.0"), revocations = null, shared = null) {
+  const s = shared ?? scratch();
   try {
     const { project, cache, initExit } = await adopted(s, release("v4.0.0"), revocations ?? revocationsFile(s));
     const before = digestOf(state(project));
@@ -175,12 +163,14 @@ export async function upgradeRejected(target = release("v4.1.0"), revocations = 
     const status = p(r.status);
     const errors = p(r.errors.join());
     return { initExit, status, errors, before, after: digestOf(state(project)), cacheBefore, cacheAfter: digestOf(snap(cache)) };
-  } finally { s.done(); }
+  } finally { if (!shared) s.done(); }
 }
 
 /**
- * I-16: every admitted source, then the rejected one, in the suite's order, with one target release and one
- * revocations file for all, as the suite shared them (a run that damages the file affects the next ones, as it did).
+ * I-16: every admitted source, then the rejected one, in the suite's order, with one target release, one
+ * revocations file and one scratch owner for all, as the suite shared them: every project, cache and CLI home stays
+ * until the last run ends, as the suite's after hook kept them (a run that damages or depends on another's leftovers
+ * behaves as it did).
  */
 export async function upgradeLifecycle() {
   const target = release("v4.1.0");
@@ -188,8 +178,8 @@ export async function upgradeLifecycle() {
   try {
     const revocations = revocationsFile(shared);
     const sources = {};
-    for (const source of SOURCES) sources[source] = await upgradeFrom(source, target, revocations);
-    return { sources, rejected: await upgradeRejected(target, revocations) };
+    for (const source of SOURCES) sources[source] = await upgradeFrom(source, target, revocations, shared);
+    return { sources, rejected: await upgradeRejected(target, revocations, shared) };
   } finally { shared.done(); }
 }
 

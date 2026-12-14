@@ -221,8 +221,8 @@ test("judges: a partial record (omitted or mistyped operands of a comparison) fa
   assert.equal(passes(j002["A-26"], { secretStatus: "BLOCKED", secretText: "x", unreadableStatus: "BLOCKED", fingerprintA: ["x"], fingerprintB: ["x"] }), false);
 });
 
-test("digestOf(), list(), field(): snapshots of plain data only; ordinary arrays only; one read per element", async () => {
-  const { list, field, hashOf } = await import("../../acceptance/cases/support/observation.mjs");
+test("digestOf(), each(), field(), fileHashes(): plain snapshots; ordinary arrays read live in order; one ordinary read", async () => {
+  const { each, field, hashOf, fileHashes } = await import("../../acceptance/cases/support/observation.mjs");
   // a value JSON would drop, collapse or hook throws instead of hiding a difference
   for (const [name, snapshot] of [["undefined", { a: undefined }], ["NaN", { a: NaN }], ["Infinity", { a: Infinity }], ["toJSON", { a: { toJSON: () => "x" } }]]) {
     assert.throws(() => digestOf(snapshot), /not plain JSON data/, name);
@@ -236,29 +236,37 @@ test("digestOf(), list(), field(): snapshots of plain data only; ordinary arrays
     assert.notEqual(digestOf({ files: { a: "1" } }), digestOf({ files: { a: "2" } }));
   } finally { delete Object.prototype.toJSON; }
   assert.equal(hashOf("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+  // every path counts, including one named __proto__; the product hash list leaves out what it cannot hash
+  const dir = mkdtempSync(join(tmpdir(), "file-hashes-"));
+  try {
+    writeFileSync(join(dir, "a.txt"), "a");
+    const without = digestOf(fileHashes(dir, ["a.txt"], (b) => hashOf(b)));
+    writeFileSync(join(dir, "__proto__"), "x");
+    const snapshot = fileHashes(dir, ["__proto__", "a.txt"], (b) => { if (String(b) === "x") throw new Error("no"); return hashOf(b); });
+    assert.deepEqual(snapshot.trusted.map(([q]) => q), ["__proto__", "a.txt"]);
+    assert.deepEqual(snapshot.product.map(([q]) => q), ["a.txt"]);
+    assert.notEqual(digestOf(fileHashes(dir, ["__proto__", "a.txt"], (b) => hashOf(b))), without, "the __proto__ file changes the digest");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+  // each(): a new array, elements read live in index order (as some() read them), no own method runs
   const ordinary = [1, { k: "x" }];
-  const copied = list(ordinary);
+  const copied = each(ordinary, (x) => x);
   assert.deepEqual(copied, ordinary);
   assert.notEqual(copied, ordinary, "a new array of the observer's");
+  const live = [{ status: "PASS" }, { status: "FAIL" }];
+  Object.defineProperty(live[0], "status", { get() { live[1] = { status: "PASS" }; return "PASS"; } });
+  assert.deepEqual(each(live, field("status")), ["PASS", "PASS"], "the later slot is read after the getter changed it");
   for (const [name, v] of [["proxy", new Proxy([1], {})], ["array-like", { length: 1, 0: 1, map: () => [] }], ["other realm", vm.runInNewContext("[1]")], ["reparented", Object.setPrototypeOf([1], Object.create(Array.prototype))], ["undefined", undefined],
     ["own some()", Object.assign([{ kind: "A" }], { some: () => false })], ["own constructor", Object.assign([1], { constructor: Object })],
     ["accessor element", Object.defineProperty([0], "0", { get() { throw new Error("ran"); } })], ["hole", [1, , 3]]]) {
-    assert.throws(() => list(v), /not an ordinary array/, name);
+    assert.throws(() => each(v, (x) => x), /not an ordinary array/, name);
   }
-  // a getter is never run (it could change what the case saw in a later element): the case fails instead
+  // field(): one ordinary read per element, as the case read it; a string, or null
   let reads = 0;
-  const flip = { get kind() { reads += 1; return "A"; } };
-  assert.throws(() => field("kind")(flip), /not a data property/);
-  assert.equal(reads, 0, "the getter never ran");
-  class Finding { get kind() { reads += 1; return "A"; } }
-  for (const [name, v] of [["inherited getter", new Finding()], ["proxy", new Proxy({ kind: "A" }, {})], ["primitive", "A"], ["null", null]]) {
-    assert.throws(() => field("kind")(v), /not a data property/, name);
-  }
-  assert.equal(reads, 0);
-  assert.equal(field("kind")({ kind: "A" }), "A");
+  const once = { get kind() { reads += 1; return reads === 1 ? "A" : 7; } };
+  assert.equal(field("kind")(once), "A");
+  assert.equal(reads, 1, "one read");
   assert.equal(field("kind")({ kind: 1 }), null);
-  assert.equal(field("kind")({}), null, "absent from a plain object");
-  assert.equal(field("kind")(Object.create(null)), null);
+  assert.equal(field("kind")({}), null);
 });
 
 test("inChild(): the record comes back on fd 3; a failure, a lifecycle error, a timeout or no record fails the case", async () => {
@@ -278,13 +286,15 @@ test("inChild(): the record comes back on fd 3; a failure, a lifecycle error, a 
       // a rejection scheduled to happen after the record is written, behind a listener of the product's own
       'export const late = () => { process.on("unhandledRejection", () => {}); setTimeout(() => { Promise.reject(new Error("late")); }, 100); return { a: 1 }; };',
       // an uncaught exception after the record, behind a listener of the product's own
+      // an exit listener of the product that throws after the completion marker, behind its own handler
+      'export const exitThrow = () => { process.on("uncaughtException", () => {}); process.on("exit", () => { throw new Error("at exit"); }); return { a: 1 }; };',
       'export const lateThrow = () => { process.on("uncaughtException", () => {}); setTimeout(() => { throw new Error("late"); }, 100); return { a: 1 }; };',
       'export const notPlain = () => ({ f: () => 1 });',
-      "await childMain(import.meta, { ok, throws, rejects, hangs, silent, notPlain, late, lateThrow });",
+      "await childMain(import.meta, { ok, throws, rejects, hangs, silent, notPlain, late, lateThrow, exitThrow });",
     ].join("\n"));
     const url = (await import("node:url")).pathToFileURL(mod);
     assert.deepEqual(inChild(url, "ok", 60000), { a: [1, "x"] });
-    for (const [name, limit, pattern] of [["throws", 60000, /did not finish/], ["rejects", 60000, /did not complete cleanly/], ["late", 60000, /did not complete cleanly/], ["lateThrow", 60000, /did not complete cleanly/], ["hangs", 3000, /did not finish/], ["silent", 60000, /wrote no record/], ["notPlain", 60000, /did not finish/], ["absent", 60000, /did not finish/]]) {
+    for (const [name, limit, pattern] of [["throws", 60000, /did not finish/], ["rejects", 60000, /did not complete cleanly/], ["late", 60000, /did not complete cleanly/], ["lateThrow", 60000, /did not complete cleanly/], ["exitThrow", 60000, /did not complete cleanly|did not finish/], ["hangs", 3000, /did not finish/], ["silent", 60000, /wrote no record/], ["notPlain", 60000, /did not finish/], ["absent", 60000, /did not finish/]]) {
       assert.throws(() => inChild(url, name, limit), pattern, name);
     }
   } finally { rmSync(dir, { recursive: true, force: true }); }

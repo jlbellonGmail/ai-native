@@ -16,7 +16,7 @@ import { deriveReviewOutcome } from "../../runtime/circuit/independent-review.mj
 import { admitSource, loadUpgradeMatrix } from "../../runtime/bootstrap/upgrade-matrix.mjs";
 import { sha256Hex } from "../../runtime/acceptance/impact.mjs";
 import { makeConsumer, put, git, buildPlan, SLUG, GOOD_SRC } from "./support/consumer-fixture.mjs";
-import { field, inChild, list, plain as p, observeAll, printObservation } from "./support/observation.mjs";
+import { each, field, inChild, plain as p, observeAll, printObservation } from "./support/observation.mjs";
 
 const ROOT = fileURLToPath(new URL("../../", import.meta.url));
 const read = (q) => readFileSync(join(ROOT, q), "utf8");
@@ -87,7 +87,7 @@ export const OBSERVATIONS = [
   ["I-08", () => withConsumer({ buggy: true }, async (dir) => {
     const failed = await runFeatureAcceptance(dir, SLUG, { base: "main" });
     const status = p(failed.status);
-    return { status, caseStatuses: p(list(failed.cases).map(field("status"))) };
+    return { status, caseStatuses: p(each(failed.cases, field("status"))) };
   })],
   ["I-09", () => withConsumer({}, async (dir) => {
     // the feature exists at BASE; the candidate silently drops a mandatory case
@@ -97,9 +97,9 @@ export const OBSERVATIONS = [
     const plan = JSON.parse(readFileSync(join(dir, `specs/${SLUG}/acceptance/plan.json`), "utf8"));
     plan.cases = plan.cases.filter((k) => k.id !== "slug-trims-edges");
     put(dir, `specs/${SLUG}/acceptance/plan.json`, JSON.stringify(plan));
-    const found = list(acceptanceFindingsAgainstBase(dir, "main", [`specs/${SLUG}/acceptance/plan.json`]));
+    const found = acceptanceFindingsAgainstBase(dir, "main", [`specs/${SLUG}/acceptance/plan.json`]);
     // [kind, detail] of each finding, each property read once and kept together (a product result is never an object)
-    const findingPairs = p(found.map((f) => { const kind = field("kind")(f); return [kind, kind === "CASE_REMOVED_OR_RENAMED" ? field("detail")(f) : null]; }));
+    const findingPairs = p(each(found, (f) => { const kind = field("kind")(f); return [kind, kind === "CASE_REMOVED_OR_RENAMED" ? field("detail")(f) : null]; }));
     // and a trivial runner never reaches the ledger as acceptance: the contract refuses it
     const contract = JSON.parse(readFileSync(join(dir, "acceptance/validation-contract.json"), "utf8"));
     contract.runners[0].argv = ["-e", "0"];
@@ -113,7 +113,7 @@ export const OBSERVATIONS = [
     const admitted = {};
     for (const tag of ["v4.0.1", "v4.0.2", "v3.4.2", "v3.4.3"]) admitted[tag] = p(admitSource({ lock: fixtureLock(tag), target: "v4.1.0" }).ok);
     const crossingWarnings = p(admitSource({ lock: fixtureLock("v3.4.3"), target: "v4.1.0" }).warnings.join());
-    return { admitted, crossingWarnings, matrixSources: p(list(loadUpgradeMatrix().admitted).map(field("source"))) };
+    return { admitted, crossingWarnings, matrixSources: p(each(loadUpgradeMatrix().admitted, field("source"))) };
   }],
   ["I-11", () => {
     const rejected = {};
@@ -159,11 +159,13 @@ export const OBSERVATIONS = [
     const planErrors = p(validatePlan(plan, { spec: parseSpecAcceptance(read("evaluation/pilot-gi/overlay/spec.md")), runners: vc.runners }).errors);
     const labelErrors = p(pilot.labelErrors(plan));
     const definedTests = p(pilot.definedTests(read(`evaluation/pilot-gi/overlay/${pilot.TEST_FILE}`)));
-    const planIds = p(list(plan.cases).map(field("id")));
-    const executionKinds = p(list(plan.cases).map(field("executionKind")));
+    const planIds = p(each(plan.cases, field("id")));
+    // the case's two some() traversals, one projection each
+    const executionKinds = p(each(plan.cases, field("executionKind")));
+    const executionKindsAgain = p(each(plan.cases, field("executionKind")));
     // a mislabelled case is caught
     const mislabelledErrors = p(pilot.labelErrors({ cases: [{ ...plan.cases[0], executionKind: "simulated" }] }).length);
-    return { contractOk, contractErrors, planErrors, labelErrors, definedTests, planIds, executionKinds, mislabelledErrors, pgImage: p(pilot.PG_IMAGE) };
+    return { contractOk, contractErrors, planErrors, labelErrors, definedTests, planIds, executionKinds, executionKindsAgain, mislabelledErrors, pgImage: p(pilot.PG_IMAGE) };
   }],
   // third review R6: AC-5 preservation, rollback and idempotence for every admitted source, through the real upgrade
   // engine (support/upgrade-lifecycle.observe.mjs, the per-source steps of the lifecycle suite)

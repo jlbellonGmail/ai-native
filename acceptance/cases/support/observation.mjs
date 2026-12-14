@@ -3,8 +3,8 @@
 // judge will assert on, each copied as plain JSON data at the moment the in-process case asserted on it.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { writeSync } from "node:fs";
-import { resolve } from "node:path";
+import { readFileSync, writeSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { types } from "node:util";
 
@@ -24,12 +24,15 @@ export const digestOf = (snapshot) => `sha256:${createHash("sha256").update(cano
 export const hashOf = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
 /**
- * The elements of a product collection a case iterated, in a new array of the observer's: the collection must be an
- * ordinary array of this realm whose own properties are exactly its indices (data properties, no hole) and length, so
- * no method of its own (some, map, constructor) and no accessor runs. Anything else fails the case: stricter than the
- * in-process case for unusual collections, never looser (Codex review of M2, rounds 1 and 2).
+ * Maps a product collection a case iterated with some() or map(), as those did: in index order, each element read live
+ * when its turn comes (an element an earlier callback changed is seen changed), with the length taken once. The
+ * collection must be an ordinary array of this realm whose own properties are its indices and length, so no method of
+ * its own (some, map, constructor) runs, and each element must be a data property when it is read. Anything else
+ * fails the case: stricter than the in-process case for unusual collections, never looser. The projection reads every
+ * element where some() stopped at the first match; a malformed element after a match fails the case (Codex review of
+ * M2, rounds 1 to 4).
  */
-export function list(value) {
+export function each(value, fn) {
   const bad = () => new TypeError("the product returned a collection that is not an ordinary array of data elements");
   if (!Array.isArray(value) || types.isProxy(value) || Object.getPrototypeOf(value) !== Array.prototype) throw bad();
   const n = Object.getOwnPropertyDescriptor(value, "length").value;
@@ -38,28 +41,32 @@ export function list(value) {
   for (let i = 0; i < n; i += 1) {
     const d = Object.getOwnPropertyDescriptor(value, String(i));
     if (!d || !Object.hasOwn(d, "value")) throw bad();
-    out.push(d.value);
+    out.push(fn(d.value));
   }
   return out;
 }
 /**
- * The property a case's some() compared, per element, read from its descriptor: a string, or null for anything else.
- * The element must be an object that is not a proxy, and the property an own data property (or absent from a plain
- * object): a getter, which could change what the case saw elsewhere, is never run, and fails the case instead
- * (Codex review of M2, round 3).
+ * The property a case's some() or map() compared, read as the case read it: one ordinary read per element (a getter
+ * runs once, as it did); the value if it is a string, else null (Codex review of M2, round 4: a descriptor read can
+ * differ from the ordinary read for an exotic element).
  */
-export const field = (k) => (x) => {
-  const bad = () => new TypeError(`the product returned an element whose ${k} is not a data property`);
-  if (x === null || typeof x !== "object" || types.isProxy(x)) throw bad();
-  const d = Object.getOwnPropertyDescriptor(x, k);
-  if (d === undefined) {
-    const proto = Object.getPrototypeOf(x);
-    if (proto !== Object.prototype && proto !== null) throw bad();
-    return null;
+export const field = (k) => (x) => { const v = x[k]; return typeof v === "string" ? v : null; };
+/**
+ * The file hashes of a snapshot as sorted [path, hash] entries (paths in the given order): with node:crypto, and with
+ * the product's hash as the suite did (a file it cannot hash is left out of that list, as the suite's try did).
+ * Entries, not object keys, so every path counts, including one named __proto__.
+ */
+export function fileHashes(root, paths, productHash) {
+  const trusted = [];
+  const product = [];
+  for (const q of paths) {
+    let bytes;
+    try { bytes = readFileSync(join(root, q)); } catch { continue; }
+    trusted.push([q, hashOf(bytes)]);
+    try { product.push([q, productHash(bytes)]); } catch { /* left out, as the suite's try did */ }
   }
-  if (!Object.hasOwn(d, "value")) throw bad();
-  return typeof d.value === "string" ? d.value : null;
-};
+  return { trusted, product };
+}
 
 const notPlain = () => new TypeError("the product returned a value that is not plain JSON data");
 /**
@@ -161,11 +168,14 @@ export async function observeAll(observations) {
  */
 const CHILD_GUARD = new URL("./child-guard.mjs", import.meta.url).href;
 const CHILD_COMPLETE = "\nai-native-observation-child-complete\n";
+const CHILD_FAILED = "\nai-native-observation-child-failed\n";
 export function inChild(moduleUrl, name, timeoutMs) {
   const r = spawnSync(process.execPath, ["--import", CHILD_GUARD, fileURLToPath(moduleUrl), name], { encoding: "utf8", timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: 32 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe", "pipe"] });
   if (r.error || r.signal || r.status !== 0) throw new Error(`the ${name} observation did not finish (exit ${r.status}${r.signal ? `, ${r.signal}` : ""}${r.error ? ", spawn error or output bound" : ""})`);
   const text = r.output?.[3];
-  if (typeof text !== "string" || !text.endsWith(CHILD_COMPLETE)) throw new Error(`the ${name} observation did not complete cleanly (a lifecycle failure, or no completion)`);
+  // a failure signal anywhere (even after the completion marker, from a later exit listener) fails the case; the
+  // record is one JSON line, which cannot hold either marker's raw newlines
+  if (typeof text !== "string" || text.includes(CHILD_FAILED) || !text.endsWith(CHILD_COMPLETE)) throw new Error(`the ${name} observation did not complete cleanly (a lifecycle failure, or no completion)`);
   const body = text.slice(0, -CHILD_COMPLETE.length);
   if (body === "") throw new Error(`the ${name} observation wrote no record`);
   return JSON.parse(body);

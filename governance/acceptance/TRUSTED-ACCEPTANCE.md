@@ -76,10 +76,12 @@ is only the system under test, and only in the paths BASE declares.
   * observers `002-native-acceptance.observe.mjs` and `003-acceptance-integration.observe.mjs`, with the shared observer
     side `support/observation.mjs`. It holds the same `plain`, `record` and `threw` rules as the 001 observer, plus:
     `digestOf`, a `node:crypto` digest of a `record()` copy of a snapshot (a value JSON would drop or collapse throws);
-    `hashOf`, the per-file hash of a snapshot, never the product's; `list`, which copies the elements of a collection a
-    case iterated into an array of the observer's, only from an ordinary array whose own properties are its data
-    elements and length (no method or accessor of its own runs); `field`, which reads one property of each element
-    from its descriptor (an own data property, or absent from a plain object; a getter or proxy fails the case); and `inChild` (below). `digestOf` builds the hashed text itself: no inherited `toJSON` runs;
+    `hashOf`, the per-file hash of a snapshot, never the product's; `each`, which maps a collection a case iterated
+    with `some()` or `map()` as those did (index order, each element read live when its turn comes, length taken
+    once), only over an ordinary array whose own properties are its data elements and length (no method or accessor of
+    its own runs); `field`, which reads one property of each element with one ordinary read, as the case did;
+    `fileHashes`, a snapshot's sorted `[path, hash]` entries (every path counts, `__proto__` included); and `inChild`
+    (below). `digestOf` builds the hashed text itself: no inherited `toJSON` runs;
   * judges `002-native-acceptance.judge.mjs` and `003-acceptance-integration.judge.mjs`, with one judge file each,
     `support/judging.mjs` (the TAP printer, the observation reader and `need`). Every comparison between two observed
     values, and every `notEqual`, reads its operands through `need(record, key, kind)`: a missing or mistyped field
@@ -92,9 +94,11 @@ is only the system under test, and only in the paths BASE declares.
     runs in a child process of the observer (`inChild`) with the old suite's limit (600 s, 300 s, 300 s), as the
     suites ran. `support/child-guard.mjs` is loaded first (`--import`). The child returns its record on file descriptor 3, under the same deadline and a 32 MiB bound; an
     unhandled rejection or uncaught exception at any time before exit, even after the record (which the suite's
-    runner reported), withholds the guard's completion marker, and the case fails. Snapshots hash each file with
+    runner reported), withholds the guard's completion marker, and one after it (a throwing exit listener) writes a failure signal: the
+    case fails either way. Snapshots hash each file with
     `node:crypto` and, as the suite did, with the product's `sha256`: both must match. The CLI diagnostics are
-    collected and joined as the suite's assertion message did. I-16 shares one revocations file across its runs, as the suite did. Each `upgrade()` call gets a fresh attestation record, and the fake `gh` reads the asset argument, as
+    collected and joined as the suite's assertion message did. I-16 shares one revocations file and one scratch owner across its runs, as the suite did: every project, cache
+    and CLI home stays until the last run ends. I-15's two `some()` traversals are two projections. Each `upgrade()` call gets a fresh attestation record, and the fake `gh` reads the asset argument, as
     in the suite. The I-17 restored lock is copied as read and again after the product's validator had it; both
     must be the expected lock;
   * a projection such as "the kind of each finding" keeps what the case's `some()` or `sort()` compared (I-09 keeps
@@ -139,7 +143,9 @@ reviewed merge.
     intrinsic. The format and the BASE cases are public. A forged observation that passes needs the expected values,
     and for a relational check (two digests equal, a status not PASS) the expected relation, which the BASE judge
     states. Writing one is code aimed at the evaluation: the second class. Without it, the product only moves cases to
-    FAIL or the runner to BLOCKED.
+    FAIL or the runner to BLOCKED. That rests on each observer reading what its in-process case read, in the same order: the
+    tests and four Codex review passes of M2 (each found narrower gaps, all fixed) check it, they do not prove it. A gap
+    left would be a case that is PASS split where it was FAIL in-process.
 
   With M2, no case of specs 001-003 runs its assertions in the product's process. R-1 stays stated for the second
   class, and for any future runner that is not declared in `split.json`.
@@ -199,7 +205,7 @@ reviewed merge.
   or by a `toJSON` hook, accessors and proxies, thrown values whose getters, `toString` or traps write and throw), and
   candidate text kept out of the reasons (container stderr, unknown case ids). M2 tests
   (`ci/trusted-acceptance/split-cases.test.mjs`): every contract runner is split; judges import only `node:` builtins
-  and their own judge files; the `plain`, `record`, `threw`, `digestOf`, `list` and `field` rules; the 002 and 003
+  and their own judge files; the `plain`, `record`, `threw`, `digestOf`, `each`, `field` and `fileHashes` rules; the 002 and 003
   judges fail every case on an empty, thrown or mistyped observation; and a partial record (an omitted or mistyped
   operand of a comparison, two omitted digests) fails the case. In the real container: intact PASS,
   generic forgery FAIL, forged TAP BLOCKED, and the judge container's view (no candidate file). The real-case

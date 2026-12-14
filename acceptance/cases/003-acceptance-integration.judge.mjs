@@ -104,8 +104,7 @@ export const JUDGMENTS = [
     assert.deepEqual(o.labelErrors, []);
     assert.ok(Array.isArray(o.planIds));
     assert.deepEqual(o.definedTests, [...o.planIds].sort());
-    const kinds = need(o, "executionKinds", "array");
-    assert.ok(kinds.includes("simulated") && kinds.includes("real-integration"));
+    assert.ok(need(o, "executionKinds", "array").includes("simulated") && need(o, "executionKindsAgain", "array").includes("real-integration"));
     // a mislabelled case is caught
     assert.ok(o.mislabelledErrors > 0);
     assert.match(o.pgImage, /^postgres:16-alpine@sha256:[0-9a-f]{64}$/);
