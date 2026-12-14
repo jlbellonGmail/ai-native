@@ -103,9 +103,12 @@ is only the system under test, and only in the paths BASE declares.
     and CLI home stays until the last run ends. I-15's two `some()` traversals are two projections. Each `upgrade()` call gets a fresh attestation record, and the fake `gh` reads the asset argument, as
     in the suite. The I-17 restored lock is copied as read and again after the product's validator had it; both
     must be the expected lock. I-17's three parts (the suite's rollback-keeps test and its two `canonical()` tests) run
-    through `inSteps`: each one starts after the event loop ran the work the previous one left pending, as the suite's
-    next subtest did. Without that boundary such work ran at exit, after every part was recorded, and a later part
-    could be PASS where the suite's later subtest failed (LOW finding of the focused review of `60e9d0c`, fixed);
+    through `inSteps`: each one starts after one turn of the event loop, which runs the work the previous one left
+    pending and that is ready by then. That is at least the boundary node:test gave the suite's subtests, and can run
+    more of the product's work, never less: a product may FAIL here where the suite passed. Without a boundary such
+    work ran at exit, after every part was recorded, and a later part could be PASS where the suite's later subtest
+    failed (LOW finding of the focused review of `60e9d0c`, fixed). Work that is not ready within the turn still runs
+    at exit, where the guard reports its failure;
   * the tests of this split read the plan ids of each spec from its `plan.json`, a JSON file, and compare them with
     the judge's TAP case names. A LOW finding of the same review notes that the comparison copies the names before it
     reads the ids. It is left as it is: a JSON parse yields plain data, so no getter can change a shared array there,
@@ -218,7 +221,8 @@ reviewed merge.
   judges fail every case on an empty, thrown or mistyped observation; and a partial record (an omitted or mistyped
   operand of a comparison, two omitted digests) fails the case; `inSteps` gives the steps of a child observation the
   suite's boundary (a later step sees the work an earlier one left pending, and a failure of that work fails the case),
-  and I-17's observation is composed through it. In the real container: intact PASS,
+  and I-17's observation is composed through it (the boundary is one event loop turn, not a drain). In the real
+  container: intact PASS,
   generic forgery FAIL, forged TAP BLOCKED, and the judge container's view (no candidate file). The real-case
   rehearsal below runs a G-01 defect and an A-13 defect, in an informational CI step.
 

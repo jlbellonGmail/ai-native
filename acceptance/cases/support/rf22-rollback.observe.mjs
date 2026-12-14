@@ -116,9 +116,9 @@ export function canonicalSchema() {
 }
 
 /**
- * I-17: the suite's rollback-keeps test and its two canonical() tests, in its order and with the suite's boundary
- * between them (inSteps): work the product's validator or rollback leaves pending runs before the next step is
- * recorded, as it ran before the suite's next subtest; I-18: its rollback-refuses test.
+ * I-17: the suite's rollback-keeps test and its two canonical() tests, in its order, with an event loop turn between
+ * them (inSteps): work the product's validator or rollback leaves pending and that is ready runs before the next step
+ * is recorded, as it ran before the suite's next subtest; I-18: its rollback-refuses test.
  */
 export const rollbackKeepsAll = async () => {
   const [keeps, bytes, schema] = await inSteps([rollbackKeeps, canonicalBytes, canonicalSchema]);

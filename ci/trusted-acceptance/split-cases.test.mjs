@@ -315,7 +315,7 @@ test("inChild(): the record comes back on fd 3; a failure, a lifecycle error, a 
       'export const steps = () => inSteps([queued, read]);',
       'export const plainSteps = async () => [queued(), read()];',
       // pending work that fails between two steps: the guard withholds the marker, as the suite's runner reported it
-      'export const failing = () => { setImmediate(() => { throw new Error("late"); }); return 1; };',
+      'export const failing = () => { process.on("uncaughtException", () => {}); setImmediate(() => { throw new Error("late"); }); return 1; };',
       'export const failingSteps = () => inSteps([failing, read]);',
       "await childMain(import.meta, { ok, throws, rejects, hangs, silent, notPlain, late, lateThrow, exitThrow, steps, plainSteps, failingSteps });",
     ].join("\n"));
@@ -329,7 +329,7 @@ test("inChild(): the record comes back on fd 3; a failure, a lifecycle error, a 
     assert.deepEqual(inChild(url, "steps", 60000), ["before", "changed"]);
     assert.deepEqual(inChild(url, "plainSteps", 60000), ["before", "before"]);
     // work left pending that fails between the steps is a lifecycle failure of the child: the case fails
-    assert.throws(() => inChild(url, "failingSteps", 60000), /did not (finish|complete cleanly)/, "failingSteps");
+    assert.throws(() => inChild(url, "failingSteps", 60000), /did not complete cleanly/, "failingSteps");
     // I-17's observation is composed of the suite's three tests, in its order, through inSteps
     const rollback = read("acceptance/cases/support/rf22-rollback.observe.mjs");
     assert.match(rollback, /await inSteps\(\[rollbackKeeps, canonicalBytes, canonicalSchema\]\)/);

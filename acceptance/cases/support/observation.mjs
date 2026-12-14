@@ -191,11 +191,13 @@ export function inChild(moduleUrl, name, timeoutMs) {
   return JSON.parse(body);
 }
 /**
- * Runs the steps of a child observation in order, each one after the event loop ran the work the previous step left
- * pending (microtasks, due timers and immediates). node:test started each subtest of the old pinned suite only after
- * the previous one completed, so work a product call queued ran before the next subtest. Without that boundary it ran
- * at exit, after every step was recorded: a later step could be PASS where the suite's later subtest failed (focused
- * review of the M2 head, I-17). A failure of that work is still reported by the guard.
+ * Runs the steps of a child observation in order, each one after one turn of the event loop, which runs the work the
+ * previous step left pending and that is ready by then: microtasks, due timers and the immediates that step queued.
+ * node:test started each subtest of the old pinned suite only after the previous one completed, so work a product call
+ * queued ran before the next subtest. Without a boundary it ran at exit, after every step was recorded: a later step
+ * could be PASS where the suite's later subtest failed (focused review of the M2 head, I-17). This boundary is at
+ * least the suite's and can run more of the product's work, never less: a product may FAIL here where the suite passed.
+ * Work that is not ready within the turn still runs at exit, where the guard reports its failure.
  */
 export async function inSteps(steps) {
   const out = [];
