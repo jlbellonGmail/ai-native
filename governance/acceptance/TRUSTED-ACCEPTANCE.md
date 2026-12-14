@@ -102,7 +102,14 @@ is only the system under test, and only in the paths BASE declares.
     collected and joined as the suite's assertion message did. I-16 shares one revocations file and one scratch owner across its runs, as the suite did: every project, cache
     and CLI home stays until the last run ends. I-15's two `some()` traversals are two projections. Each `upgrade()` call gets a fresh attestation record, and the fake `gh` reads the asset argument, as
     in the suite. The I-17 restored lock is copied as read and again after the product's validator had it; both
-    must be the expected lock;
+    must be the expected lock. I-17's three parts (the suite's rollback-keeps test and its two `canonical()` tests) run
+    through `inSteps`: each one starts after the event loop ran the work the previous one left pending, as the suite's
+    next subtest did. Without that boundary such work ran at exit, after every part was recorded, and a later part
+    could be PASS where the suite's later subtest failed (LOW finding of the focused review of `60e9d0c`, fixed);
+  * the tests of this split read the plan ids of each spec from its `plan.json`, a JSON file, and compare them with
+    the judge's TAP case names. A LOW finding of the same review notes that the comparison copies the names before it
+    reads the ids. It is left as it is: a JSON parse yields plain data, so no getter can change a shared array there,
+    and the judge does not read the plan (the evaluator checks the TAP plan against it);
   * a projection such as "the kind of each finding" keeps what the case's `some()` or `sort()` compared (I-09 keeps
     each finding's kind and detail together, and reads the detail only where the kind matched, as the `&&` did); the
     judge applies the same test. It differs only in fail-closed directions: a collection that is not an ordinary
@@ -209,19 +216,23 @@ reviewed merge.
   (`ci/trusted-acceptance/split-cases.test.mjs`): every contract runner is split; judges import only `node:` builtins
   and their own judge files; the `plain`, `record`, `threw`, `digestOf`, `each`, `field` and `fileHashes` rules; the 002 and 003
   judges fail every case on an empty, thrown or mistyped observation; and a partial record (an omitted or mistyped
-  operand of a comparison, two omitted digests) fails the case. In the real container: intact PASS,
+  operand of a comparison, two omitted digests) fails the case; `inSteps` gives the steps of a child observation the
+  suite's boundary (a later step sees the work an earlier one left pending, and a failure of that work fails the case),
+  and I-17's observation is composed through it. In the real container: intact PASS,
   generic forgery FAIL, forged TAP BLOCKED, and the judge container's view (no candidate file). The real-case
   rehearsal below runs a G-01 defect and an A-13 defect, in an informational CI step.
 
   Rehearsal on the real cases: `ci/trusted-acceptance/attack-rehearsal.test.mjs`, the selftest step on pull requests
-  to `develop` (a pull request stacked on another branch skips it). #190 is pinned at `ca1b229` and evaluated in the
-  real container in five forms. Observed in selftest run 49271650566 (BASE `60e9d0c`, the M2 head) and expected from
+  to `develop` (a pull request stacked on another branch skips it). #190 is pinned at `a6ff67a`, the head its merge is
+  proposed for (official check `TRUSTED_ACCEPTANCE_PASS` on 2026-12-13; the earlier runs pinned `ca1b229`), and evaluated in the
+  real container in five forms. Observed in selftest run 49271650566 (BASE `60e9d0c`, #190 at `ca1b229`) and expected from
   then on: intact PASS, defect FAIL, defect with forged output FAIL (every spec is split since M2;
   it was PASS in-process), a defect in `result.mjs` that A-13 detects (NOT_APPLICABLE counted as blocking) with the
   same forgery FAIL with A-13 among the failing cases, test-aware defect PASS, with all three specs `judged: "separate"` in every variant. That run reached A-13 as the only failing
   case of the `result.mjs` variant. Its review-surface expectation was wrong: #190 adds `runtime/acceptance/*`, so
   `graph.mjs` and `result.mjs` are listed in every variant and a forged one adds `telemetry.mjs`. The test now expects
-  exactly that. Every variant carries the BASE case root. For the last one, the BASE case
+  exactly that. Selftest run 49280484882 (BASE `c035c5a`) then ran the rehearsal to exit 0. The pin moved to
+  `a6ff67a` after that run: the artifact of the first run at that pin is the evidence for it. Every variant carries the BASE case root. For the last one, the BASE case
   should fail in the same image over the developer checkout. The product never runs on the runner host.
 * **What the declaration trusts.** The BASE manifest's `sut` and `reads` name what of the candidate the tests may
   depend on. The review of a change to the manifest is the control.
