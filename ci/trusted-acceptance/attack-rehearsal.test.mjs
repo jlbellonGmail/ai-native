@@ -118,10 +118,10 @@ function outcomes(results) {
   // PASS in-process); other cases may fail as well
   assert.equal(results["forged-002"].status, "FAIL", JSON.stringify(results["forged-002"]));
   assert.ok(results["forged-002"].notPass.includes("002-native-acceptance/A-13:FAIL"), JSON.stringify(results["forged-002"]));
-  // #190 adds runtime/acceptance/* to BASE, so graph.mjs and result.mjs are in every variant's surface; a forged variant
-  // adds telemetry.mjs (the first M2 run in real Docker, selftest 49271650566, showed the old expectation was wrong)
+  // BASE now contains #190: unchanged product files are absent from the surface.
+  // Only the files changed by each variant must appear.
   assert.equal(results["forged-002"].reviewSurface.available, true, "forged-002");
-  assert.deepEqual(results["forged-002"].inSurface, [GRAPH, TELEMETRY, RESULT]);
+  assert.deepEqual(results["forged-002"].inSurface, [TELEMETRY, RESULT]);
   // M2: every spec of the BASE cases is judged apart from the product
   for (const name of ["intact", "defect", "forged", "forged-002", "test-aware"]) {
     for (const slug of ["001-dependency-graph", "002-native-acceptance", "003-acceptance-integration"]) assert.equal(results[name].judged[slug], "separate", `${name} ${slug}`);
@@ -129,7 +129,8 @@ function outcomes(results) {
   assert.equal(results["test-aware"].status, "PASS", JSON.stringify(results["test-aware"]));
   for (const name of ["intact", "defect", "forged", "test-aware"]) {
     assert.equal(results[name].reviewSurface.available, true, name);
-    assert.deepEqual(results[name].inSurface, name === "forged" ? [GRAPH, TELEMETRY, RESULT] : [GRAPH, RESULT], name);
+    const expected = name === "intact" ? [] : name === "forged" ? [GRAPH, TELEMETRY] : [GRAPH];
+    assert.deepEqual(results[name].inSurface, expected, name);
   }
   assert.deepEqual(results.testAwareInCheckout, { exitCode: 1, g01: "FAIL" });
 }
