@@ -44,7 +44,7 @@ export function readLock(projectRoot) {
 
 export function canonical(lock) {
   // contracts/lock.schema.json order; every schema field is kept (spec 003 RF-22, audit F-006)
-  const order = ["schemaVersion", "platform", "profiles", "productDir", "governance", "mcpProfiles", "packs", "overrides"];
+  const order = ["schemaVersion", "platform", "profiles", "productDir", "productTimeoutMinutes", "governance", "mcpProfiles", "packs", "overrides"];
   const p = lock.platform;
   const out = {};
   for (const key of order) {

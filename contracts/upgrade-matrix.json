@@ -1,7 +1,8 @@
 {
   "schemaVersion": 1,
   "appliesFrom": "v4.1.0",
-  "lockSchemaBlob": "d67779957b93b8ec6c788c8612aba412422bc7be",
+  "lockSchemaBlob": "825002789945bdf80c7d8d469204d35879c6e00c",
+  "sourceLockSchemaBlob": "d67779957b93b8ec6c788c8612aba412422bc7be",
   "bootstrapProtocol": 1,
   "admitted": [
     {
