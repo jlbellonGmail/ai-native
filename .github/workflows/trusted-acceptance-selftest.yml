@@ -44,8 +44,9 @@ jobs:
         shell: bash
         env:
           AI_NATIVE_REHEARSAL_BASE: ${{ github.event.pull_request.head.sha }}
-          # #190 at the head the official trusted check judged (PASS on 2026-12-05), pinned: a moving branch is not run
-          AI_NATIVE_REHEARSAL_HEAD: ca1b22990a00b9575b58f48b1a90d3d586098e4f
+          # #190 at the head the official trusted check judged PASS on 2026-12-13 (the head proposed for its merge),
+          # pinned: a moving branch is not run
+          AI_NATIVE_REHEARSAL_HEAD: a6ff67ab767b344cc12e379a14ee1fc2fcf797f8
           AI_NATIVE_REHEARSAL_OUT: rehearsal-limit.json
         run: |
           set -euo pipefail
