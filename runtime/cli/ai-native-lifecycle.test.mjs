@@ -13,6 +13,7 @@ import { main, declaredVersion, newestCachedWith, pathHint, CLI_VERSION } from "
 import { upgrade } from "../bootstrap/upgrade.mjs";
 import { detach } from "../bootstrap/detach.mjs";
 import { putBlob, sha256 } from "../bootstrap/cache.mjs";
+import { readTar } from "../bootstrap/tar.mjs";
 import { cmpAny } from "../bootstrap/semver.mjs";
 import { callerFrom, negotiate } from "../bootstrap/compat.mjs";
 import { REPO_ROOT, record, workingTreeRelease } from "../../evaluation/fixtures/working-tree-release.mjs";
@@ -1023,6 +1024,46 @@ test("MATRIX: rejects a missing or inconsistent source schema family, protocol o
   reject({}, { lockSchemaBlob: MATRIX.lockSchemaBlob });
   reject({}, { bootstrapProtocol: MATRIX.bootstrapProtocol + 1 });
   reject({}, { capabilities: [] });
+});
+
+for (const [name, change] of [
+  ["missing target schema blob", (m) => { delete m.lockSchemaBlob; }],
+  ["malformed target schema blob", (m) => { m.lockSchemaBlob = "invalid"; }],
+  ["wrong target schema blob", (m) => { m.lockSchemaBlob = "0".repeat(40); }],
+  ["missing protocol on matrix and row", (m) => { delete m.bootstrapProtocol; delete m.admitted.find((r) => r.source === "v4.0.2").bootstrapProtocol; }],
+  ["invalid protocol on matrix and row", (m) => { m.bootstrapProtocol = 0; m.admitted.find((r) => r.source === "v4.0.2").bootstrapProtocol = 0; }],
+]) {
+  test(`MATRIX: rejects ${name} before admission`, () => {
+    const matrix = structuredClone(MATRIX);
+    change(matrix);
+    const result = admitSource({ lock: fixtureOf("v4.0.2").lock, target: "v4.1.0", matrix });
+    assert.equal(result.ok, false);
+  });
+}
+
+test("MATRIX: target engine checks its bundled schema, independent of consumer cwd", () => {
+  const root = tmp("target-matrix");
+  const consumer = tmp("consumer-cwd");
+  const files = readTar(T410.rel.bytes);
+  for (const path of ["runtime/bootstrap/upgrade-matrix.mjs", "runtime/bootstrap/semver.mjs", "runtime/lib/schema-lite.mjs", "contracts/upgrade-matrix.json", "contracts/upgrade-matrix.schema.json", "contracts/lock.schema.json"]) {
+    assert.ok(files.has(path), `bundle must contain ${path}`);
+    const dest = join(root, path);
+    mkdirSync(dirname(dest), { recursive: true });
+    writeFileSync(dest, files.get(path));
+  }
+  const moduleUrl = pathToFileURL(join(root, "runtime/bootstrap/upgrade-matrix.mjs")).href;
+  const script = `import {admitSource} from ${JSON.stringify(moduleUrl)}; const r=admitSource({lock:${JSON.stringify(fixtureOf("v4.0.2").lock)},target:'v4.1.0'}); console.log(JSON.stringify(r));`;
+  const check = () => {
+    const result = spawnSync(process.execPath, ["--input-type=module", "-e", script], { cwd: consumer, encoding: "utf8", timeout: 30000 });
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  assert.equal(check().ok, true);
+  const lockSchema = join(root, "contracts/lock.schema.json");
+  writeFileSync(lockSchema, Buffer.concat([files.get("contracts/lock.schema.json"), Buffer.from("\n")]));
+  assert.equal(check().ok, false, "modified bundled schema must fail");
+  rmSync(lockSchema);
+  assert.equal(check().ok, false, "missing bundled schema must fail");
 });
 
 test("MATRIX: v4.0.0, v3.4.1, v3.2.0, unknown, malformed and future sources are rejected; v3.4.x reports the MAJOR crossing", () => {
