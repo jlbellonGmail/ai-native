@@ -997,6 +997,7 @@ test("MATRIX: every admitted source has its own real-shape fixture recording tag
     assert.equal(fx.source, row.source);
     assert.match(fx.tagCommit, /^[0-9a-f]{40}$/);
     assert.equal(fx.observed.lockSchemaBlob, row.lockSchemaBlob);
+    assert.equal(row.lockSchemaBlob, MATRIX.sourceLockSchemaBlob);
     assert.equal(fx.observed.bootstrapProtocol, row.bootstrapProtocol);
     assert.equal(fx.observed.upgradeEngine, true);
     assert.equal(fx.observed.cliVersion, row.source);
@@ -1007,6 +1008,21 @@ test("MATRIX: every admitted source has its own real-shape fixture recording tag
   }
   // the current lock schema is still the admitted family
   assert.equal(git(REPO_ROOT, "hash-object", "contracts/lock.schema.json").trim(), MATRIX.lockSchemaBlob);
+});
+
+test("MATRIX: rejects a missing or inconsistent source schema family, protocol or upgrade capability", () => {
+  const lock = fixtureOf("v4.0.2").lock;
+  const reject = (changes, rowChanges = {}) => {
+    const matrix = { ...MATRIX, ...changes, admitted: MATRIX.admitted.map((row) => row.source === "v4.0.2" ? { ...row, ...rowChanges } : row) };
+    const result = admitSource({ lock, target: "v4.1.0", matrix });
+    assert.equal(result.ok, false);
+    assert.match(result.errors[0], /row does not match the admitted lock\/protocol family/);
+  };
+  reject({ sourceLockSchemaBlob: undefined });
+  reject({ sourceLockSchemaBlob: "invalid" });
+  reject({}, { lockSchemaBlob: MATRIX.lockSchemaBlob });
+  reject({}, { bootstrapProtocol: MATRIX.bootstrapProtocol + 1 });
+  reject({}, { capabilities: [] });
 });
 
 test("MATRIX: v4.0.0, v3.4.1, v3.2.0, unknown, malformed and future sources are rejected; v3.4.x reports the MAJOR crossing", () => {

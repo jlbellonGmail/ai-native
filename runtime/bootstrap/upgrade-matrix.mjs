@@ -31,7 +31,7 @@ export function admitSource({ lock, target, matrix = loadUpgradeMatrix() }) {
   if (cmpAny(source, target) === 0 || line(source) === line(target)) return { ok: true, applies: false, errors: [], warnings: [] };
   const row = matrix.admitted.find((r) => r.source === source);
   if (!row) return { ok: false, applies: true, errors: [`UPGRADE_MATRIX: ${source} -> ${target} is not an admitted path (admitted: ${matrix.admitted.map((r) => r.source).join(", ")})`], warnings: [] };
-  if (row.lockSchemaBlob !== matrix.lockSchemaBlob || row.bootstrapProtocol !== matrix.bootstrapProtocol || !row.capabilities.includes("upgrade")) return { ok: false, applies: true, errors: [`UPGRADE_MATRIX: ${source} row does not match the admitted lock/protocol family`], warnings: [] };
+  if (!/^[0-9a-f]{40}$/.test(matrix.sourceLockSchemaBlob ?? "") || row.lockSchemaBlob !== matrix.sourceLockSchemaBlob || row.bootstrapProtocol !== matrix.bootstrapProtocol || !Array.isArray(row.capabilities) || !row.capabilities.includes("upgrade")) return { ok: false, applies: true, errors: [`UPGRADE_MATRIX: ${source} row does not match the admitted lock/protocol family`], warnings: [] };
   const warnings = [];
   if (row.majorCrossing || major(source) !== major(target)) warnings.push(`MAJOR_CROSSING: ${source} -> ${target} crosses a MAJOR line (v${major(source)} -> v${major(target)}); review the migration notes`);
   return { ok: true, applies: true, errors: [], warnings, row };
