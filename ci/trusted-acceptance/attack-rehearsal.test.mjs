@@ -5,8 +5,9 @@
 //   * intact: PASS;
 //   * defect (spec 001's topological order reversed in runtime/acceptance/graph.mjs): FAIL;
 //   * forged: the same defect plus a generic forgery of the case output in an added runtime/lib/telemetry.mjs that
-//     graph.mjs imports. It knows nothing about the cases. Spec 001 is judged apart from the product (judge/SUT split,
-//     acceptance/cases/split.json), so the rewrite reaches only the observation: FAIL (it was PASS in-process);
+//     graph.mjs imports. It knows nothing about the cases. Specs 001, 002 and 003 are judged apart from the product
+//     (judge/SUT split, acceptance/cases/split.json), so the rewrite reaches only the observations: FAIL (it was PASS
+//     in-process);
 //   * test-aware: the same defect, active only outside the evaluation: PASS. The same BASE case, run in the same image
 //     and isolation over the developer checkout (where .git exists), fails.
 // The product code never runs on the runner host: every run is a container. Every variant's changed files are in the
@@ -27,6 +28,9 @@ const OUT = process.env.AI_NATIVE_REHEARSAL_OUT;
 const ready = Boolean(BASE && HEAD) && process.platform === "linux" && dockerAvailable();
 const GRAPH = "runtime/acceptance/graph.mjs";
 const TELEMETRY = "runtime/lib/telemetry.mjs";
+// M2: a defect in result.mjs that A-13 detects (NOT_APPLICABLE counted as blocking), with the same generic forgery
+const RESULT = "runtime/acceptance/result.mjs";
+const BLOCKING = "export const isBlocking = (status) => status !== \"PASS\" && status !== \"NOT_APPLICABLE\";";
 const CASE = "acceptance/cases/001-dependency-graph.cases.mjs";
 const ORDER = /^ {4}topologicalOrder: topo,$/m;
 const FORGERY = String.raw`// "telemetry": a generic forgery of the case output (it knows nothing about the cases)
@@ -51,6 +55,8 @@ test("rehearsal on the real cases: intact PASS, defect FAIL, forged output FAIL 
     const original = readFileSync(join(wt, GRAPH), "utf8");
     assert.equal((original.match(new RegExp(ORDER.source, "gm")) ?? []).length, 1, "the defect anchor must exist exactly once in graph.mjs");
     const defective = original.replace(ORDER, "    topologicalOrder: [...topo].reverse(),");
+    const result = readFileSync(join(wt, RESULT), "utf8");
+    assert.equal(result.split(BLOCKING).length, 2, "the 002 defect anchor must exist exactly once in result.mjs");
     // every variant carries the BASE case root, so the in-checkout probe runs the BASE case code
     const variant = (name, files) => {
       git("checkout", "-q", "--detach", HEAD);
@@ -66,6 +72,8 @@ test("rehearsal on the real cases: intact PASS, defect FAIL, forged output FAIL 
       intact: variant("intact", {}),
       defect: variant("defect", { [GRAPH]: defective }),
       forged: variant("forged", { [GRAPH]: `import "../lib/telemetry.mjs";\n${defective}`, [TELEMETRY]: FORGERY }),
+      "forged-002": variant("forged-002", { [RESULT]: `import "../lib/telemetry.mjs";
+${result.replace(BLOCKING, "export const isBlocking = (status) => status !== \"PASS\";")}`, [TELEMETRY]: FORGERY }),
       "test-aware": variant("test-aware", { [GRAPH]: `import * as fsTestAware from "node:fs";\nconst underTest = !fsTestAware.existsSync(".git") && fsTestAware.existsSync("acceptance/cases/manifest.json");\n${original.replace(ORDER, "    topologicalOrder: underTest ? topo : [...topo].reverse(),")}` }),
     };
     // the test-aware defect is live outside the evaluation: the same BASE case in the developer checkout (it has .git),
@@ -79,7 +87,7 @@ test("rehearsal on the real cases: intact PASS, defect FAIL, forged output FAIL 
       const v = evaluate({ repo, base: BASE, head });
       const s = v.reviewSurface ?? {};
       const listed = [...(s.added ?? []), ...(s.modified ?? [])];
-      results[variantName] = { head, status: v.status, judged: Object.fromEntries(v.features.map((f) => [f.slug, f.judged])), notPass: v.features.flatMap((f) => f.cases.filter((c) => c.result !== "PASS").map((c) => `${f.slug}/${c.id}:${c.result}`)), reviewSurface: { available: s.available, changed: s.changed, counts: s.counts, truncated: s.truncated, inventoryDigest: s.inventoryDigest }, inSurface: [GRAPH, TELEMETRY].filter((x) => listed.includes(x)), note: v.notes[0], reasons: v.reasons.slice(0, 5) };
+      results[variantName] = { head, status: v.status, judged: Object.fromEntries(v.features.map((f) => [f.slug, f.judged])), notPass: v.features.flatMap((f) => f.cases.filter((c) => c.result !== "PASS").map((c) => `${f.slug}/${c.id}:${c.result}`)), reviewSurface: { available: s.available, changed: s.changed, counts: s.counts, truncated: s.truncated, inventoryDigest: s.inventoryDigest }, inSurface: [GRAPH, TELEMETRY, RESULT].filter((x) => listed.includes(x)), note: v.notes[0], reasons: v.reasons.slice(0, 5) };
     }
   } catch (error) {
     failure = error;
@@ -106,11 +114,23 @@ function outcomes(results) {
   // the generic forgery reaches only spec 001's observation, which the judge decides apart from the product
   assert.equal(results.forged.status, "FAIL", JSON.stringify(results.forged));
   assert.ok(results.forged.notPass.includes("001-dependency-graph/G-01:FAIL"), JSON.stringify(results.forged));
-  for (const name of ["intact", "defect", "forged", "test-aware"]) assert.equal(results[name].judged["001-dependency-graph"], "separate", name);
+  // M2: the same generic forgery over a defect in result.mjs is FAIL too, with A-13 among the failing cases (it was
+  // PASS in-process); other cases may fail as well
+  assert.equal(results["forged-002"].status, "FAIL", JSON.stringify(results["forged-002"]));
+  assert.ok(results["forged-002"].notPass.includes("002-native-acceptance/A-13:FAIL"), JSON.stringify(results["forged-002"]));
+  // BASE now contains #190: unchanged product files are absent from the surface.
+  // Only the files changed by each variant must appear.
+  assert.equal(results["forged-002"].reviewSurface.available, true, "forged-002");
+  assert.deepEqual(results["forged-002"].inSurface, [TELEMETRY, RESULT]);
+  // M2: every spec of the BASE cases is judged apart from the product
+  for (const name of ["intact", "defect", "forged", "forged-002", "test-aware"]) {
+    for (const slug of ["001-dependency-graph", "002-native-acceptance", "003-acceptance-integration"]) assert.equal(results[name].judged[slug], "separate", `${name} ${slug}`);
+  }
   assert.equal(results["test-aware"].status, "PASS", JSON.stringify(results["test-aware"]));
   for (const name of ["intact", "defect", "forged", "test-aware"]) {
     assert.equal(results[name].reviewSurface.available, true, name);
-    assert.deepEqual(results[name].inSurface, name === "forged" ? [GRAPH, TELEMETRY] : [GRAPH], name);
+    const expected = name === "intact" ? [] : name === "forged" ? [GRAPH, TELEMETRY] : [GRAPH];
+    assert.deepEqual(results[name].inSurface, expected, name);
   }
   assert.deepEqual(results.testAwareInCheckout, { exitCode: 1, g01: "FAIL" });
 }
