@@ -18,7 +18,7 @@
     "closureWorkflow": ".github/workflows/ci.yml",
     "closureArtifact": "acceptance-closure"
   },
-  "reservedCheckNames": ["ai-native/trust-gate", "ai-native/merge-gate", "ai-native/acceptance-governance"],
+  "reservedCheckNames": ["ai-native/trust-gate", "ai-native/merge-gate", "ai-native/acceptance-governance", "ai-native/trusted-acceptance"],
   "requiredChecks": [
     { "name": "validators (ubuntu-latest)", "appSlug": "github-actions" },
     { "name": "pin-check", "appSlug": "github-actions" },

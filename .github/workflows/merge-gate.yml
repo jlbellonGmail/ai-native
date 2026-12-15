@@ -19,10 +19,10 @@ name: merge-gate
 #                       objects, waits (bounded) for the registered CI workflow run of the exact head SHA, downloads
 #                       its raw acceptance-closure artifact as data and runs runtime/acceptance/verdict.mjs.
 #   merge-gate/finalize the existing holders read ONLY that verdict JSON (schema- and SHA-checked), fold it into the
-#                       merge decision and publish `ai-native/acceptance-governance`. NEEDS_HUMAN resolves only via
+#                       merge decision and publish the acceptance-governance check. NEEDS_HUMAN resolves only via
 #                       the `ai-native-human-review` Environment approval of a governance.humanMergers login.
 #   R-2/R-4 (2026-12-02) the verdict judges the target tip (the head must contain it) and is BLOCKED unless the main
-#                       rules require ai-native/merge-gate as strict; the approval comment must carry the
+#                       rules require the merge-gate check as strict; the approval comment must carry the
 #                       AI-NATIVE-APPROVE token of this run attempt, head and verdict bytes (shown in the pending check).
 
 on:
