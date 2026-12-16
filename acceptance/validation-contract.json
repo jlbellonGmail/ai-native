@@ -86,6 +86,9 @@
     "governance/SESSION-CONTEXT.md",
     "knowledge/docs/**",
     "docs/**",
+    "CONTRIBUTING.md",
+    "governance/acceptance/TRUSTED-ACCEPTANCE.md",
+    "governance/development/BRANCHING-AND-WORKTREES.md",
     "README.md"
   ],
   "casePinning": {

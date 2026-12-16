@@ -1,10 +1,23 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { validateContract, nonSutPathErrors, nonSutPlanErrors, inNonSutClass } from "./contract.mjs";
 import { consolidate, toResultStatus, isBlocking } from "./result.mjs";
 
 const runner = (over = {}) => ({ id: "unit", executable: "node", argv: ["--test", "tests/"], cwd: ".", format: "node-test", timeoutMs: 60000, isolation: "restricted", env: ["PATH"], ...over });
 const contract = (over = {}) => ({ schemaVersion: 1, minObservedCases: 1, runners: [runner()], ...over });
+
+test("release documentation exclusions stay narrow and never include evaluator or ruleset", () => {
+  const current = JSON.parse(readFileSync(new URL("../../acceptance/validation-contract.json", import.meta.url), "utf8"));
+  const docs = ["CONTRIBUTING.md", "governance/acceptance/TRUSTED-ACCEPTANCE.md", "governance/development/BRANCHING-AND-WORKTREES.md"];
+  for (const path of docs) assert.equal(inNonSutClass(current, path), true, path);
+  for (const path of ["ci/trusted-acceptance/evaluate.mjs", "ci/trusted-acceptance/evaluate.test.mjs", "governance/rulesets/develop.json"]) assert.equal(inNonSutClass(current, path), false, path);
+  assert.deepEqual(nonSutPathErrors(current.nonSutPaths), []);
+  for (const slug of ["001-dependency-graph", "002-native-acceptance", "003-acceptance-integration"]) {
+    const plan = JSON.parse(readFileSync(new URL(`../../specs/${slug}/acceptance/plan.json`, import.meta.url), "utf8"));
+    assert.deepEqual(nonSutPlanErrors({ contract: current, plan }), [], slug);
+  }
+});
 
 test("a well formed contract validates; no command strings exist", () => {
   assert.equal(validateContract(contract()).ok, true);
