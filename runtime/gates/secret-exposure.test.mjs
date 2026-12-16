@@ -66,9 +66,25 @@ test("this repository's own workflows conform: secrets only behind pull_request_
     assert.deepEqual(checkSecretExposure(n, text), [], n);
     if (secretReferences(text).length) withSecrets.push(n);
   }
-  // R-1 (v4.1.0): acceptance-trusted.yml holds them in its publish job only (checks: write; the candidate is never fetched
-  // there), see governance/security/TRUSTED-ACCEPTANCE-DEPLOY.md and runtime/gates/trusted-acceptance.test.mjs
+  // All three publishers use the restricted Environment and trusted checkouts.
   assert.deepEqual(withSecrets.sort(), ["acceptance-trusted.yml", "merge-gate.yml", "trust-gate.yml"], "exactly the three gate workflows hold the App credentials");
+  for (const n of withSecrets) {
+    const text = readFileSync(new URL(n, dir), "utf8");
+    // split into jobs (2-space indented keys under `jobs:`) and require the Environment wherever a secret appears
+    const jobs = text.slice(text.indexOf("\njobs:")).split(/\n(?= {2}[A-Za-z0-9_-]+:\s*$)/m).slice(1);
+    for (const job of jobs) {
+      if (secretReferences(job).length) assert.match(job, /\n {4}environment: ai-native-trust\s*\n/, `${n}: a job that holds the App key must run in the ai-native-trust Environment`);
+      // independent re-review N7: a key-holding job only ever checks out trusted code (the default branch or the
+      // PR's base SHA), pinned explicitly, without persisted credentials; candidate bytes are fetched as data only
+      if (secretReferences(job).length) {
+        const checkouts = job.split(/\n(?= {6}- )/).filter((s) => /uses: actions\/checkout@/.test(s));
+        for (const c of checkouts) {
+          assert.match(c, /\n {10}ref: \$\{\{ github\.event\.(repository\.default_branch|pull_request\.base\.sha) \}\}[ \t]*(\n|$)/, `${n}: checkout in a key-holding job must pin the default branch or the base SHA`);
+          assert.match(c, /\n {10}persist-credentials: false[ \t]*(\n|$)/, `${n}: checkout in a key-holding job must not persist credentials`);
+        }
+      }
+    }
+  }
 });
 
 const L = (...lines) => `${lines.join("\n")}\n`;

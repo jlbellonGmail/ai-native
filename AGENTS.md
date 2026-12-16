@@ -45,7 +45,7 @@ audit/       audit method and profiles (engine in runtime/audit/)
 scripts/     repository utility scripts
 ```
 
-Control plane (forces a neutral trust-gate and human review, see `governance/gates/gates.json`): `.github/**`, `governance/gates/**`, `governance/rulesets/**`, `runtime/gates/**`, `core/security-policy.json`, `contracts/**`, `AGENTS.md`, `CLAUDE.md`. The agent never merges PRs with the owner credentials (`governance/security/HITL-MERGE-POLICY.md`).
+Control plane (forces a neutral trust-gate and human review, see `governance/gates/gates.json`): `.github/**`, `governance/gates/**`, `governance/rulesets/**`, `runtime/gates/**`, `runtime/acceptance/**`, `runtime/policy/hitl.mjs`, `core/security-policy.json`, `contracts/**`, `AGENTS.md`, `CLAUDE.md`. The agent never merges PRs with the owner credentials (`governance/security/HITL-MERGE-POLICY.md`).
 
 The factory is not a generated project. Rules for generated projects live in the project template and are copied into each project. Changing the factory `AGENTS.md` does not change the generated-project template, and the reverse. If a task affects generated-project behavior, verify the template and generator path, not only the factory files. A generated project is self-contained: it must not need the factory workspace to understand its own rules.
 
@@ -144,6 +144,24 @@ Every execution has both roles. Builder: minimum context, specify, plan, impleme
 * Commits are atomic and auditable: separate product and governance commits when practical; no unrelated repositories mixed; no generated junk; no failing validation unless documented and accepted; no rewriting published history; push only when instructed or when governance requires it. Messages describe the actual change and never claim more than the evidence supports.
 * Recovery starts with diagnosis, never from chat continuity: git state, governance state, current execution, recent commits, uncommitted changes, classify, then the safest action. States: `NOT_STARTED`, `IN_PROGRESS_UNCOMMITTED`, `IMPLEMENTED_UNVALIDATED`, `VALIDATED_UNCOMMITTED`, `COMMITTED_UNGOVERNED`, `CLOSED_LOCALLY_HUMAN_APPROVAL_REQUIRED`, `FORMALLY_CLOSED`, `INCONSISTENT_STATE`. No new changes until classified.
 * Human approval is required where governance defines a gate. Prepare for it only after SDD flow, implementation, validations, commits, governance, Inspector audit and residual risks are done. Never record formal approval unless the user explicitly grants it.
+
+---
+
+## Branches and Worktrees
+
+| Branch | From | PR target | Worktree and purpose |
+|---|---|---|---|
+| `main` | Stable branch | Only `release/*` promotions and `hotfix/*` fixes, through a PR | No development and no direct commits; receives approved releases and hotfixes. |
+| `develop` | Created once from `main` | Receives `feature/*`, `bugfix/*` and syncs from `main` | Integration branch; PR and CI required; no direct pushes. |
+| `feature/*` | `develop` | `develop` | Dedicated worktree per feature; remove it after the merge, only if it is clean. |
+| `bugfix/*` | `develop` | `develop` | Dedicated worktree for a defect found during development. |
+| `release/*` | Approved `develop` SHA | `main` | Dedicated worktree to stabilize, audit and promote a version. |
+| `hotfix/*` | `main` | `main` first; then sync `main` into `develop` | Dedicated worktree for an urgent production fix. |
+
+* Every task is one feature (see Delivery Governance Reference), so documentation, governance and maintenance work also uses `feature/*`.
+* The agent pushes only its own work branches and opens or updates PRs. Merging, approving reviews or Environments, and changing rulesets, protections or secrets are human actions.
+* Never rewrite a published branch: a replacement release branch gets a new name. Never remove a worktree that has uncommitted or unpushed work.
+* Rules, enforcement and exceptions: `governance/development/BRANCHING-AND-WORKTREES.md`.
 
 ---
 

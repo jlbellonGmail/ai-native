@@ -30,6 +30,12 @@
       "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*(/[A-Za-z0-9_][A-Za-z0-9_.-]*)*$",
       "description": "Monorepo/subdir: relative directory (no absolute path, no `..`) where the profile's productSetupCommand/productTestCommand run. Read from the lock on the BASE branch, so a PR cannot redirect it. Default: the repository root."
     },
+    "productTimeoutMinutes": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 120,
+      "description": "Time limit, in minutes, of EACH product step of L3 (productSetupCommand, then productTestCommand); a step that exceeds it is killed and the check FAILs, reported as killed by the limit. Read from the lock on the BASE branch when the base has one, so a PR cannot raise it for itself (a change in a PR is reported and applies once merged); without a base lock (first adoption, or a local run without --base) the PR's own lock is used, as for productDir. Rollout: the base must first pin a platform release that knows this field; adding it in the same PR as the bump fails the lock check of the older pinned schema. Default: 10."
+    },
     "governance": {
       "type": "object",
       "additionalProperties": false,
