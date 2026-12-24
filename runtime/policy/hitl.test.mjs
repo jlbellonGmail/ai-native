@@ -57,7 +57,7 @@ import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
-import { deriveHumanGate, readDeclaration, checkHumanGate, allowNoneFor } from "./hitl.mjs";
+import { deriveHumanGate, readDeclaration, checkHumanGate, checkChangeAgainstBase, allowNoneFor } from "./hitl.mjs";
 
 const NONE = { humanGate: "none", autonomy: "full" };
 
@@ -169,4 +169,25 @@ test("review: moving a protected file out of its glob still counts (renames are 
   const names = git("diff", "--name-only", "--no-renames", "HEAD~1", "HEAD").stdout.split("\n").filter(Boolean).sort();
   assert.deepEqual(names, ["contracts/x.json", "other-x.json"]);
   assert.equal(deriveHumanGate({ changedPaths: names, declared: NONE, allowNone: true, controlPlanePatterns: ["contracts/**"] }).gate, "required");
+});
+
+test("non-ASCII changed or untracked paths are read unquoted, so a control-plane change still requires the human gate", () => {
+  const { NODE_TEST_CONTEXT, ...env } = process.env;
+  const dir = mkdtempSync(join(tmpdir(), "hitl-utf8-"));
+  const git = (...a) => spawnSync("git", a, { cwd: dir, encoding: "utf8", env });
+  git("init", "-q", "-b", "main"); git("config", "user.email", "t@e.invalid"); git("config", "user.name", "t"); git("config", "commit.gpgsign", "false");
+  git("config", "core.quotePath", "true");
+  mkdirSync(join(dir, "governance", "gates"), { recursive: true });
+  writeFileSync(join(dir, "governance", "gates", "gates.json"), JSON.stringify({ trustGate: {}, reservedCheckNames: [], controlPlane: ["contracts/**"], worker: {}, governance: {} }));
+  writeFileSync(join(dir, "README.md"), "x");
+  git("add", "-A"); git("commit", "-q", "-m", "base");
+  const base = git("rev-parse", "HEAD").stdout.trim();
+  mkdirSync(join(dir, "contracts"), { recursive: true });
+  writeFileSync(join(dir, "contracts", "política.json"), "{}");
+  // untracked, then committed: both paths of the real change
+  for (const step of ["untracked", "committed"]) {
+    if (step === "committed") { git("add", "-A"); git("commit", "-q", "-m", "contract"); }
+    const r = checkChangeAgainstBase({ project: dir, base });
+    assert.equal(r.units[0].gate, "required", `${step}: ${JSON.stringify(r.units)}`);
+  }
 });

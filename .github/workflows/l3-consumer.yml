@@ -6,7 +6,7 @@ name: l3-consumer
 #   on: { pull_request: { branches: [main] } }
 #   jobs:
 #     l3:
-#       permissions: { contents: read }
+#       permissions: { contents: read, actions: read }
 #       uses: jlbellonGmail/ai-native/.github/workflows/l3-consumer.yml@<40-hex sha>
 #
 # TRUST ROOT (P44). The code that judges a PR must not be chosen by that PR:
@@ -22,6 +22,32 @@ name: l3-consumer
 #      sha256 against that lock BEFORE caching and verifies the sigstore attestation (fail closed);
 #   2. `runtime/consumer/l3.mjs --require-base`: lock, bootstrap READY, integrity, ASSESS dry-run,
 #      P45 on touched events.jsonl, adoption drift, product tests. With no resolvable base it FAILS.
+# v4.1.0 Native Acceptance (spec 002 RF-25/RF-31/RF-35 in consumers), from the same trusted platform commit:
+#   acceptance-closure    fresh checkout of the PR head, in its own job (not the L3 product-test job): re-runs the
+#                         changed features' mandatory cases, uploads the raw output and anchors each output's digest
+#                         in this job's log from memory;
+#   acceptance-analyze    no product test, no candidate code: the candidate is fetched as Git objects only and
+#                         runtime/acceptance/verdict.mjs derives the verdict from the raw bytes, the job-log anchors
+#                         and this run (caller workflow path, pull_request event, head SHA). A PR that edits the
+#                         caller workflow changes the closure producer and is BLOCKED (the platform cannot prevent
+#                         that edit from the consumer's PR; it reports it);
+#   acceptance-human      only for NEEDS_HUMAN, in the consumer-owned Environment named by `acceptance-environment`
+#                         (required reviewers: the consumer's humans); without it NEEDS_HUMAN is BLOCKED, never PASS;
+#   acceptance-governance the decision (runtime/consumer/acceptance-gate.mjs). The consumer makes THIS job a required
+#                         check; the caller grants `permissions: { contents: read, actions: read }`. It trusts the
+#                         verdict artifact only if its SHA-256 equals acceptance-analyze's `verdict_sha256` output:
+#                         the l3 and acceptance-closure jobs run candidate code in this same run and could upload an
+#                         artifact named acceptance-verdict first.
+# Consumer preconditions verified by the analyzer and the decision (v4.1.0 residuals R-2..R-4); without them the
+# gate is BLOCKED, never PASS:
+#   * the target branch requires this run's exact "<caller job> / acceptance-governance" check, from GitHub Actions,
+#     with "Require branches to be up to date" (strict), and the PR head contains the target tip (the verdict judges
+#     the target tip's policy, not the merge base); a base-ref input other than the PR's target fails the gate;
+#   * the target branch requires a code-owner review (ruleset pull_request: require_code_owner_review, >= 1 approval,
+#     dismiss_stale_reviews_on_push), CODEOWNERS at the target tip owns the caller workflow and every CODEOWNERS
+#     location, and GitHub's CODEOWNERS validation reports no error;
+#   * the approver is a required User reviewer of the Environment in the repository settings, and the approval
+#     comment contains the AI-NATIVE-APPROVE token printed by acceptance-analyze for this run attempt and verdict.
 # `platform-ref` (optional) overrides the platform commit, ONLY for evidence runs of a platform not yet
 # released; it must still be on the platform's default branch and it is reported as a warning.
 
@@ -43,6 +69,16 @@ on:
         required: false
         type: string
         default: ""
+      acceptance-environment:
+        description: "Consumer-owned GitHub Environment whose required reviewers approve acceptance governance findings (NEEDS_HUMAN). Empty -> NEEDS_HUMAN is BLOCKED."
+        required: false
+        type: string
+        default: ""
+      acceptance-reviewers:
+        description: "Comma-separated logins of the consumer's human reviewers; the Environment approval must come from one of them and not from the PR author. Empty -> NEEDS_HUMAN is BLOCKED."
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -51,6 +87,10 @@ jobs:
   l3:
     name: l3-consumer
     runs-on: ubuntu-latest
+    outputs:
+      platform_commit: ${{ steps.lock.outputs.commit }}
+      base: ${{ steps.base.outputs.base }}
+      base_sha: ${{ steps.base.outputs.base_sha }}
     steps:
       - name: Checkout consumer (PR head, no credentials)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -69,24 +109,33 @@ jobs:
           set -euo pipefail
           base="${BASE_REF:-${EVENT_BASE:-}}"
           [ -n "$base" ] || { echo "::error::no base branch: call this workflow from a pull_request event or pass base-ref (a gate must not run without its base)"; exit 1; }
+          # R-2: on a pull_request the base is the PR's real target; an override naming another branch would judge the
+          # PR against that branch's tip, rules and lock (Codex review of 8248c5b)
+          if [ -n "$EVENT_BASE" ] && [ -n "$BASE_REF" ] && [ "$BASE_REF" != "$EVENT_BASE" ]; then echo "::error::base-ref '$BASE_REF' differs from the pull request target '$EVENT_BASE'"; exit 1; fi
           [[ "$base" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "::error::invalid base-ref"; exit 1; }
           git -C consumer fetch --no-tags origin "$base"
           git -C consumer rev-parse --verify "origin/$base" >/dev/null
           echo "base=$base" >> "$GITHUB_OUTPUT"
+          # R-2: ONE base snapshot for l3, closure and analysis (the analyzer then requires the live tip to equal it)
+          echo "base_sha=$(git -C consumer rev-parse --verify "origin/$base^{commit}")" >> "$GITHUB_OUTPUT"
 
       - name: Read the locks and pick the trust root (base lock first, then the head lock)
         id: lock
         shell: bash
         env:
           BASE: ${{ steps.base.outputs.base }}
+          BASE_SHA: ${{ steps.base.outputs.base_sha }}
           PLATFORM_REPO: ${{ inputs.platform-repo }}
           INPUT_REF: ${{ inputs.platform-ref }}
         run: |
           set -euo pipefail
           test -f consumer/ai-native.lock.json || { echo "::error::ai-native.lock.json not found: this repository is not adopted"; exit 1; }
           # absence is checked explicitly: any other git failure must stop the job, not silently pick the PR-controlled lock
-          if git -C consumer cat-file -e "origin/$BASE:ai-native.lock.json" 2>/dev/null; then
-            git -C consumer show "origin/$BASE:ai-native.lock.json" > "$RUNNER_TEMP/base.lock.json"
+          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::no base snapshot"; exit 1; }
+          # absence comes from a listing of the base snapshot: a git failure stops the job (set -e), never a fallback
+          lock_entry=$(git -C consumer ls-tree "$BASE_SHA" -- ai-native.lock.json)
+          if [ -n "$lock_entry" ]; then
+            git -C consumer show "$BASE_SHA:ai-native.lock.json" > "$RUNNER_TEMP/base.lock.json"
           else
             rm -f "$RUNNER_TEMP/base.lock.json"
           fi
@@ -151,9 +200,10 @@ jobs:
         shell: bash
         env:
           BASE: ${{ steps.base.outputs.base }}
+          BASE_SHA: ${{ steps.base.outputs.base_sha }}
         run: |
           set -euo pipefail
-          node platform/runtime/consumer/l3.mjs --project consumer --cache "$RUNNER_TEMP/ai-native-cache" --base "origin/$BASE" --require-base --out "$RUNNER_TEMP/l3.json"
+          node platform/runtime/consumer/l3.mjs --project consumer --cache "$RUNNER_TEMP/ai-native-cache" --base "$BASE_SHA" --require-base --out "$RUNNER_TEMP/l3.json"
 
       - name: Upload the L3 result
         if: always()
@@ -162,3 +212,270 @@ jobs:
           name: l3-result
           path: ${{ runner.temp }}/l3.json
           if-no-files-found: warn
+
+  acceptance-closure:
+    name: acceptance-closure
+    needs: l3
+    if: always() && github.event_name == 'pull_request' && needs.l3.outputs.platform_commit != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout the evaluated PR head (fresh, no credentials)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: consumer
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Checkout platform (default branch)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.platform-repo }}
+          path: platform
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Select the trusted platform commit (same trust root as the L3 job)
+        shell: bash
+        env:
+          COMMIT: ${{ needs.l3.outputs.platform_commit }}
+        run: |
+          set -euo pipefail
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::invalid platform commit"; exit 1; }
+          default="$(git -C platform symbolic-ref --short HEAD)"
+          git -C platform merge-base --is-ancestor "$COMMIT" "origin/$default" || { echo "::error::platform commit $COMMIT is not on origin/$default"; exit 1; }
+          git -C platform checkout --detach "$COMMIT"
+
+      - name: Set up Python for product acceptance cases
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Re-run the changed features' acceptance (raw output; digests anchored in this log)
+        shell: bash
+        env:
+          BASE: ${{ needs.l3.outputs.base }}
+          BASE_SHA: ${{ needs.l3.outputs.base_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::no base snapshot from the l3 job"; exit 1; }
+          git -C consumer fetch --no-tags origin "+refs/heads/$BASE:refs/remotes/origin/$BASE"
+          git -C consumer cat-file -e "$BASE_SHA^{commit}"
+          mkdir -p "$RUNNER_TEMP/acceptance-closure"
+          node platform/runtime/acceptance/ci-closure.mjs --project consumer --base "$BASE_SHA" --out "$RUNNER_TEMP/acceptance-closure"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: acceptance-closure
+          path: ${{ runner.temp }}/acceptance-closure/
+          if-no-files-found: error
+
+  acceptance-analyze:
+    name: acceptance-analyze
+    needs: [l3, acceptance-closure]
+    if: always() && github.event_name == 'pull_request' && needs.l3.outputs.platform_commit != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      status: ${{ steps.verdict.outputs.status }}
+      # artifacts of this run are not trusted by name (candidate code runs in earlier jobs of the same run and can
+      # upload artifacts): acceptance-governance only accepts the verdict whose bytes hash to this job output
+      verdict_sha256: ${{ steps.verdict.outputs.verdict_sha256 }}
+    steps:
+      - name: Checkout platform (default branch)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.platform-repo }}
+          path: platform
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Select the trusted platform commit
+        shell: bash
+        env:
+          COMMIT: ${{ needs.l3.outputs.platform_commit }}
+        run: |
+          set -euo pipefail
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::invalid platform commit"; exit 1; }
+          default="$(git -C platform symbolic-ref --short HEAD)"
+          git -C platform merge-base --is-ancestor "$COMMIT" "origin/$default" || { echo "::error::platform commit $COMMIT is not on origin/$default"; exit 1; }
+          git -C platform checkout --detach "$COMMIT"
+
+      - name: Fetch the consumer PR as Git objects only (never checked out, built or executed)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE: ${{ needs.l3.outputs.base }}
+        run: |
+          set -euo pipefail
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "invalid head sha"; exit 1; }
+          git init -q objects
+          AUTH="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          git -C objects -c "http.extraheader=AUTHORIZATION: basic $AUTH" fetch --no-tags "https://github.com/$REPO" "+$HEAD_SHA:refs/candidate/head" "+refs/heads/$BASE:refs/candidate/base"
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        continue-on-error: true
+        with:
+          name: acceptance-closure
+          path: closure
+
+      - name: This run and the closure job log, from the API
+        id: run
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          BASE: ${{ needs.l3.outputs.base }}
+        run: |
+          set -euo pipefail
+          mkdir -p closure
+          find closure -type l -delete
+          run=$(gh api "repos/$REPO/actions/runs/$RUN_ID" --jq '{path, event, headSha: .head_sha, id, attempt: .run_attempt}')
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "path=$(jq -r .path <<<"$run")" >> "$GITHUB_OUTPUT"
+          # exactly one closure job (bare, or "<caller job> / acceptance-closure"), over all pages of this attempt, and it
+          # succeeded; otherwise no log, so the analyzer BLOCKS
+          attempt=$(jq -r '.attempt // empty' <<<"$run"); [[ "$attempt" =~ ^[0-9]+$ ]] || attempt=0
+          job_id=$(gh api --paginate --slurp "repos/$REPO/actions/runs/$RUN_ID/attempts/$attempt/jobs?per_page=100" | jq -r '[.[].jobs[] | select(.name == "acceptance-closure" or (.name | endswith(" / acceptance-closure")))] | if length == 1 and .[0].conclusion == "success" then .[0].id else empty end') || job_id=""
+          # R-2: the exact name GitHub gives THIS run's decision job ("<caller job> / acceptance-governance"), derived from
+          # this analyze job's own name; the target rules must require exactly that name (no suffix match)
+          context=$(gh api --paginate --slurp "repos/$REPO/actions/runs/$RUN_ID/attempts/$attempt/jobs?per_page=100" | jq -r '[.[].jobs[] | select(.name == "acceptance-analyze" or (.name | endswith(" / acceptance-analyze")))] | if length == 1 then (.[0].name | sub("acceptance-analyze$"; "acceptance-governance")) else empty end') || context=""
+          echo "context=$context" >> "$GITHUB_OUTPUT"
+          if [ -n "$job_id" ]; then gh api --allow-escape-sequences "repos/$REPO/actions/jobs/$job_id/logs" > closure.log || rm -f closure.log; fi
+          [ -f closure.log ] && [ "$(wc -c < closure.log)" -le 16777216 ] || { echo "no bounded closure job log"; rm -f closure.log; }
+          # R-2/R-3 (v4.1.0): the target branch rules, read here (never from the PR); unreadable -> null -> BLOCKED
+          branch=$(jq -rn --arg b "$BASE" '$b|@uri')
+          gh api "repos/$REPO/rules/branches/$branch" > target-rules.json 2>/dev/null || echo null > target-rules.json
+
+      - name: Analyze (trusted platform code, candidate as data)
+        id: verdict
+        shell: bash
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_JSON: ${{ steps.run.outputs.run }}
+          CALLER: ${{ steps.run.outputs.path }}
+          CONTEXT: ${{ steps.run.outputs.context }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ needs.l3.outputs.base }}
+          BASE_SHA: ${{ needs.l3.outputs.base_sha }}
+        run: |
+          set -euo pipefail
+          # R-2: the policy is the target branch TIP's, and the head must contain it (checked by the analyzer); R-3: the
+          # consumer's target must require code-owner review with BASE CODEOWNERS owning the caller workflow
+          # the l3 job's base snapshot (the same one the closure used); it must still be the live tip (checked below)
+          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::no base snapshot from the l3 job"; exit 1; }
+          git -C objects cat-file -e "$BASE_SHA^{commit}"
+          base="$BASE_SHA"
+          # the live tip (must still be the evaluated base) and GitHub's CODEOWNERS validation OF THAT SHA (R-2, R-3):
+          # one snapshot; unreadable -> empty / null -> BLOCKED
+          branch=$(jq -rn --arg b "$BASE" '$b|@uri')
+          tip=$(gh api "repos/$REPO/git/ref/heads/$branch" --jq .object.sha 2>/dev/null) || tip=""
+          gh api "repos/$REPO/codeowners/errors?ref=$base" > codeowners-errors.json 2>/dev/null || echo null > codeowners-errors.json
+          log_arg=(); [ -f closure.log ] && log_arg=(--closure-log closure.log)
+          node platform/runtime/acceptance/verdict.mjs --repo objects --base "$base" --head "$HEAD_SHA" --closure closure --run "$RUN_JSON" --closure-workflow "$CALLER" "${log_arg[@]}" --target-rules target-rules.json --required-context "$CONTEXT" --protection-mode consumer --codeowners-errors codeowners-errors.json --expected-base-tip "$tip" --out verdict.json || rc=$?; echo "analyzer exit ${rc:-0}: a non-PASS verdict is carried in verdict.json and fails acceptance-governance"
+          jq -e '.schemaVersion == 1 and .headSha == env.HEAD_SHA' verdict.json >/dev/null || echo '{"schemaVersion":1,"headSha":null,"status":"BLOCKED","reasons":["analyzer produced no verdict"],"findings":[]}' > verdict.json
+          echo "status=$(jq -r .status verdict.json)" >> "$GITHUB_OUTPUT"
+          sha=$(sha256sum verdict.json | cut -d' ' -f1)
+          echo "verdict_sha256=$sha" >> "$GITHUB_OUTPUT"
+          jq -r '"acceptance verdict: \(.status)", (.reasons[]? | "- \(.)")' verdict.json
+          # R-4: the approval of NEEDS_HUMAN must name this verdict; the token comes from the module that checks it
+          if [ "$(jq -r .status verdict.json)" = "NEEDS_HUMAN" ]; then
+            token=$(node platform/runtime/acceptance/approval-binding.mjs --repo "$REPO" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --head "$HEAD_SHA" --verdict-sha256 "$sha") || token="(no token: the approval cannot be bound)"
+            echo "To approve, the comment of the Environment approval must contain exactly: $token"
+            printf '### acceptance approval token\n\nThe comment of the Environment approval must contain exactly:\n\n    %s\n' "$token" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: acceptance-verdict
+          path: verdict.json
+
+  acceptance-human:
+    name: acceptance-human
+    needs: acceptance-analyze
+    if: needs.acceptance-analyze.outputs.status == 'NEEDS_HUMAN' && inputs.acceptance-environment != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 1440
+    environment: ${{ inputs.acceptance-environment }}
+    steps:
+      - name: Human approval of the acceptance governance findings for this head SHA
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: echo "Approved through the consumer-owned Environment for $HEAD_SHA"
+
+  acceptance-governance:
+    name: acceptance-governance
+    needs: [l3, acceptance-analyze, acceptance-human]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Checkout platform (default branch)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.platform-repo }}
+          path: platform
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Select the trusted platform commit
+        shell: bash
+        env:
+          COMMIT: ${{ needs.l3.outputs.platform_commit }}
+        run: |
+          set -euo pipefail
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::no trusted platform commit: acceptance governance is BLOCKED"; exit 1; }
+          default="$(git -C platform symbolic-ref --short HEAD)"
+          git -C platform merge-base --is-ancestor "$COMMIT" "origin/$default" || { echo "::error::platform commit $COMMIT is not on origin/$default"; exit 1; }
+          git -C platform checkout --detach "$COMMIT"
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        continue-on-error: true
+        with:
+          name: acceptance-verdict
+          path: acceptance-verdict
+
+      - name: Read this run's Environment approval records (read-only)
+        if: needs.acceptance-human.result == 'success'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          ENVIRONMENT: ${{ inputs.acceptance-environment }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$REPO/actions/runs/$RUN_ID/approvals" > approvals.json || echo "[]" > approvals.json
+          # R-3: the Environment's required reviewers from the repository settings (the reviewer input is the PR's)
+          env_name=$(jq -rn --arg e "$ENVIRONMENT" '$e|@uri')
+          gh api "repos/$REPO/environments/$env_name" > environment.json 2>/dev/null || echo null > environment.json
+
+      - name: Decide (PASS, or NEEDS_HUMAN approved by a pinned consumer reviewer; otherwise this check fails)
+        shell: bash
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          VERDICT_SHA256: ${{ needs.acceptance-analyze.outputs.verdict_sha256 }}
+          HUMAN: ${{ needs.acceptance-human.result }}
+          ENVIRONMENT: ${{ inputs.acceptance-environment }}
+          REVIEWERS: ${{ inputs.acceptance-reviewers }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          [ -f approvals.json ] || echo "[]" > approvals.json
+          [ -f environment.json ] || echo null > environment.json
+          # R-4: the approval is bound to this repository, run, attempt, head and verdict digest
+          node platform/runtime/consumer/acceptance-gate.mjs --verdict acceptance-verdict/verdict.json --verdict-sha256 "$VERDICT_SHA256" --head "$HEAD_SHA" --human "$HUMAN" --environment "$ENVIRONMENT" --reviewers "$REVIEWERS" --author "$AUTHOR" --approvals approvals.json --environment-config environment.json --repo "$REPO" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"

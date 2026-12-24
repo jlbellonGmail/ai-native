@@ -43,15 +43,16 @@ export function readFromCommit(cwd, sha, path) {
 }
 
 export function listFilesAtCommit(cwd, sha, dir) {
-  const r = git(cwd, ["ls-tree", "-r", "--name-only", sha, "--", dir]);
+  // NUL-delimited: line output quotes non-ASCII paths, which no glob and no later read would match
+  const r = git(cwd, ["ls-tree", "-r", "-z", "--name-only", sha, "--", dir]);
   if (r.status !== 0) return [];
-  return r.stdout.split(/\r?\n/).filter(Boolean);
+  return r.stdout.split("\0").filter(Boolean);
 }
 
 export function changedFiles(cwd, baseSha, headSha) {
-  const r = git(cwd, ["diff", "--name-only", "--no-renames", `${baseSha}...${headSha}`]);
+  const r = git(cwd, ["diff", "--name-only", "--no-renames", "-z", `${baseSha}...${headSha}`]);
   if (r.status !== 0) throw new ControlPlaneError(`cannot diff ${baseSha}...${headSha}: ${r.stderr.trim()}`);
-  return r.stdout.split(/\r?\n/).filter(Boolean);
+  return r.stdout.split("\0").filter(Boolean);
 }
 
 /** Loads gate config from the BASE commit. Fails closed if absent or invalid. */
