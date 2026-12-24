@@ -43,6 +43,8 @@ jobs:
     permissions:
       contents: read
       actions: read
+      pull-requests: read
+      issues: read
     outputs:
       version: ${{ steps.v.outputs.version }}
       digest: ${{ steps.build.outputs.digest }}
@@ -111,7 +113,15 @@ jobs:
       - name: Audit release-gate (PLATFORM profile)
         continue-on-error: ${{ github.event_name == 'pull_request' || contains(steps.v.outputs.version, '-alpha.') }}
         shell: bash
-        run: node runtime/audit/cli.mjs release-gate --profile PLATFORM --candidate "$GITHUB_SHA" --root .
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ] && [ "$VERSION" = "v4.1.0" ]; then
+            node runtime/release/release-decision.mjs --tag "$VERSION" --candidate "$GITHUB_SHA" --repo "$GITHUB_REPOSITORY"
+          else
+            node runtime/audit/cli.mjs release-gate --profile PLATFORM --candidate "$GITHUB_SHA" --root .
+          fi
 
       - name: Build bundle (twice, must be byte-identical)
         id: build
