@@ -33,7 +33,7 @@ export function releaseDecision({ root, tag, repo, candidate, reports, profiles,
   const git = (args) => spawnSync("git", args, { cwd: root, encoding: "utf8" });
   if (!SHA.test(scopeBase ?? "") || git(["merge-base", "--is-ancestor", scopeBase, candidate]).status !== 0) return deny("candidate is not descended from the scoped base");
   const diff = git(["diff", "--no-renames", "--name-only", "-z", scopeBase, candidate]);
-  const allowed = new Set([".github/workflows/release.yml", "runtime/release/pretag.mjs", "runtime/release/release-decision.mjs", "runtime/release/release-decision.test.mjs", "governance/versioning/V4.1.0-RELEASE-EXCEPTION-PROPOSAL.md", "governance/execution/current/V4.1.0-ACCEPTANCE-EXCEPTION-e2a525f.md"]);
+  const allowed = new Set([".github/workflows/release.yml", ".github/workflows/v410-policy-review.yml", "runtime/release/pretag.mjs", "runtime/release/release-decision.mjs", "runtime/release/release-decision.test.mjs", "governance/versioning/V4.1.0-RELEASE-EXCEPTION-PROPOSAL.md", "governance/execution/current/V4.1.0-ACCEPTANCE-EXCEPTION-e2a525f.md"]);
   if (diff.status !== 0 || diff.stdout.split("\0").filter(Boolean).some((p) => !p.startsWith(".audit/") && p !== "STATUS.md" && !allowed.has(p))) return deny("candidate contains changes outside the scoped release policy");
   const report = reports.find((r) => r.name === gate.report);
   if (!report || validateReport(report.text).errors.length) return deny("invalid report");

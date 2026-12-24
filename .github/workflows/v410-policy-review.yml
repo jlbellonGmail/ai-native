@@ -1,0 +1,16 @@
+name: v4.1.0 release policy review
+on:
+  pull_request:
+    branches: [release/v4.1.0-r4]
+permissions:
+  contents: read
+jobs:
+  policy-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: "24"
+      - run: node --test runtime/release/release-decision.test.mjs runtime/release/pretag.test.mjs
+      - run: node scripts/validate-actions-pinned.mjs
