@@ -14,7 +14,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { isTag, assertCliDeclaresTag } from "./cli-version.mjs";
 import { assertUnreleased } from "./assert-unreleased.mjs";
-import { evaluateReleaseGate } from "../audit/framework.mjs";
+import { releaseDecision } from "./release-decision.mjs";
 
 const SHA = /^[0-9a-f]{40}$/;
 const SAFE_REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
@@ -105,13 +105,14 @@ export function pretag({ root, tag, candidate, repo, git = defaultGit(root), gh 
 
   // Build step "Audit release-gate (PLATFORM profile)": mandatory for rc and stable, reported for alpha (release.yml).
   try {
-    const gate = evaluateReleaseGate({ root, reports: reportsAt(git, candidate), candidate, profile: "PLATFORM", profiles: profilesAt(git, candidate) });
+    const decision = releaseDecision({ root, tag, repo, candidate, reports: reportsAt(git, candidate), profiles: profilesAt(git, candidate), gh });
+    const gate = decision.gate;
     const current = gate.errors.filter((e) => !/: STALE \(/.test(e));
     const stale = gate.errors.length - current.length + gate.warnings.filter((w) => /^ignored report .*: STALE \(/.test(w)).length;
     const detail = gate.status === "FAIL"
       ? `${current.join("; ")}${stale ? ` (plus ${stale} historical report(s) STALE for this candidate, expected)` : ""}`
       : `${gate.status}: ${gate.report} score ${gate.score}${stale ? `; ${stale} historical report(s) STALE, expected` : ""}`;
-    add("PLATFORM audit release-gate", gate.status !== "FAIL", detail, { warnOnly: tag.includes("-alpha.") });
+    add("PLATFORM audit release-gate", decision.allowed, decision.status === "EXCEPTION_AUTHORIZED" ? `EXCEPTION_AUTHORIZED (comment ${decision.commentId}); original gate: ${detail}` : detail, { warnOnly: tag.includes("-alpha.") });
   } catch (error) {
     add("PLATFORM audit release-gate", false, error.message, { warnOnly: tag.includes("-alpha.") });
   }
